@@ -81,13 +81,22 @@ class ModeRegistry:
         # Only passive allowed essentially or very light active
     }
 
+    # Keep the retired Go scanner commands out of normal mode selection.
+    # linked_crawl also launches feroxbuster with a wordlist.
+    BASE_OVERLAY: Dict[str, ToolOverlay] = {
+        "gobuster": ToolOverlay(disabled=True),
+        "feroxbuster": ToolOverlay(disabled=True),
+        "linked_crawl": ToolOverlay(disabled=True),
+    }
+
     @staticmethod
     def get_overlay(mode: ScanMode) -> Dict[str, ToolOverlay]:
         """Function get_overlay."""
+        overlay: Dict[str, ToolOverlay] = dict(ModeRegistry.BASE_OVERLAY)
         # Conditional branch.
         if mode == ScanMode.BUG_BOUNTY:
-            return ModeRegistry.BUG_BOUNTY_OVERLAY
+            overlay.update(ModeRegistry.BUG_BOUNTY_OVERLAY)
         # Conditional branch.
         if mode == ScanMode.STEALTH:
-            return ModeRegistry.STEALTH_OVERLAY
-        return {}
+            overlay.update(ModeRegistry.STEALTH_OVERLAY)
+        return overlay

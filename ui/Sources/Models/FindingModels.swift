@@ -10,7 +10,8 @@ public struct FindingDTO: Identifiable, Codable, Equatable {
     public let type: String
     public let severity: String
     public let description: String?
-    public let created_at: Double
+    // Canonical /v1/scans/results finding views do not include a timestamp.
+    public let created_at: Double?
     // Populated by bounty-report endpoint; nil during live scan stream
     public let target: String?
     public let asset: String?
@@ -225,8 +226,10 @@ public struct Killchain: Decodable {
 }
 
 public struct EvidenceSummary: Decodable {
-    public let id: Int
+    public let id: String
     public let tool: String?
+    public let target: String?
+    public let exitCode: Int?
     public let summary: String?
     public let metadata: JSONDict?
     public let rawPreview: String?
@@ -234,7 +237,8 @@ public struct EvidenceSummary: Decodable {
     public let findingCount: Int?
 
     enum CodingKeys: String, CodingKey {
-        case id, tool, summary, metadata
+        case id, tool, target, summary, metadata
+        case exitCode = "exit_code"
         case rawPreview = "raw_preview"
         case rawBytes = "raw_bytes"
         case findingCount = "finding_count"

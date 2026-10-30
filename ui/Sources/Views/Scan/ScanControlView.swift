@@ -1552,6 +1552,33 @@ struct FindingsListView: View {
                         }
                     }
                 }
+
+                Section(header: Text("Evidence")) {
+                    if let evidence = appState.apiResults?.evidence, !evidence.isEmpty {
+                        ForEach(evidence, id: \.id) { item in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.tool ?? "Unknown tool")
+                                    .font(.caption.weight(.semibold))
+                                Text(item.id)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .textSelection(.enabled)
+                                if let target = item.target {
+                                    Text(target)
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
+                                if let exitCode = item.exitCode {
+                                    Text("Exit code: \(exitCode)")
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                        }
+                    } else {
+                        Text("No evidence yet.")
+                            .foregroundColor(.secondary)
+                    }
+                }
             }
         }
     }
