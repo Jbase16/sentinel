@@ -276,6 +276,18 @@ class SignupOrchestrator:
     def get_job(self, job_id: str) -> Optional[SignupJob]:
         return self._jobs.get(job_id)
 
+    async def wait_for_job(
+        self, job_id: str, *, timeout_seconds: float = 60.0
+    ) -> Optional[SignupJob]:
+        """Wait boundedly without cancelling a challenge handoff in progress."""
+        task = self._tasks.get(job_id)
+        if task is not None:
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout_seconds)
+            except TimeoutError:
+                pass
+        return self._jobs.get(job_id)
+
     def list_jobs(self) -> list:
         return list(self._jobs.values())
 

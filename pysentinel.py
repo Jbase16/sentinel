@@ -80,6 +80,7 @@ class SentinelCLI:
         personas: Optional[List[Dict[str, Any]]] = None,
         oob: Optional[Dict[str, Any]] = None,
         restrictions: Optional[Dict[str, Any]] = None,
+        authorization_envelope_id: Optional[str] = None,
     ) -> str:
         """Start a new scan session"""
         payload = {
@@ -98,6 +99,8 @@ class SentinelCLI:
             payload["oob"] = oob
         if restrictions:
             payload["restrictions"] = restrictions
+        if authorization_envelope_id:
+            payload["authorization_envelope_id"] = authorization_envelope_id
 
         scope_note = f" | scope={len(scope)} rules ({'strict' if scope_strict else 'permissive'})" if scope else ""
         personas_note = f" | personas={len(personas)}" if personas else ""
@@ -295,6 +298,7 @@ class SentinelCLI:
         personas: Optional[List[Dict[str, Any]]] = None,
         oob: Optional[Dict[str, Any]] = None,
         restrictions: Optional[Dict[str, Any]] = None,
+        authorization_envelope_id: Optional[str] = None,
     ):
         if not await self.check_connection():
             return
@@ -311,6 +315,7 @@ class SentinelCLI:
             scope=scope, scope_strict=scope_strict,
             personas=personas, oob=oob,
             restrictions=restrictions,
+            authorization_envelope_id=authorization_envelope_id,
         )
 
         # Wait for scan to complete (signaled by self.running = False in stream_events)
@@ -449,6 +454,12 @@ async def main():
              "Unlocks wraith_persona_diff for differential-auth IDOR testing.",
     )
     parser.add_argument(
+        "--authorization-envelope-id",
+        type=str,
+        default=None,
+        help="Signed Foundry envelope for autonomous witness-only cross-principal election.",
+    )
+    parser.add_argument(
         "--oob",
         type=str,
         default=None,
@@ -512,6 +523,7 @@ async def main():
         scope=scope, scope_strict=args.scope_strict,
         personas=personas, oob=oob,
         restrictions=restrictions,
+        authorization_envelope_id=args.authorization_envelope_id,
     )
 
 if __name__ == "__main__":

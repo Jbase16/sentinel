@@ -807,6 +807,64 @@ def test_fabricated_or_negative_active_proof_is_rejected_without_a_finding(
     assert ledger.session_read_model("session-negative").findings == ()
 
 
+def test_cross_principal_witness_receipt_cannot_promote(
+    isolated_runtime: SentinelConfig,
+) -> None:
+    from core.behavior.receipts import redacted_outcome
+
+    session_id = "session-witness-only"
+    fingerprint = request_fingerprint({"session_id": session_id, "witness": True})
+    receipt_store = BehavioralReceiptStore()
+    reservation = receipt_store.reserve(
+        fingerprint,
+        context=redacted_receipt_context(
+            target_origin=ORIGIN,
+            envelope_id=_identity(session_id).authorization_envelope_id,
+            source_persona_id=_identity(session_id).persona_id,
+            peer_persona_id="persona-peer",
+        ),
+    )
+    receipt = receipt_store.complete(
+        fingerprint,
+        reservation_token=reservation.reservation_token or "",
+        outcome=redacted_outcome({
+            "kind": "cross_principal_witness_only",
+            "schema_version": 1,
+            "status": "constructed",
+            "witness_run_id": stable_hash("behavioral_shadow_run", session_id),
+            "proposal_count": 1,
+            "proposal_refs": [stable_hash("authorization_proposal", session_id)],
+            "capture_pair": {
+                "source": {"records": 1, "bytes": 100, "limit_reached": False},
+                "peer": {"records": 1, "bytes": 100, "limit_reached": False},
+            },
+            "finding": None,
+            "finding_confirmed": False,
+            "finding_authority": False,
+            "promotion_authority": False,
+            "owned_target_origin_bound": False,
+            "live_observed": False,
+            "real_concurrency_effect_observed": False,
+        }),
+    )
+    ledger = EvidenceLedger(isolated_runtime, receipt_store=receipt_store)
+    observation = _record_observation(ledger, session_id)
+    with pytest.raises(ValueError, match="provenance is not committed"):
+        ledger.promote_canonical_finding(
+            title="Unproven witness",
+            severity="HIGH",
+            citations=[Citation(observation_id=observation.id)],
+            description="Passive paired capture is not active proof.",
+            confirmation_level=ConfirmationLevel.CONFIRMED.value,
+            active_proof=[ActiveProofCitation(
+                observation_id=observation.id,
+                receipt_id=receipt.receipt_id,
+                provenance_root=PROVENANCE_ROOT,
+            )],
+        )
+    assert ledger.session_read_model(session_id).findings == ()
+
+
 def test_cross_session_active_proof_is_rejected(
     isolated_runtime: SentinelConfig,
 ) -> None:

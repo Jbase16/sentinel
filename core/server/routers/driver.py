@@ -1248,7 +1248,8 @@ async def resolve_interaction_navigation(
 
 
 async def capture_persona_pair(
-    *, target_url: str, source_persona_id: str, peer_persona_id: str
+    *, target_url: str, source_persona_id: str, peer_persona_id: str,
+    prefer_target_url: bool = False,
 ) -> Tuple[PersonaCaptureArtifact, PersonaCaptureArtifact, Tuple[str, ...]]:
     target_url = validate_capture_url(target_url)
     source_persona_id = _validated_persona_id(source_persona_id) or ""
@@ -1261,10 +1262,12 @@ async def capture_persona_pair(
         artifacts: List[PersonaCaptureArtifact] = []
         try:
             await validate_persona_windows((source_persona_id, peer_persona_id))
-            capture_url = _paired_capture_url(
-                target_url,
-                await _persona_current_url(source_persona_id),
-                await _persona_current_url(peer_persona_id),
+            capture_url = (
+                target_url if prefer_target_url else _paired_capture_url(
+                    target_url,
+                    await _persona_current_url(source_persona_id),
+                    await _persona_current_url(peer_persona_id),
+                )
             )
             for persona_id in (source_persona_id, peer_persona_id):
                 path = await _begin_owned_capture(
@@ -1318,6 +1321,59 @@ async def capture_persona_pair(
     ) != urlsplit(artifacts[1].page_url)._replace(query="", fragment=""):
         raise RuntimeError("persona captures resolved to different pages")
     return artifacts[0], artifacts[1], script_urls
+
+
+async def capture_persona_once(
+    *, target_url: str, persona_id: str
+) -> PersonaCaptureArtifact:
+    """Capture one already authenticated owned window for passive election."""
+    target_url = validate_capture_url(target_url)
+    persona_id = _validated_persona_id(persona_id) or ""
+    async with _PAIR_CAPTURE_LOCK:
+        owner_id = f"single:{uuid.uuid4().hex}"
+        _claim_capture_owner(owner_id)
+        try:
+            await validate_persona_windows((persona_id,))
+            path = await _begin_owned_capture(
+                owner_id=owner_id,
+                target_url=target_url,
+                persona_id=persona_id,
+            )
+            await _wait_for_capture_quiescence()
+            summary = await _finish_owned_capture(
+                owner_id=owner_id,
+                release_owner=False,
+            )
+            records = _load_capture_records(path, persona_id=persona_id)
+            page_url = await _persona_current_url(persona_id)
+            target = urlsplit(target_url)
+            page = urlsplit(page_url)
+            if (
+                target.scheme.lower(),
+                (target.hostname or "").lower(),
+                target.port,
+            ) != (
+                page.scheme.lower(),
+                (page.hostname or "").lower(),
+                page.port,
+            ):
+                raise RuntimeError("persona capture redirected outside the target origin")
+            return PersonaCaptureArtifact(
+                persona_id=persona_id,
+                path=path,
+                records=records,
+                captured_bytes=int(summary["bytes"]),
+                limit_reached=bool(summary["limit_reached"]),
+                controls=await _persona_interaction_controls(persona_id),
+                page_url=page_url,
+            )
+        finally:
+            if ACTIVE_CAPTURE_OWNER_ID == owner_id and ACTIVE_CAPTURE_PATH is not None:
+                try:
+                    await _finish_owned_capture(owner_id=owner_id, release_owner=False)
+                except Exception:
+                    logger.exception("failed to finalize single-persona capture")
+            _release_capture_owner(owner_id)
 
 
 @router.post("/start_capture")

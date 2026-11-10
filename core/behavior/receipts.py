@@ -4413,6 +4413,8 @@ def redacted_capability_effect_orchestration_outcome(
 
 def redacted_outcome(response: Mapping[str, Any]) -> Dict[str, Any]:
     """Return the only response fields permitted in a durable receipt."""
+    if response.get("kind") == "cross_principal_witness_only":
+        return _redacted_cross_principal_witness_outcome(response)
     if response.get("kind") == "capability_effect_orchestration":
         return redacted_capability_effect_orchestration_outcome(response)
     if (
@@ -4503,7 +4505,82 @@ def redacted_outcome(response: Mapping[str, Any]) -> Dict[str, Any]:
     return _attach_adaptive_proof_handoff(output, response)
 
 
+def _redacted_cross_principal_witness_outcome(
+    value: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """A completed capture receipt cannot be cited as an active proof."""
+    expected = {
+        "kind", "schema_version", "status", "witness_run_id",
+        "proposal_count", "proposal_refs", "capture_pair", "finding", "finding_confirmed",
+        "finding_authority", "promotion_authority", "owned_target_origin_bound",
+        "live_observed", "real_concurrency_effect_observed",
+    }
+    if (
+        set(value) != expected
+        or value.get("schema_version") != 1
+        or value.get("status") not in {"constructed", "captured_no_proposal"}
+        or value.get("finding") is not None
+        or any(
+            value.get(field) is not False
+            for field in (
+                "finding_confirmed", "finding_authority",
+                "promotion_authority", "owned_target_origin_bound",
+                "live_observed", "real_concurrency_effect_observed",
+            )
+        )
+        or not isinstance(value.get("witness_run_id"), str)
+        or not value["witness_run_id"].startswith("behavioral_shadow_run:")
+        or not re_full_sha256(value["witness_run_id"].split(":", 1)[-1])
+    ):
+        raise ReceiptStoreError("cross-principal witness outcome is invalid")
+    count = _nonnegative_int(value.get("proposal_count"), field_name="proposal_count")
+    refs = value.get("proposal_refs")
+    if (
+        not isinstance(refs, list)
+        or len(refs) > 16
+        or len(refs) > count
+        or any(not isinstance(item, str) or _PROPOSAL_REF.fullmatch(item) is None for item in refs)
+        or len(refs) != len(set(refs))
+        or (count > 0 and not refs)
+        or (value["status"] == "constructed") != (count > 0)
+    ):
+        raise ReceiptStoreError("cross-principal witness proposals are invalid")
+    pair = value.get("capture_pair")
+    if not isinstance(pair, Mapping) or set(pair) != {"source", "peer"}:
+        raise ReceiptStoreError("cross-principal witness capture is invalid")
+    captures = {}
+    for name in ("source", "peer"):
+        item = pair[name]
+        if not isinstance(item, Mapping) or set(item) != {"records", "bytes", "limit_reached"}:
+            raise ReceiptStoreError("cross-principal witness capture is invalid")
+        captures[name] = {
+            "records": _nonnegative_int(item["records"], field_name="capture records"),
+            "bytes": _nonnegative_int(item["bytes"], field_name="capture bytes"),
+            "limit_reached": item["limit_reached"],
+        }
+        if type(item["limit_reached"]) is not bool:
+            raise ReceiptStoreError("cross-principal witness capture is invalid")
+    return {
+        "kind": "cross_principal_witness_only",
+        "schema_version": 1,
+        "status": value["status"],
+        "witness_run_id": value["witness_run_id"],
+        "proposal_count": count,
+        "proposal_refs": refs,
+        "capture_pair": captures,
+        "finding": None,
+        "finding_confirmed": False,
+        "finding_authority": False,
+        "promotion_authority": False,
+        "owned_target_origin_bound": False,
+        "live_observed": False,
+        "real_concurrency_effect_observed": False,
+    }
+
+
 def _redacted_stored_outcome(value: Mapping[str, Any]) -> Dict[str, Any]:
+    if value.get("kind") == "cross_principal_witness_only":
+        return _redacted_cross_principal_witness_outcome(value)
     if value.get("kind") == "capability_effect_orchestration":
         return redacted_capability_effect_orchestration_outcome(value)
     if value.get("kind") == "capability_effect_one_click":

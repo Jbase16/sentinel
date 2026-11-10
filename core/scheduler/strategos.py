@@ -1791,9 +1791,16 @@ class Strategos:
             if t == "wraith_persona_diff":
                 personas = self.context.knowledge.get("personas")
                 if not isinstance(personas, list) or not personas:
-                    rejected_count += 1
-                    reasons.setdefault("Precondition: personas not configured (knowledge.personas missing)", []).append(t)
-                    continue
+                    from core.behavior.cross_principal_election import (
+                        authorized_witness_election,
+                    )
+
+                    if not authorized_witness_election(
+                        self.context.knowledge, target_url=self.context.target
+                    ):
+                        rejected_count += 1
+                        reasons.setdefault("Precondition: personas not configured (knowledge.personas missing)", []).append(t)
+                        continue
 
             if t == "wraith_oob_probe":
                 oob = self.context.knowledge.get("oob")
