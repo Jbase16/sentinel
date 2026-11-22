@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from typing import Any, Dict, List, Mapping, Optional
 from urllib.parse import urlsplit
@@ -457,6 +458,8 @@ class RunBehavioralAuthorizationFromURLRequest(BaseModel):
     workflow_effect: Optional[Dict[str, Any]] = None
     concurrency_effect: Optional[Dict[str, Any]] = None
     _assessment_session_id: Optional[str] = PrivateAttr(default=None)
+    _use_retained_peer_url: bool = PrivateAttr(default=False)
+    _lab_correlation_id: Optional[str] = PrivateAttr(default=None)
 
     @model_validator(mode="after")
     def validate_prior_capture_pair(
@@ -5353,6 +5356,8 @@ async def _run_cross_principal_witness_only(
     """
     from core.base.scope import canonical_origin
     from core.behavior.orchestrator import BehavioralShadowOrchestrator
+    from core.behavior.cross_principal_election import observed_ownership_records
+    from core.wraith.bola_scale import _extract_owner, _first_object
     from core.behavior.receipts import (
         COMPLETED,
         BehavioralReceiptStore,
@@ -5373,8 +5378,10 @@ async def _run_cross_principal_witness_only(
         PersonaWindowUnavailable,
         capture_persona_pair,
         ensure_capture_available,
+        retained_persona_url,
         validate_capture_url,
         validate_persona_windows,
+        validate_retained_peer_url,
     )
 
     try:
@@ -5408,14 +5415,29 @@ async def _run_cross_principal_witness_only(
     if envelope.max_accounts_per_service < 2:
         raise HTTPException(status_code=409, detail="envelope account budget is below paired minimum")
 
-    fingerprint = request_fingerprint({
-        "mode": "cross_principal_witness_only_v1",
+    fingerprint_input = {
+        "mode": (
+            "cross_principal_witness_only_retained_peer_v1"
+            if req._use_retained_peer_url else "cross_principal_witness_only_v1"
+        ),
         "target_url": target_url,
         "envelope_id": envelope.envelope_id,
         "source_persona_id": source.persona_id,
         "peer_persona_id": peer.persona_id,
-    })
+    }
+    if req._use_retained_peer_url:
+        correlation_id = req._lab_correlation_id
+        if not isinstance(correlation_id, str) or re.fullmatch(
+            r"lab:[0-9a-f]{32}", correlation_id
+        ) is None:
+            raise HTTPException(
+                status_code=409,
+                detail="retained witness requires a lab correlation identifier",
+            )
+        fingerprint_input["lab_correlation_id"] = correlation_id
+    fingerprint = request_fingerprint(fingerprint_input)
     store = BehavioralReceiptStore()
+    retained_peer_url = None
     try:
         existing = store.load(fingerprint)
         if existing is not None:
@@ -5431,6 +5453,10 @@ async def _run_cross_principal_witness_only(
             raise HTTPException(status_code=409, detail="witness capture already reserved or aborted")
         ensure_capture_available()
         await validate_persona_windows((source.persona_id, peer.persona_id))
+        if req._use_retained_peer_url:
+            retained_peer_url = validate_retained_peer_url(
+                target_url, await retained_persona_url(peer.persona_id)
+            )
         reservation = store.reserve(
             fingerprint,
             context=redacted_receipt_context(
@@ -5441,6 +5467,8 @@ async def _run_cross_principal_witness_only(
             ),
         )
     except (CaptureConflict, PersonaWindowUnavailable) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (OSError, ReceiptStoreError, DriverBridgeError, RuntimeError) as exc:
         raise HTTPException(status_code=503, detail="witness capture preflight unavailable") from exc
@@ -5453,6 +5481,8 @@ async def _run_cross_principal_witness_only(
             source_persona_id=source.persona_id,
             peer_persona_id=peer.persona_id,
             prefer_target_url=True,
+            retained_peer_url=retained_peer_url,
+            lab_correlation_id=req._lab_correlation_id,
         )
         source_records = _bounded_in_scope_records(
             list(source_capture.records), scope_filter
@@ -5460,6 +5490,31 @@ async def _run_cross_principal_witness_only(
         peer_records = _bounded_in_scope_records(
             list(peer_capture.records), scope_filter
         )
+        retained_pair_indicated = True
+        if retained_peer_url is not None:
+            source_indicated = observed_ownership_records(
+                source_records, target_origin=origin, world_id=source.persona_id
+            )
+            peer_indicated = observed_ownership_records(
+                peer_records, target_origin=origin, world_id=peer.persona_id
+            )
+
+            def indicated_owners(records, expected_url):
+                values = set()
+                for record in records:
+                    if record.get("url") != expected_url:
+                        continue
+                    owner = _extract_owner(_first_object(json.loads(record["response_body"])))
+                    if owner is not None:
+                        values.add(owner[1])
+                return values
+
+            source_owners = indicated_owners(source_indicated, target_url)
+            peer_owners = indicated_owners(peer_indicated, retained_peer_url)
+            retained_pair_indicated = bool(
+                source_owners and peer_owners
+                and source_owners.isdisjoint(peer_owners)
+            )
         shadow = BehavioralShadowOrchestrator().run(
             source_records,
             target_origin=origin,
@@ -5467,7 +5522,10 @@ async def _run_cross_principal_witness_only(
             peer_records=peer_records,
             peer_world_id=peer.persona_id,
         )
-        proposals = shadow.proposals.proposals if shadow.proposals else ()
+        proposals = (
+            shadow.proposals.proposals
+            if retained_pair_indicated and shadow.proposals else ()
+        )
         proposal_refs = sorted({item.proposal_id for item in proposals})[:16]
         response = {
             "kind": "cross_principal_witness_only",

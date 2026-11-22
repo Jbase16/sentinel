@@ -281,6 +281,33 @@ def validate_capture_url(value: Any) -> str:
     return target_url
 
 
+def validate_retained_peer_url(target_url: str, peer_url: str) -> str:
+    """Confine a retained peer read to a different ID on the same object route."""
+
+    target = urlsplit(validate_capture_url(target_url))
+    peer_url = validate_capture_url(peer_url)
+    peer = urlsplit(peer_url)
+    if (
+        (target.scheme.lower(), (target.hostname or "").lower(), target.port)
+        != (peer.scheme.lower(), (peer.hostname or "").lower(), peer.port)
+        or target.query or peer.query or target.fragment or peer.fragment
+    ):
+        raise ValueError("retained peer URL must use the target origin without query or fragment")
+    target_parent, separator, target_id = target.path.rpartition("/")
+    peer_parent, peer_separator, peer_id = peer.path.rpartition("/")
+    if (
+        not separator or not peer_separator or not target_parent
+        or target_parent != peer_parent
+        or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", target_id)
+        or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", peer_id)
+        or not any(character.isdigit() for character in target_id)
+        or not any(character.isdigit() for character in peer_id)
+        or target_id == peer_id
+    ):
+        raise ValueError("retained peer URL must differ only in its object identifier")
+    return peer_url
+
+
 def _validated_persona_id(value: Any, *, optional: bool = False) -> Optional[str]:
     persona_id = str(value or "").strip() or None
     if persona_id is None and optional:
@@ -577,13 +604,18 @@ async def capture_persona_interaction_snapshot(
 
 
 async def _begin_owned_capture(
-    *, owner_id: str, target_url: str, persona_id: Optional[str]
+    *, owner_id: str, target_url: str, persona_id: Optional[str],
+    lab_correlation_id: Optional[str] = None,
 ) -> str:
     global ACTIVE_CAPTURE_PATH, ACTIVE_CAPTURE_PERSONA_ID, ACTIVE_CAPTURE_SESSION_ID
     if ACTIVE_CAPTURE_OWNER_ID != owner_id:
         raise RuntimeError("capture owner lost exclusive access")
     if ACTIVE_CAPTURE_PATH is not None:
         raise RuntimeError("capture owner already has an active persona")
+    if lab_correlation_id is not None and re.fullmatch(
+        r"lab:[0-9a-f]{32}", lab_correlation_id
+    ) is None:
+        raise ValueError("invalid lab correlation identifier")
     await _wait_for_node()
     if ACTIVE_CAPTURE_OWNER_ID != owner_id:
         raise RuntimeError("capture owner lost exclusive access")
@@ -624,7 +656,12 @@ async def _begin_owned_capture(
         await node_manager.send_command({
             "command": "navigate",
             "request_id": str(uuid.uuid4()),
-            "args": {"url": target_url, **({"persona": persona_id} if persona_id else {})}
+            "args": {
+                "url": target_url,
+                **({"persona": persona_id} if persona_id else {}),
+                **({"lab_correlation_id": lab_correlation_id}
+                   if lab_correlation_id else {}),
+            }
         })
     except Exception as exc:
         ACTIVE_CAPTURE_PATH = None
@@ -746,6 +783,14 @@ async def _persona_current_url(persona_id: str) -> str:
         timeout=10.0,
     )
     return validate_capture_url(result)
+
+
+async def retained_persona_url(persona_id: str) -> str:
+    """Read the registered window URL for a bounded witness preflight."""
+
+    validated = _validated_persona_id(persona_id) or ""
+    await validate_persona_windows((validated,))
+    return await _persona_current_url(validated)
 
 
 def _paired_capture_url(
@@ -1250,8 +1295,12 @@ async def resolve_interaction_navigation(
 async def capture_persona_pair(
     *, target_url: str, source_persona_id: str, peer_persona_id: str,
     prefer_target_url: bool = False,
+    retained_peer_url: Optional[str] = None,
+    lab_correlation_id: Optional[str] = None,
 ) -> Tuple[PersonaCaptureArtifact, PersonaCaptureArtifact, Tuple[str, ...]]:
     target_url = validate_capture_url(target_url)
+    if retained_peer_url is not None:
+        retained_peer_url = validate_retained_peer_url(target_url, retained_peer_url)
     source_persona_id = _validated_persona_id(source_persona_id) or ""
     peer_persona_id = _validated_persona_id(peer_persona_id) or ""
     if source_persona_id == peer_persona_id:
@@ -1262,6 +1311,9 @@ async def capture_persona_pair(
         artifacts: List[PersonaCaptureArtifact] = []
         try:
             await validate_persona_windows((source_persona_id, peer_persona_id))
+            if retained_peer_url is not None:
+                if await _persona_current_url(peer_persona_id) != retained_peer_url:
+                    raise PersonaWindowUnavailable("retained peer URL changed before capture")
             capture_url = (
                 target_url if prefer_target_url else _paired_capture_url(
                     target_url,
@@ -1270,10 +1322,19 @@ async def capture_persona_pair(
                 )
             )
             for persona_id in (source_persona_id, peer_persona_id):
+                persona_capture_url = (
+                    retained_peer_url
+                    if retained_peer_url is not None and persona_id == peer_persona_id
+                    else capture_url
+                )
+                if retained_peer_url is not None and persona_id == peer_persona_id:
+                    if await _persona_current_url(peer_persona_id) != retained_peer_url:
+                        raise PersonaWindowUnavailable("retained peer URL changed before capture")
                 path = await _begin_owned_capture(
                     owner_id=owner_id,
-                    target_url=capture_url,
+                    target_url=persona_capture_url,
                     persona_id=persona_id,
+                    lab_correlation_id=lab_correlation_id,
                 )
                 await _wait_for_capture_quiescence()
                 summary = await _finish_owned_capture(
@@ -1316,15 +1377,22 @@ async def capture_persona_pair(
             _release_capture_owner(owner_id)
     if len(artifacts) != 2:
         raise RuntimeError("paired capture did not produce two isolated artifacts")
-    if urlsplit(artifacts[0].page_url)._replace(
-        query="", fragment=""
-    ) != urlsplit(artifacts[1].page_url)._replace(query="", fragment=""):
-        raise RuntimeError("persona captures resolved to different pages")
+    if retained_peer_url is None:
+        if urlsplit(artifacts[0].page_url)._replace(
+            query="", fragment=""
+        ) != urlsplit(artifacts[1].page_url)._replace(query="", fragment=""):
+            raise RuntimeError("persona captures resolved to different pages")
+    elif (
+        artifacts[0].page_url != target_url
+        or artifacts[1].page_url != retained_peer_url
+    ):
+        raise RuntimeError("retained persona capture left its object URL")
     return artifacts[0], artifacts[1], script_urls
 
 
 async def capture_persona_once(
-    *, target_url: str, persona_id: str
+    *, target_url: str, persona_id: str,
+    lab_correlation_id: Optional[str] = None,
 ) -> PersonaCaptureArtifact:
     """Capture one already authenticated owned window for passive election."""
     target_url = validate_capture_url(target_url)
@@ -1338,6 +1406,7 @@ async def capture_persona_once(
                 owner_id=owner_id,
                 target_url=target_url,
                 persona_id=persona_id,
+                lab_correlation_id=lab_correlation_id,
             )
             await _wait_for_capture_quiescence()
             summary = await _finish_owned_capture(

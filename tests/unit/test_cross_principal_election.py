@@ -50,19 +50,20 @@ def sources(monkeypatch, tmp_path):
     return vault, alice, bob, carol
 
 
-def _envelope(*, provisioned=(), signup=(), recipe_id=None, **overrides):
+def _envelope(*, provisioned=(), signup=(), recipe_id=None,
+              origin=ORIGIN, **overrides):
     kwargs = dict(
         researcher_identity="researcher",
         target_handle="election-target",
-        authorized_origins=[ORIGIN],
+        authorized_origins=[origin],
         authorization_basis="operator-owned test",
         allowed_workflows=["behavioral_object_authorization", "signup-service"],
         disclosure_attestation=True,
         max_accounts_per_service=2,
-        provisioned_persona_ids_by_origin={ORIGIN: list(provisioned)},
-        signup_persona_ids_by_origin={ORIGIN: list(signup)},
+        provisioned_persona_ids_by_origin={origin: list(provisioned)},
+        signup_persona_ids_by_origin={origin: list(signup)},
         signup_recipe_ids_by_origin=(
-            {ORIGIN: recipe_id} if recipe_id is not None else {}
+            {origin: recipe_id} if recipe_id is not None else {}
         ),
     )
     kwargs.update(overrides)
@@ -257,15 +258,17 @@ async def test_provisioned_draw_feeds_existing_one_click_inputs(sources, monkeyp
     from core.server.routers import foundry
 
     _, alice, bob, carol = sources
+    val_origin = "https://app.sentinel-lab.test:8443"
     envelope = _envelope(
         provisioned=(alice.persona_id, bob.persona_id, carol.persona_id),
+        origin=val_origin,
     )
     captured = []
     routed = []
 
-    async def capture(*, target_url, persona_id):
-        captured.append(persona_id)
-        return _capture(persona_id, _record(persona_id))
+    async def capture(*, target_url, persona_id, lab_correlation_id):
+        captured.append((persona_id, lab_correlation_id))
+        return _capture(persona_id, _record(persona_id, origin=val_origin))
 
     async def witness(request, _):
         routed.append(request)
@@ -280,6 +283,7 @@ async def test_provisioned_draw_feeds_existing_one_click_inputs(sources, monkeyp
             "orchestration_receipt": {
                 "receipt_id": "behavioral-" + "a" * 64,
                 "state": "completed",
+                "reused": False,
             },
         }
 
@@ -287,7 +291,7 @@ async def test_provisioned_draw_feeds_existing_one_click_inputs(sources, monkeyp
     monkeypatch.setattr(foundry, "run_behavioral_authorization_from_url_endpoint", witness)
     result = await scan.run_cross_principal_election(
         ScanRequest(
-            target=f"{ORIGIN}/rest/basket/1", mode="bug_bounty",
+            target=f"{val_origin}/rest/basket/1", mode="bug_bounty",
             authorization_envelope_id=envelope.envelope_id,
         ),
         session=_session(),
@@ -299,13 +303,431 @@ async def test_provisioned_draw_feeds_existing_one_click_inputs(sources, monkeyp
         "source_capture_complete", "ownership_indication_observed",
         "paired_worlds_ready", "planner_elected", "witness_constructed",
     ]
-    assert captured == [alice.persona_id]
+    assert len(captured) == 1
+    assert captured[0][0] == alice.persona_id
+    assert captured[0][1].startswith("lab:")
+    assert len(captured[0][1]) == 36
+    assert result["lab_correlation_id"] == captured[0][1]
     assert len(routed) == 1
     assert routed[0].witness_only is True
+    assert routed[0]._use_retained_peer_url is True
+    assert routed[0]._lab_correlation_id == captured[0][1]
     assert routed[0].source_persona_id == alice.persona_id
     assert routed[0].peer_persona_id == bob.persona_id
     assert carol.persona_id not in (routed[0].source_persona_id, routed[0].peer_persona_id)
     assert all(result[flag] is False for flag in FLAGS)
+
+
+@pytest.mark.asyncio
+async def test_reused_retained_witness_cannot_elect(sources, monkeypatch):
+    from core.server import cross_principal_scan as scan
+    from core.server.routers import foundry
+
+    _, alice, bob, _ = sources
+    origin = "https://app.sentinel-lab.test:8443"
+    envelope = _envelope(
+        provisioned=(alice.persona_id, bob.persona_id), origin=origin
+    )
+
+    async def capture(*, target_url, persona_id, lab_correlation_id):
+        return _capture(persona_id, _record(persona_id, origin=origin))
+
+    async def witness(request, _):
+        assert request._use_retained_peer_url is True
+        return {
+            "kind": "cross_principal_witness_only",
+            "status": "constructed",
+            "witness_run_id": stable_hash("behavioral_shadow_run", {"reused": True}),
+            "proposal_count": 1,
+            "proposal_refs": [stable_hash("authorization_proposal", {"reused": True})],
+            "finding": None,
+            **{flag: False for flag in FLAGS},
+            "orchestration_receipt": {
+                "receipt_id": "behavioral-" + "a" * 64,
+                "state": "completed",
+                "reused": True,
+            },
+        }
+
+    monkeypatch.setattr(scan, "capture_persona_once", capture)
+    monkeypatch.setattr(foundry, "run_behavioral_authorization_from_url_endpoint", witness)
+    session = _session()
+    result = await scan.run_cross_principal_election(
+        ScanRequest(
+            target=f"{origin}/rest/basket/1", mode="bug_bounty",
+            authorization_envelope_id=envelope.envelope_id,
+        ),
+        session=session,
+    )
+    assert result["status"] == "blocked"
+    assert result["reason"] == "witness_receipt_reused"
+    assert "cross_principal_election" not in session.knowledge
+    assert all(result[flag] is False for flag in FLAGS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("account_source", ("signup", "mixed"))
+async def test_reused_val_witness_cannot_elect_with_signup_source(
+    sources, monkeypatch, account_source
+):
+    from core.server import cross_principal_scan as scan
+    from core.server.routers import foundry
+
+    _, alice, bob, _ = sources
+    origin = "https://app.sentinel-lab.test:8443"
+    envelope = _envelope(
+        provisioned=(alice.persona_id,) if account_source == "mixed" else (),
+        signup=(bob.persona_id,) if account_source == "mixed" else (
+            alice.persona_id, bob.persona_id
+        ),
+        recipe_id="d" * 32,
+        origin=origin,
+    )
+
+    async def signup_window(*_args, **_kwargs):
+        return None
+
+    async def capture(*, target_url, persona_id, lab_correlation_id):
+        assert lab_correlation_id.startswith("lab:")
+        return _capture(persona_id, _record(persona_id, origin=origin))
+
+    async def witness(request, _):
+        assert request._use_retained_peer_url is False
+        assert request._lab_correlation_id.startswith("lab:")
+        return {
+            "kind": "cross_principal_witness_only",
+            "status": "constructed",
+            "witness_run_id": stable_hash("behavioral_shadow_run", {"reused": True}),
+            "proposal_count": 1,
+            "proposal_refs": [stable_hash("authorization_proposal", {"reused": True})],
+            "finding": None,
+            **{flag: False for flag in FLAGS},
+            "orchestration_receipt": {
+                "receipt_id": "behavioral-" + "a" * 64,
+                "state": "completed",
+                "reused": True,
+            },
+        }
+
+    monkeypatch.setattr(scan, "_ensure_signup_window", signup_window)
+    monkeypatch.setattr(scan, "capture_persona_once", capture)
+    monkeypatch.setattr(foundry, "run_behavioral_authorization_from_url_endpoint", witness)
+    session = _session()
+    result = await scan.run_cross_principal_election(
+        ScanRequest(
+            target=f"{origin}/rest/basket/1", mode="bug_bounty",
+            authorization_envelope_id=envelope.envelope_id,
+        ),
+        session=session,
+    )
+    assert result["status"] == "blocked"
+    assert result["reason"] == "witness_receipt_reused"
+    assert "cross_principal_election" not in session.knowledge
+    assert all(result[flag] is False for flag in FLAGS)
+
+
+@pytest.mark.asyncio
+async def test_retained_provisioned_document_pair_constructs_passive_witness(
+    sources, monkeypatch
+):
+    from core.server.routers import driver, foundry
+
+    _, alice, bob, _ = sources
+    envelope = _envelope(provisioned=(alice.persona_id, bob.persona_id))
+    source_url = f"{ORIGIN}/api/documents/doc-alice-0001"
+    peer_url = f"{ORIGIN}/api/documents/doc-bob-0001"
+    routed = []
+
+    async def peer_window(_persona_id):
+        return peer_url
+
+    async def pair(**kwargs):
+        routed.append(kwargs)
+        return (
+            _capture(alice.persona_id, {
+                "persona_id": alice.persona_id, "method": "GET",
+                "url": source_url, "response_status": 200,
+                "response_body": json.dumps({"owner": {"id": "usr-alice-0001"}}),
+            }),
+            _capture(bob.persona_id, {
+                "persona_id": bob.persona_id, "method": "GET",
+                "url": peer_url, "response_status": 200,
+                "response_body": json.dumps({"owner": {"id": "usr-bob-0001"}}),
+            }),
+            (),
+        )
+
+    monkeypatch.setattr(driver, "ensure_capture_available", lambda: None)
+    monkeypatch.setattr(driver, "validate_persona_windows", lambda _ids: asyncio.sleep(0))
+    monkeypatch.setattr(driver, "retained_persona_url", peer_window)
+    monkeypatch.setattr(driver, "capture_persona_pair", pair)
+    request = foundry.RunBehavioralAuthorizationFromURLRequest(
+        target_url=source_url, envelope_id=envelope.envelope_id,
+        source_persona_id=alice.persona_id, peer_persona_id=bob.persona_id,
+        witness_only=True,
+    )
+    request._use_retained_peer_url = True
+    request._lab_correlation_id = "lab:" + "a" * 32
+    result = await foundry.run_behavioral_authorization_from_url_endpoint(
+        request, _=True
+    )
+    assert result["status"] == "constructed"
+    assert result["proposal_count"] > 0
+    assert routed[0]["retained_peer_url"] == peer_url
+    assert result["finding"] is None
+    assert all(result[flag] is False for flag in FLAGS)
+
+
+@pytest.mark.asyncio
+async def test_retained_witness_receipt_is_fresh_for_each_scan(sources, monkeypatch):
+    from core.server.routers import driver, foundry
+
+    _, alice, bob, _ = sources
+    envelope = _envelope(provisioned=(alice.persona_id, bob.persona_id))
+    source_url = f"{ORIGIN}/api/documents/doc-alice-0001"
+    peer_url = f"{ORIGIN}/api/documents/doc-bob-0001"
+    captures = []
+
+    async def peer_window(_persona_id):
+        return peer_url
+
+    async def pair(**kwargs):
+        captures.append(kwargs)
+        return (
+            _capture(alice.persona_id, {
+                "persona_id": alice.persona_id, "method": "GET",
+                "url": source_url, "response_status": 200,
+                "response_body": json.dumps({"owner": {"id": "usr-alice-0001"}}),
+            }),
+            _capture(bob.persona_id, {
+                "persona_id": bob.persona_id, "method": "GET",
+                "url": peer_url, "response_status": 200,
+                "response_body": json.dumps({"owner": {"id": "usr-bob-0001"}}),
+            }),
+            (),
+        )
+
+    def request(correlation_id):
+        value = foundry.RunBehavioralAuthorizationFromURLRequest(
+            target_url=source_url, envelope_id=envelope.envelope_id,
+            source_persona_id=alice.persona_id, peer_persona_id=bob.persona_id,
+            witness_only=True,
+        )
+        value._use_retained_peer_url = True
+        value._lab_correlation_id = correlation_id
+        return value
+
+    monkeypatch.setattr(driver, "ensure_capture_available", lambda: None)
+    monkeypatch.setattr(driver, "validate_persona_windows", lambda _ids: asyncio.sleep(0))
+    monkeypatch.setattr(driver, "retained_persona_url", peer_window)
+    monkeypatch.setattr(driver, "capture_persona_pair", pair)
+    first = await foundry.run_behavioral_authorization_from_url_endpoint(
+        request("lab:" + "a" * 32), _=True
+    )
+    retry = await foundry.run_behavioral_authorization_from_url_endpoint(
+        request("lab:" + "a" * 32), _=True
+    )
+    second = await foundry.run_behavioral_authorization_from_url_endpoint(
+        request("lab:" + "b" * 32), _=True
+    )
+
+    assert first["status"] == retry["status"] == second["status"] == "constructed"
+    assert first["orchestration_receipt"]["reused"] is False
+    assert retry["orchestration_receipt"]["reused"] is True
+    assert second["orchestration_receipt"]["reused"] is False
+    assert first["orchestration_receipt"]["receipt_id"] == retry["orchestration_receipt"]["receipt_id"]
+    assert first["orchestration_receipt"]["receipt_id"] != second["orchestration_receipt"]["receipt_id"]
+    assert [item["lab_correlation_id"] for item in captures] == [
+        "lab:" + "a" * 32, "lab:" + "b" * 32,
+    ]
+    assert all(result["finding"] is None for result in (first, retry, second))
+    assert all(result[flag] is False for result in (first, retry, second) for flag in FLAGS)
+
+
+@pytest.mark.asyncio
+async def test_new_retained_scan_cannot_replay_witness_after_peer_loses_login(
+    sources, monkeypatch
+):
+    from core.server.routers import driver, foundry
+
+    _, alice, bob, _ = sources
+    envelope = _envelope(provisioned=(alice.persona_id, bob.persona_id))
+    source_url = f"{ORIGIN}/api/documents/doc-alice-0001"
+    peer_url = f"{ORIGIN}/api/documents/doc-bob-0001"
+    peer_status = [200]
+    captures = []
+
+    async def peer_window(_persona_id):
+        return peer_url
+
+    async def pair(**kwargs):
+        captures.append(kwargs)
+        return (
+            _capture(alice.persona_id, {
+                "persona_id": alice.persona_id, "method": "GET",
+                "url": source_url, "response_status": 200,
+                "response_body": json.dumps({"owner": {"id": "usr-alice-0001"}}),
+            }),
+            _capture(bob.persona_id, {
+                "persona_id": bob.persona_id, "method": "GET",
+                "url": peer_url, "response_status": peer_status[0],
+                "response_body": json.dumps(
+                    {"owner": {"id": "usr-bob-0001"}}
+                    if peer_status[0] == 200 else {"detail": "login required"}
+                ),
+            }),
+            (),
+        )
+
+    def request(correlation_id):
+        value = foundry.RunBehavioralAuthorizationFromURLRequest(
+            target_url=source_url, envelope_id=envelope.envelope_id,
+            source_persona_id=alice.persona_id, peer_persona_id=bob.persona_id,
+            witness_only=True,
+        )
+        value._use_retained_peer_url = True
+        value._lab_correlation_id = correlation_id
+        return value
+
+    monkeypatch.setattr(driver, "ensure_capture_available", lambda: None)
+    monkeypatch.setattr(driver, "validate_persona_windows", lambda _ids: asyncio.sleep(0))
+    monkeypatch.setattr(driver, "retained_persona_url", peer_window)
+    monkeypatch.setattr(driver, "capture_persona_pair", pair)
+    first = await foundry.run_behavioral_authorization_from_url_endpoint(
+        request("lab:" + "a" * 32), _=True
+    )
+    peer_status[0] = 401
+    second = await foundry.run_behavioral_authorization_from_url_endpoint(
+        request("lab:" + "b" * 32), _=True
+    )
+
+    assert first["status"] == "constructed"
+    assert second["status"] == "captured_no_proposal"
+    assert second["proposal_count"] == 0
+    assert second["orchestration_receipt"]["reused"] is False
+    assert first["orchestration_receipt"]["receipt_id"] != second["orchestration_receipt"]["receipt_id"]
+    assert [item["lab_correlation_id"] for item in captures] == [
+        "lab:" + "a" * 32, "lab:" + "b" * 32,
+    ]
+    assert second["finding"] is None
+    assert all(second[flag] is False for flag in FLAGS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("correlation_id", (None, "invalid"))
+async def test_retained_witness_requires_scan_correlation_before_receipt(
+    sources, tmp_path, correlation_id
+):
+    from core.server.routers import foundry
+
+    _, alice, bob, _ = sources
+    envelope = _envelope(provisioned=(alice.persona_id, bob.persona_id))
+    request = foundry.RunBehavioralAuthorizationFromURLRequest(
+        target_url=f"{ORIGIN}/api/documents/doc-alice-0001",
+        envelope_id=envelope.envelope_id,
+        source_persona_id=alice.persona_id,
+        peer_persona_id=bob.persona_id,
+        witness_only=True,
+    )
+    request._use_retained_peer_url = True
+    request._lab_correlation_id = correlation_id
+    with pytest.raises(HTTPException, match="retained witness requires") as denied:
+        await foundry.run_behavioral_authorization_from_url_endpoint(
+            request, _=True
+        )
+    assert denied.value.status_code == 409
+    assert not list((tmp_path / "receipts").rglob("*"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("peer_status, peer_body", (
+    (401, {"detail": "login required"}),
+    (200, {"owner": {"id": "usr-alice-0001"}}),
+))
+async def test_retained_peer_without_distinct_owner_cannot_construct_witness(
+    sources, monkeypatch, peer_status, peer_body
+):
+    from core.server.routers import driver, foundry
+
+    _, alice, bob, _ = sources
+    envelope = _envelope(provisioned=(alice.persona_id, bob.persona_id))
+    source_url = f"{ORIGIN}/api/documents/doc-alice-0001"
+    peer_url = f"{ORIGIN}/api/documents/doc-bob-0001"
+
+    async def peer_window(_persona_id):
+        return peer_url
+
+    async def pair(**_kwargs):
+        return (
+            _capture(alice.persona_id, {
+                "persona_id": alice.persona_id, "method": "GET",
+                "url": source_url, "response_status": 200,
+                "response_body": json.dumps({"owner": {"id": "usr-alice-0001"}}),
+            }),
+            _capture(bob.persona_id, {
+                "persona_id": bob.persona_id, "method": "GET",
+                "url": peer_url, "response_status": peer_status,
+                "response_body": json.dumps(peer_body),
+            }),
+            (),
+        )
+
+    monkeypatch.setattr(driver, "ensure_capture_available", lambda: None)
+    monkeypatch.setattr(driver, "validate_persona_windows", lambda _ids: asyncio.sleep(0))
+    monkeypatch.setattr(driver, "retained_persona_url", peer_window)
+    monkeypatch.setattr(driver, "capture_persona_pair", pair)
+    request = foundry.RunBehavioralAuthorizationFromURLRequest(
+        target_url=source_url, envelope_id=envelope.envelope_id,
+        source_persona_id=alice.persona_id, peer_persona_id=bob.persona_id,
+        witness_only=True,
+    )
+    request._use_retained_peer_url = True
+    request._lab_correlation_id = "lab:" + "a" * 32
+    result = await foundry.run_behavioral_authorization_from_url_endpoint(
+        request, _=True
+    )
+    assert result["status"] == "captured_no_proposal"
+    assert result["proposal_count"] == 0
+    assert all(result[flag] is False for flag in FLAGS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("peer_path", (
+    "https://outside.test/api/documents/doc-bob-0001",
+    f"{ORIGIN}/api/projects/doc-bob-0001",
+    f"{ORIGIN}/api/documents/doc-alice-0001",
+    f"{ORIGIN}/api/documents/doc-bob-0001?token=secret",
+))
+async def test_retained_peer_url_is_denied_before_receipt_or_capture(
+    sources, monkeypatch, tmp_path, peer_path
+):
+    from core.server.routers import driver, foundry
+
+    _, alice, bob, _ = sources
+    envelope = _envelope(provisioned=(alice.persona_id, bob.persona_id))
+
+    async def peer_window(_persona_id):
+        return peer_path
+
+    async def forbidden_capture(**_kwargs):
+        raise AssertionError("invalid peer URL must not start capture")
+
+    monkeypatch.setattr(driver, "ensure_capture_available", lambda: None)
+    monkeypatch.setattr(driver, "validate_persona_windows", lambda _ids: asyncio.sleep(0))
+    monkeypatch.setattr(driver, "retained_persona_url", peer_window)
+    monkeypatch.setattr(driver, "capture_persona_pair", forbidden_capture)
+    request = foundry.RunBehavioralAuthorizationFromURLRequest(
+        target_url=f"{ORIGIN}/api/documents/doc-alice-0001",
+        envelope_id=envelope.envelope_id,
+        source_persona_id=alice.persona_id, peer_persona_id=bob.persona_id,
+        witness_only=True,
+    )
+    request._use_retained_peer_url = True
+    request._lab_correlation_id = "lab:" + "a" * 32
+    with pytest.raises(HTTPException) as denied:
+        await foundry.run_behavioral_authorization_from_url_endpoint(request, _=True)
+    assert denied.value.status_code == 409
+    assert not list((tmp_path / "receipts").rglob("*"))
 
 
 @pytest.mark.asyncio

@@ -137,7 +137,8 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
                     if let url = args["url"] as? String {
                         result = try await navigate(
                             url: url,
-                            personaId: args["persona"] as? String
+                            personaId: args["persona"] as? String,
+                            labCorrelationId: args["lab_correlation_id"] as? String
                         )
                     }
                 case "click":
@@ -396,9 +397,12 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
         return window
     }
     
-    @MainActor private func navigate(url: String, personaId: String? = nil) async throws -> String {
+    @MainActor private func navigate(
+        url: String, personaId: String? = nil,
+        labCorrelationId: String? = nil
+    ) async throws -> String {
         let b = try getBrowser(personaId: personaId)
-        try await b.navigate(url: url)
+        try await b.navigate(url: url, labCorrelationId: labCorrelationId)
         return "ok"
     }
     

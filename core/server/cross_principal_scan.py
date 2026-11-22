@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import time
+import uuid
 from typing import Any, Dict, Optional, TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 
@@ -105,14 +107,28 @@ async def run_cross_principal_election(
     if envelope_id is None:
         return None
     trace: list[str] = []
+    lab_correlation_id: Optional[str] = None
 
     def finish(status: str, reason: str, **values: Any) -> Dict[str, Any]:
-        return _summary(status, reason, trace=list(trace), **values)
+        correlation = (
+            {"lab_correlation_id": lab_correlation_id}
+            if lab_correlation_id is not None
+            and "source_capture_complete" in trace else {}
+        )
+        return _summary(status, reason, trace=list(trace), **correlation, **values)
 
     target = canonical_origin(req.target)
     if target is None:
         return finish("declined", "invalid_target_origin")
     origin = target.as_url()
+    origin_parts = urlsplit(origin)
+    val_origin = (
+        origin_parts.scheme == "https"
+        and origin_parts.hostname == "app.sentinel-lab.test"
+    )
+    lab_correlation_id = (
+        f"lab:{uuid.uuid4().hex}" if val_origin else None
+    )
     envelope = get_envelope(envelope_id)
     if envelope is None:
         return finish("declined", "authorization_unavailable")
@@ -135,9 +151,14 @@ async def run_cross_principal_election(
             )
         trace.append("source_world_ready")
 
+        capture_kwargs = (
+            {"lab_correlation_id": lab_correlation_id}
+            if lab_correlation_id is not None else {}
+        )
         capture = await capture_persona_once(
             target_url=req.target,
             persona_id=first.persona_id,
+            **capture_kwargs,
         )
         trace.append("source_capture_complete")
         indicated = observed_ownership_records(
@@ -184,15 +205,19 @@ async def run_cross_principal_election(
             run_behavioral_authorization_from_url_endpoint,
         )
 
+        witness_request = RunBehavioralAuthorizationFromURLRequest(
+            target_url=req.target,
+            envelope_id=envelope.envelope_id,
+            source_persona_id=pair[0].persona_id,
+            peer_persona_id=pair[1].persona_id,
+            witness_only=True,
+        )
+        witness_request._use_retained_peer_url = val_origin and all(
+            item in sources.provisioned for item in pair
+        )
+        witness_request._lab_correlation_id = lab_correlation_id
         witness = await run_behavioral_authorization_from_url_endpoint(
-            RunBehavioralAuthorizationFromURLRequest(
-                target_url=req.target,
-                envelope_id=envelope.envelope_id,
-                source_persona_id=pair[0].persona_id,
-                peer_persona_id=pair[1].persona_id,
-                witness_only=True,
-            ),
-            _=True,
+            witness_request, _=True
         )
         if (
             witness.get("kind") != "cross_principal_witness_only"
@@ -200,6 +225,11 @@ async def run_cross_principal_election(
             or witness.get("finding") is not None
         ):
             raise RuntimeError("witness route returned authority")
+        receipt = witness.get("orchestration_receipt")
+        if lab_correlation_id is not None and (
+            not isinstance(receipt, dict) or receipt.get("reused") is not False
+        ):
+            return finish("blocked", "witness_receipt_reused")
         if witness.get("status") != "constructed" or not witness.get("proposal_count"):
             trace.append("paired_capture_no_proposal")
             return finish(
