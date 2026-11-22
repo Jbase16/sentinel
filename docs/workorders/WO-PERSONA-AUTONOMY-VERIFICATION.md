@@ -84,3 +84,30 @@ Two newly verified synthetic accounts were saved in the Foundry vault and signed
 | No indication | A preflight native capture of authenticated `/settings` had one 200 GET and zero owner-bearing object GETs. Session `54bb663b-ea29-4fe1-b6cd-17401e666892` completed with `declined / ownership_indication_unavailable`, source-only trace, no receipt, and zero canonical findings. | The VAL ledger recorded one correlated 200 GET of `/settings` under `lab:22159ef817e04db8b754ff3be325f8e2`, with no peer document GET. The witness-only receipt count remained one. |
 
 The positive durable receipt `behavioral-400742a34a85b24c8749b8d57c03c44ae5054170a342474fb2acd49b39bfd2b7` is completed, has `kind=cross_principal_witness_only`, `finding=null`, one proposal reference, and all six authority flags false. Its capture pair records one bounded source request and one bounded peer request, with neither limit reached. The retained native capture files show 200 JSON document GETs with Alice's and Bob's distinct `owner.id` values; their capture times match the three correlated target-ledger entries. The Foundry persona signup-audit endpoints returned zero records for these manually created accounts; the signed envelope proof, native responses, durable receipt, and independent target ledger support the bounded local observation. This is not an external verifier acceptance, a canonical finding, a `live_observed` receipt, or payout evidence.
+
+## Exact-build local rerun at `44c2444`
+
+The local code commit was
+`44c2444e0e4d13921a2a9608bb94f42357663c46`. A fresh backend process from that
+checkout served `127.0.0.1:8766` (PID `77722`). A new Debug build from the same
+checkout launched the native app (PID `79722`); its executable SHA-256 was
+`7fbab17798198c301e31babdbefe04921a7d3f0c3d9db1c671dbd7f09ba8486c`.
+The app had established connections to port `8766`. The native build exited zero.
+The fresh approved envelope `dce79b0197664d198602c5137a736a40` signed only
+`https://app.sentinel-lab.test:8443`, `behavioral_object_authorization`, the retained
+Alice/Bob vault IDs in that order, and a two-account budget. Both retained windows
+were signed in; the scan itself did not log in. It used existing provisioned
+accounts without a signup source or recipe. The target remained the VAL HTTPS edge,
+with strict host scope and only `httpx`.
+
+| Run | Exact-build scan result | Target-side and durable check |
+| --- | --- | --- |
+| Positive | Session `90328337-77ef-41b9-90d6-f109c02d03ae` completed with `witness_constructed`, `account_source=provisioned`, one proposal, the required ordered trace, and zero canonical findings or issues. All six authority flags were false. | Under `lab:1f2302d434814d6286986e4d268fe9f8`, the VAL target ledger recorded three 200 HTTPS GETs on `app.sentinel-lab.test:8443`: Alice's document twice and Bob's once. Fresh completed receipt `behavioral-ecf50a8c177e5ef3773e0b5ed94ce0b21686baa54f0a39c0b7932b2e85985698` has `kind=cross_principal_witness_only`, `finding=null`, one proposal reference, one bounded source and one bounded peer record, and all six flags false. |
+| No envelope | Session `563d8481-3743-4e39-b705-4f7ca53eb442` completed on Alice's document with election `null` and zero canonical findings or issues. | The witness-only receipt count stayed at two (the earlier local receipt plus this rerun's positive receipt); this run created none. |
+| No indication | A fresh Alice native capture of authenticated `/settings` yielded one 200 GET and zero owner-bearing object GETs. Session `95c09c20-cdda-4286-be62-577a48dc05c8` completed with `declined / ownership_indication_unavailable`, source-only trace, no receipt, and zero canonical findings or issues. | Under `lab:4fd20bc7facc43d4a8f71017a06de0cf`, the VAL ledger recorded one 200 HTTPS GET of `/settings` and no Bob document GET. The witness-only receipt count remained two. |
+
+This is a local, build-bound rerun and target-ledger observation. No independent
+external verifier bound an accepted artifact to `44c2444`; `lab-attested`,
+`native-proven`, and `live-observed` are therefore unclaimed. The branch is committed
+locally but not pushed or merged, so the OCB slice remains incomplete under the master
+plan. The witness is not an active proof, canonical finding, or payout claim.
