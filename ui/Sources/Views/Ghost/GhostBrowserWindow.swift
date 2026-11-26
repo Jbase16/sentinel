@@ -469,7 +469,9 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
         }
     }
     
-    public func navigate(url: String) async throws {
+    public func navigate(
+        url: String, labCorrelationId: String? = nil
+    ) async throws {
         guard let nsurl = URL(string: url) else {
             throw NSError(domain: "SND", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid URL"])
         }
@@ -494,11 +496,27 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
             networkCaptureOrigin = origin
         }
         
+        if let labCorrelationId {
+            let valid = labCorrelationId.count == 36
+                && labCorrelationId.hasPrefix("lab:")
+                && labCorrelationId.dropFirst(4).allSatisfy {
+                    $0.isHexDigit && !$0.isUppercase
+                }
+            guard valid else {
+                throw NSError(domain: "SND", code: 400, userInfo: [
+                    NSLocalizedDescriptionKey: "Invalid lab correlation identifier"
+                ])
+            }
+        }
         return try await withCheckedThrowingContinuation { continuation in
             self.mainFrameResponseStatus = 0
             self.mainFrameCorrelationId = ""
             self.navigationContinuation = continuation
-            webView.load(URLRequest(url: nsurl))
+            var request = URLRequest(url: nsurl)
+            if let labCorrelationId {
+                request.setValue(labCorrelationId, forHTTPHeaderField: "X-Lab-Correlation-Id")
+            }
+            webView.load(request)
         }
     }
     

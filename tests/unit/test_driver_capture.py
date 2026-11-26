@@ -832,6 +832,114 @@ def test_paired_capture_preserves_only_a_shared_target_origin_page():
 
 
 @pytest.mark.asyncio
+async def test_retained_peer_capture_uses_distinct_same_route_urls(monkeypatch, tmp_path):
+    source_url = "https://api.example.test/api/documents/doc-alice-0001"
+    peer_url = "https://api.example.test/api/documents/doc-bob-0001"
+    current = {SOURCE_PERSONA_ID: source_url, PEER_PERSONA_ID: peer_url}
+    navigated = []
+
+    async def send_command(payload, timeout=30.0):
+        command = payload["command"]
+        args = payload.get("args", {})
+        if command == "current_url":
+            return current[args["persona"]]
+        if command == "navigate":
+            persona_id = args["persona"]
+            current[persona_id] = args["url"]
+            navigated.append((persona_id, args["url"], args.get("lab_correlation_id")))
+            driver._handle_node_event(
+                "recorded_action",
+                {"event": "recorded_action", "action": {
+                    "action": "network_capture", "persona_id": persona_id,
+                    "capture_session": driver.ACTIVE_CAPTURE_SESSION_ID,
+                    "type": "navigation", "url": args["url"],
+                    "response_status": 200,
+                    "response_body": '{"owner":{"id":"owned"}}',
+                }},
+            )
+        if command in {"interaction_controls", "script_resource_urls"}:
+            return []
+        return "ok"
+
+    monkeypatch.setattr(driver.node_manager, "send_command", send_command)
+    monkeypatch.setattr(driver, "_CAPTURE_MIN_SETTLE_SECONDS", 0.0)
+    monkeypatch.setattr(driver, "_CAPTURE_QUIET_SECONDS", 0.0)
+    monkeypatch.setattr(driver, "_CAPTURE_MAX_SETTLE_SECONDS", 0.2)
+    monkeypatch.setenv("SENTINELFORGE_CAPTURE_STORE", str(tmp_path / "captures"))
+    source, peer, _ = await driver.capture_persona_pair(
+        target_url=source_url,
+        source_persona_id=SOURCE_PERSONA_ID,
+        peer_persona_id=PEER_PERSONA_ID,
+        prefer_target_url=True,
+        retained_peer_url=peer_url,
+        lab_correlation_id="lab:" + "a" * 32,
+    )
+    assert navigated == [
+        (SOURCE_PERSONA_ID, source_url, "lab:" + "a" * 32),
+        (PEER_PERSONA_ID, peer_url, "lab:" + "a" * 32),
+    ]
+    assert source.page_url == source_url
+    assert peer.page_url == peer_url
+    assert driver.ACTIVE_CAPTURE_OWNER_ID is None
+
+
+@pytest.mark.asyncio
+async def test_retained_peer_url_change_after_source_capture_blocks_peer_navigation(
+    monkeypatch, tmp_path
+):
+    source_url = "https://api.example.test/api/documents/doc-alice-0001"
+    peer_url = "https://api.example.test/api/documents/doc-bob-0001"
+    changed_peer_url = "https://api.example.test/api/documents/doc-bob-0002"
+    current = {SOURCE_PERSONA_ID: source_url, PEER_PERSONA_ID: peer_url}
+    navigated = []
+
+    async def send_command(payload, timeout=30.0):
+        command = payload["command"]
+        args = payload.get("args", {})
+        if command == "current_url":
+            return current[args["persona"]]
+        if command == "navigate":
+            persona_id = args["persona"]
+            navigated.append(persona_id)
+            current[persona_id] = args["url"]
+            driver._handle_node_event(
+                "recorded_action",
+                {"event": "recorded_action", "action": {
+                    "action": "network_capture", "persona_id": persona_id,
+                    "capture_session": driver.ACTIVE_CAPTURE_SESSION_ID,
+                    "type": "navigation", "url": args["url"],
+                    "response_status": 200,
+                    "response_body": '{"owner":{"id":"owned"}}',
+                }},
+            )
+        if command == "stop_network_capture" and args["persona"] == SOURCE_PERSONA_ID:
+            current[PEER_PERSONA_ID] = changed_peer_url
+        if command in {"interaction_controls", "script_resource_urls"}:
+            return []
+        return "ok"
+
+    monkeypatch.setattr(driver.node_manager, "send_command", send_command)
+    monkeypatch.setattr(driver, "_CAPTURE_MIN_SETTLE_SECONDS", 0.0)
+    monkeypatch.setattr(driver, "_CAPTURE_QUIET_SECONDS", 0.0)
+    monkeypatch.setattr(driver, "_CAPTURE_MAX_SETTLE_SECONDS", 0.2)
+    monkeypatch.setenv("SENTINELFORGE_CAPTURE_STORE", str(tmp_path / "captures"))
+
+    with pytest.raises(driver.PersonaWindowUnavailable, match="retained peer URL changed"):
+        await driver.capture_persona_pair(
+            target_url=source_url,
+            source_persona_id=SOURCE_PERSONA_ID,
+            peer_persona_id=PEER_PERSONA_ID,
+            prefer_target_url=True,
+            retained_peer_url=peer_url,
+            lab_correlation_id="lab:" + "a" * 32,
+        )
+
+    assert navigated == [SOURCE_PERSONA_ID]
+    assert driver.ACTIVE_CAPTURE_OWNER_ID is None
+    assert driver.ACTIVE_CAPTURE_PATH is None
+
+
+@pytest.mark.asyncio
 async def test_passive_interaction_snapshot_failure_degrades_to_empty(
     monkeypatch,
 ):

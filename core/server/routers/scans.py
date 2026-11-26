@@ -332,6 +332,11 @@ class ScanRequest(BaseModel):
     # Required authority binding for Wraith's high-impact capability/exfiltration
     # helpers. ``owned_lab`` mode alone grants those helpers no execution right.
     owned_lab_manifest: Optional[OwnedLabManifest] = None
+    # Optional signed source of owned identities for autonomous, witness-only
+    # cross-principal election. The request does not name either persona.
+    authorization_envelope_id: Optional[str] = Field(
+        default=None, pattern=r"^[0-9a-f]{32}$"
+    )
     # Optional per-scan knowledge configuration used by internal verification tools.
     # These are intentionally kept minimal and opt-in; missing config simply disables
     # the corresponding internal tools (wraith_persona_diff / wraith_oob_probe).
@@ -506,6 +511,15 @@ class ScanRequest(BaseModel):
             raise ValueError(
                 "behavioral_one_click requires bug_bounty scan mode"
             )
+        if self.authorization_envelope_id is not None:
+            if self.mode not in {"bug_bounty", "owned_lab"}:
+                raise ValueError(
+                    "autonomous cross-principal election requires bug_bounty or owned_lab mode"
+                )
+            if self.behavioral_one_click is not None or self.personas:
+                raise ValueError(
+                    "autonomous election cannot share a scan with explicit persona profiles"
+                )
         return self
 
 
@@ -1873,6 +1887,20 @@ async def begin_scan_logic(req: ScanRequest) -> str:
                     # Store dispatch_tool on state for external callers
                     state.scan_state["_dispatch_tool"] = dispatch_tool
 
+                    if req.authorization_envelope_id is not None:
+                        from core.server.cross_principal_scan import (
+                            run_cross_principal_election,
+                        )
+
+                        election = await run_cross_principal_election(
+                            req, session=session
+                        )
+                        state.scan_state["cross_principal_election"] = election
+                        session.log(
+                            "[behavior] Cross-principal election: "
+                            f"{election['status']} ({election['reason']})"
+                        )
+
                     await reasoning_engine.start_scan(
                         target=req.target,
                         available_tools=allowed_tools,
@@ -2346,6 +2374,7 @@ async def begin_scan_logic(req: ScanRequest) -> str:
                             _bl_sess = (
                                 await acquire_low_priv_session(_bl_origin, _bl_send)
                                 if _bl_mode == ProofMode.LAB
+                                and req.authorization_envelope_id is None
                                 else None
                             )
                             if _bl_sess:
@@ -3179,6 +3208,7 @@ async def get_scan_results():
         },
         "phase_results": {},
         "behavioral_one_click": scan_state.get("behavioral_one_click"),
+        "cross_principal_election": scan_state.get("cross_principal_election"),
         "logs": logs
     }
 

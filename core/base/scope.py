@@ -300,3 +300,42 @@ class ScopeRegistry:
     def resolve(self, raw: str) -> ScopeCheckDecision:
         normalized = self.normalize(raw)
         return self.evaluate(normalized)
+
+    def permits_unrestricted_origin(self, raw: str) -> bool:
+        """Allow browser capture only when no path on this origin is excluded.
+
+        A native page may load more than its main-frame URL. An exact URL or
+        path-only allowance cannot authorize that browser traffic. Path denies
+        are global in this registry, so any such rule makes capture ineligible.
+        """
+
+        origin = canonical_origin(raw)
+        if origin is None:
+            return False
+        target = self.normalize(origin.as_url())
+        if self.evaluate(target).verdict != ScopeDecision.ALLOW:
+            return False
+
+        broad_types = {
+            AssetType.DOMAIN, AssetType.WILDCARD, AssetType.CIDR,
+            AssetType.ORIGIN,
+        }
+        if not any(
+            rule.decision == ScopeDecision.ALLOW
+            and rule.asset_type in broad_types
+            and self._rule_matches(rule, target)
+            for rule in self._rules
+        ):
+            return False
+
+        for rule in self._rules:
+            if rule.decision != ScopeDecision.DENY:
+                continue
+            if rule.asset_type == AssetType.PATH:
+                return False
+            if rule.asset_type == AssetType.URL:
+                if canonical_origin(rule.target) == origin:
+                    return False
+            elif self._rule_matches(rule, target):
+                return False
+        return True

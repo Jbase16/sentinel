@@ -194,6 +194,13 @@ class WorldRequirement:
         }
 
 
+PAIRED_OBJECT_AUTHORIZATION_REQUIREMENT = WorldRequirement(
+    ProofTopology.PAIRED_OWNED_ACCOUNTS,
+    2,
+    required_workflows=_BACKEND_WORKFLOWS["object_authorization"],
+)
+
+
 @dataclass(frozen=True)
 class SecurityWitnessGoal:
     goal_id: str
@@ -434,7 +441,14 @@ class GoalPlanningContext:
                 authorization.context() is AuthorizationContext.APPROVED
             )
             origin_authorized = authorization.authorizes_origin(target_origin)
-            allowed_workflows = tuple(sorted(set(authorization.allowed_workflows)))
+            # Foundry service handles may contain punctuation (for example a
+            # signup recipe's handle). Only the planner's semantic workflow
+            # names enter this analysis contract; authorization itself is
+            # still checked against the unmodified signed envelope.
+            allowed_workflows = tuple(sorted(
+                item for item in set(authorization.allowed_workflows)
+                if _SEMANTIC.fullmatch(item)
+            ))
             max_owned_worlds = authorization.max_accounts_per_service
         owned_refs = tuple(
             sorted({stable_hash("world", value) for value in owned_world_ids})
@@ -922,11 +936,7 @@ def _world_requirement(
         )
     if len(context.owned_world_refs) >= 2:
         return (
-            WorldRequirement(
-                ProofTopology.PAIRED_OWNED_ACCOUNTS,
-                2,
-                required_workflows=_BACKEND_WORKFLOWS["object_authorization"],
-            ),
+            PAIRED_OBJECT_AUTHORIZATION_REQUIREMENT,
             "object_authorization",
         )
     if context.owned_world_refs:
@@ -998,6 +1008,7 @@ class PayoutGoalTopologyPlanner:
         *,
         graph: SecurityObligationGraph,
         context: GoalPlanningContext,
+        indicated_object_authorization_operation_ids: Sequence[str] = (),
         frontier_evidence_refs: Optional[Sequence[str]] = None,
         proposals: Optional[ProposalBatch] = None,
         state_machine: Optional[StateMachineLegalityResult] = None,
@@ -1020,6 +1031,9 @@ class PayoutGoalTopologyPlanner:
             operations,
             graph=graph,
             context=context,
+            indicated_object_authorization_operation_ids=(
+                indicated_object_authorization_operation_ids
+            ),
             frontier_evidence_refs=frontier_evidence_refs,
             proposals=proposals,
             state_machine=state_machine,
@@ -1032,6 +1046,7 @@ class PayoutGoalTopologyPlanner:
         *,
         graph: SecurityObligationGraph,
         context: GoalPlanningContext,
+        indicated_object_authorization_operation_ids: Sequence[str] = (),
         frontier_evidence_refs: Optional[Sequence[str]] = None,
         proposals: Optional[ProposalBatch] = None,
         state_machine: Optional[StateMachineLegalityResult] = None,
@@ -1040,6 +1055,9 @@ class PayoutGoalTopologyPlanner:
     ) -> PayoutGoalPlan:
         if graph.target_ref != context.target_ref:
             raise ValueError("payout goal context target does not match obligation graph")
+        indicated_ids = frozenset(indicated_object_authorization_operation_ids)
+        if any(not _hash_ref(item, "action") for item in indicated_ids):
+            raise ValueError("object authorization indication operation id is invalid")
         frontier_refs = (
             None
             if frontier_evidence_refs is None
@@ -1080,7 +1098,10 @@ class PayoutGoalTopologyPlanner:
         dropped_evidence_refs = 0
         for operation in sorted(operations, key=lambda item: item.operation_id):
             sink = _sink_for_label(operation.label)
-            if sink is None and operation.operation_id in authorization_by_action:
+            if sink is None and (
+                operation.operation_id in authorization_by_action
+                or operation.operation_id in indicated_ids
+            ):
                 # A typed cross-object-read proposal establishes a private-data
                 # boundary even when the route noun itself (for example
                 # ``notes``) does not identify a narrower payout sink.
@@ -1097,6 +1118,10 @@ class PayoutGoalTopologyPlanner:
                         12,
                     )
                 )
+            elif operation.operation_id in indicated_ids:
+                # A typed, externally witnessed ownership indication can elect
+                # a passive topology without claiming a completed counterexample.
+                variants.append((SecurityProperty.OBJECT_AUTHORIZATION, (), 12))
             if operation.operation_id in state_by_terminal:
                 variants.append(
                     (
@@ -1250,6 +1275,7 @@ __all__ = [
     "PayoutGoalPlannerLimits",
     "PayoutGoalTopologyPlanner",
     "PayoutSink",
+    "PAIRED_OBJECT_AUTHORIZATION_REQUIREMENT",
     "ProofTopology",
     "SecurityProperty",
     "SecurityWitnessGoal",

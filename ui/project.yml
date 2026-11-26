@@ -64,6 +64,8 @@ schemes:
         SentinelForge: all
     run:
       config: Debug
+      environmentVariables:
+        SENTINEL_API_PORT: "8766"
     test:
       targets:
         - SentinelForgeTests

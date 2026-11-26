@@ -121,6 +121,12 @@ class AuthorizationEnvelope:
     # vuln-class ids the researcher pre-approved. Empty = none permitted
     # (deny by default).
     allowed_workflows: List[str] = field(default_factory=list)
+    # Origin-bound identity sources for autonomous paired-world planning.
+    # IDs refer to existing, accountable vault personas; no credentials are
+    # stored in the envelope. A recipe binding is the explicit signup opt-in.
+    provisioned_persona_ids_by_origin: Dict[str, List[str]] = field(default_factory=dict)
+    signup_persona_ids_by_origin: Dict[str, List[str]] = field(default_factory=dict)
+    signup_recipe_ids_by_origin: Dict[str, str] = field(default_factory=dict)
     # The constraints — these bound the mechanical work.
     max_accounts_per_service: int = 3
     rate_limit_window_days: int = 30
@@ -139,7 +145,7 @@ class AuthorizationEnvelope:
 
     def expected_signature(self) -> str:
         """Return the digest implied by the load-bearing envelope fields."""
-        material = json.dumps({
+        signed = {
             "researcher_identity": self.researcher_identity,
             "target_handle": self.target_handle,
             "authorized_origins": sorted(self.authorized_origins),
@@ -151,7 +157,18 @@ class AuthorizationEnvelope:
             "legal_posture": self.legal_posture,
             "created_at": self.created_at,
             "expires_at": self.expires_at,
-        }, sort_keys=True)
+        }
+        # Omitted empty bindings preserve pre-election envelope signatures;
+        # adding any identity or signup authority changes the digest.
+        for name in (
+            "provisioned_persona_ids_by_origin",
+            "signup_persona_ids_by_origin",
+            "signup_recipe_ids_by_origin",
+        ):
+            value = getattr(self, name)
+            if value:
+                signed[name] = value
+        material = json.dumps(signed, sort_keys=True)
         return hashlib.sha256(material.encode()).hexdigest()
 
     def _legacy_expected_signature(self) -> str:
@@ -189,6 +206,9 @@ class AuthorizationEnvelope:
         return (
             self.max_accounts_per_service == 3
             and self.rate_limit_window_days == 30
+            and not self.provisioned_persona_ids_by_origin
+            and not self.signup_persona_ids_by_origin
+            and not self.signup_recipe_ids_by_origin
             and hmac.compare_digest(
                 self.attestation_signature,
                 self._legacy_expected_signature(),
@@ -315,6 +335,15 @@ class AuthorizationEnvelope:
             # enforceable controls
             "authorized_origins": list(self.authorized_origins),
             "allowed_workflows": list(self.allowed_workflows),
+            "provisioned_persona_ids_by_origin": {
+                origin: list(ids)
+                for origin, ids in self.provisioned_persona_ids_by_origin.items()
+            },
+            "signup_persona_ids_by_origin": {
+                origin: list(ids)
+                for origin, ids in self.signup_persona_ids_by_origin.items()
+            },
+            "signup_recipe_ids_by_origin": dict(self.signup_recipe_ids_by_origin),
             "max_accounts_per_service": self.max_accounts_per_service,
             "expires_at": self.expires_at,
             # auditability
@@ -334,6 +363,15 @@ class AuthorizationEnvelope:
             "authorization_basis": self.authorization_basis,
             "disclosure_attestation": self.disclosure_attestation,
             "allowed_workflows": list(self.allowed_workflows),
+            "provisioned_persona_ids_by_origin": {
+                origin: list(ids)
+                for origin, ids in self.provisioned_persona_ids_by_origin.items()
+            },
+            "signup_persona_ids_by_origin": {
+                origin: list(ids)
+                for origin, ids in self.signup_persona_ids_by_origin.items()
+            },
+            "signup_recipe_ids_by_origin": dict(self.signup_recipe_ids_by_origin),
             "max_accounts_per_service": self.max_accounts_per_service,
             "rate_limit_window_days": self.rate_limit_window_days,
             "legal_posture": self.legal_posture,
@@ -353,6 +391,15 @@ class AuthorizationEnvelope:
             authorization_basis=d.get("authorization_basis", ""),
             disclosure_attestation=bool(d.get("disclosure_attestation", False)),
             allowed_workflows=list(d.get("allowed_workflows", [])),
+            provisioned_persona_ids_by_origin={
+                str(origin): list(ids)
+                for origin, ids in d.get("provisioned_persona_ids_by_origin", {}).items()
+            },
+            signup_persona_ids_by_origin={
+                str(origin): list(ids)
+                for origin, ids in d.get("signup_persona_ids_by_origin", {}).items()
+            },
+            signup_recipe_ids_by_origin=dict(d.get("signup_recipe_ids_by_origin", {})),
             max_accounts_per_service=int(d.get("max_accounts_per_service", 3)),
             rate_limit_window_days=int(d.get("rate_limit_window_days", 30)),
             legal_posture=d.get("legal_posture", ""),
@@ -423,6 +470,9 @@ def create_envelope(
     authorized_origins: List[str],
     authorization_basis: str,
     allowed_workflows: List[str],
+    provisioned_persona_ids_by_origin: Optional[Dict[str, List[str]]] = None,
+    signup_persona_ids_by_origin: Optional[Dict[str, List[str]]] = None,
+    signup_recipe_ids_by_origin: Optional[Dict[str, str]] = None,
     disclosure_attestation: bool = False,
     max_accounts_per_service: int = 3,
     legal_posture: str = "",
@@ -439,6 +489,15 @@ def create_envelope(
         authorization_basis=authorization_basis,
         disclosure_attestation=disclosure_attestation,
         allowed_workflows=list(allowed_workflows),
+        provisioned_persona_ids_by_origin={
+            origin: list(ids)
+            for origin, ids in (provisioned_persona_ids_by_origin or {}).items()
+        },
+        signup_persona_ids_by_origin={
+            origin: list(ids)
+            for origin, ids in (signup_persona_ids_by_origin or {}).items()
+        },
+        signup_recipe_ids_by_origin=dict(signup_recipe_ids_by_origin or {}),
         max_accounts_per_service=max_accounts_per_service,
         legal_posture=legal_posture,
         expires_at=time.time() + ttl_days * 24 * 3600,

@@ -132,6 +132,20 @@ against the real repository and Jason's separate explicit go, the branch was pus
 target-traffic class, and does not complete the live vulnerable/secure native OCB-S20
 journey, which remains a separate post-merge acceptance.
 
+OCB-R8 persona-election local checkpoint: code commit `44c2444` is
+production-wired for a signed, exact-origin, two-owned-account passive witness. The
+[verification record](../workorders/WO-PERSONA-AUTONOMY-VERIFICATION.md) contains the
+fresh native build and backend process identity, positive and two negative scan results,
+authority-free durable receipt, and correlated VAL HTTPS target ledger entries. The
+positive result elected one witness and zero findings; the controls elected none.
+This evidence is bound to `44c2444`, not to a later integration build. No independent
+external verifier accepted it, so it adds no `Lab-attested`, `Native-proven`,
+`Live-observed`, OCB-S20, or payout status.
+The current reconciliation candidate also declines autonomous browser capture when
+the scan scope allows only specific URLs or excludes paths on the origin. It checks
+the retained peer URL against the scan scope before receipt reservation and navigation.
+This target-free guard does not renew the prior VAL result for the integrated build.
+
 Historical OCB-R5 Family E passive-spine checkpoint (2026-09-27):
 `R5E1`–`R5E5` are implemented, focused-tested and suite-proved on
 `ocb/r5e-workflow-invariant-spine`, from canonical `main`
@@ -592,7 +606,7 @@ accepted baseline remains the Family-C checkpoint described below.
 | OCB-R5 family F: concurrency safety | R5F1–R5F9 are present in the canonical tree; bounded concurrency-effect one-click and capture-bound thin-specification selection have a default-off Foundry caller | Passive concurrency contracts, schedule ledger, inert evidence, injected-transport effect oracle, admitted transport, and triage-only Foundry composition | Preserve the admission and origin gates; finding promotion and current-build native/live acceptance remain open |
 | OCB-R6 Coverage-guided search and stopping | Suite-proved passive/unwired bounded slice; mediator-verified and merged to `main` at `7d135bc` | High-value sink ledger, exact marginal-value ordering, complete proof-budget bounds, typed-constraint and recorded-outcome replanning, A-D coverage accounting, and immutable input-bound stop certificate; `OCB-S18` focused proof is included in the full checkpoint | Mediator-verified against the real repo, suite, and recomputed certificates; merged by fast-forward. No production caller; unsupported proof costs/outcomes remain explicit. Live orchestration is OCB-R8 / OCB-S20 |
 | OCB-R7 Submission-grade candidate assembly | Rev 2 is present in canonical `main` per the merged checkpoint above | One-lineage immutable `SubmissionCandidate` on Verify, Cortex, AI, and scans: Shape R from actually retained request commitments, Shape A from eligible Family-D LOCAL evidence; minimized proof, honest impact, sanitization, deduplication, claim-specific refusal, and owned-draft teardown | Automatic upstream captured-proof promotion, native/external submission, and payout remain outside this slice |
-| OCB-R8 Operational one-click completion | Partial for OCB-R5 families A-C plus a phase-only default-off Family-D scan profile | Direct Foundry and ordinary Scan capability executions now share one evidence/admission/promotion service. Capability mode requires its payload, excludes other profiles, suppresses normal follow-on scan/verification work, and returns the canonical result in the original assessment when local promotion is enabled. This does not make capability mode a native UI selection or complete acquisition, stopping, report, or submission handoff. | Preserve the suite-proved R5D10 repository gate while completing acquisition, replanning, stop status, and report handoff; prove `OCB-S20` without treating the prior-SHA OCB-S17 artifact as changed-build evidence. |
+| OCB-R8 Operational one-click completion | Partial for OCB-R5 families A-C plus a phase-only default-off Family-D scan profile; persona election is a local checkpoint | Direct Foundry and ordinary Scan capability executions share one evidence/admission/promotion service. The persona-election checkpoint at `44c2444` adds signed two-account passive selection and an authority-free VAL witness with zero canonical findings. This does not complete acquisition, stopping, report, or submission handoff. | Independently verify the integrated persona build before claiming this slice closed; preserve the suite-proved R5D10 gate while completing acquisition, replanning, stop status, and report handoff; prove `OCB-S20` without treating prior-SHA artifacts as changed-build evidence. |
 | OCB-R9 Real-target validation and payout acceptance | Evidence in progress | Family C retains exact-SHA native loopback evidence; Family D has local operator-native `OCB-S17` evidence at `cb3e926` (artifact `c1239945…`) and at `f45e037` (2026-09-17 renewal artifact `b0edf717…`, run `val-s17-native-20260918020600`), plus local operator-native R5D10 exact-build evidence at `f45e037` (artifact `2168dcd1…`, run `val-r5d10-native-20260917034132`, R5D10 gate clauses only); LAB-S01 through LAB-S10 have operator-attested passes; DB-S15 is live-observed on loopback at Sentinel `375137f`. No external-target, report, submission, or payout evidence exists. | Resolve or baseline the remaining release-gate debt at a release SHA, run separately authorized exact-build acceptance where required, then conduct separately authorized real-program validation; only an accepted or paid finding earns payout-proven status. |
 
 ### What DB-R1 actually changed in this map
@@ -1098,6 +1112,12 @@ receipt reuse, deduplication, cleanup, and a truthful no-finding stop result.
 OCB-R8 introduces no new traffic class. It coordinates only classes already admitted
 and proved in OCB-R2 through OCB-R6; the UI cannot manufacture authority.
 
+- [ ] Persona-election checkpoint at local `44c2444`: the signed two-account passive
+  witness and both negative controls passed at the VAL HTTPS edge. The
+  [work-order record](../workorders/WO-PERSONA-AUTONOMY-VERIFICATION.md) binds the
+  app/backend build and target ledger. Independent verifier acceptance of the
+  integrated build and the wider OCB-R8/OCB-S20 gates remain open.
+
 ### Workstream 7 — Family E/F implementation and remaining evidence
 
 The following R5E1–R5E5 entries record the 2026-09-27 passive-foundation checkpoint.
@@ -1265,7 +1285,7 @@ implemented sub-slices.
 | [ ] | OCB-R5 family D capabilities | R5D1-R5D9 retain their bounded layers; R5D10 is suite-proved for strict durable inner evidence, original-session canonical replay-leak promotion, bounded local recovery/status, and phase-only ordinary Scan reachability behind a separate default-off promotion gate, and is exact-build native-accepted for `f45e037` by local operator-native artifact `2168dcd1…` (R5D10 gate clauses only). `OCB-S17` is local operator-native and native-proven for `cb3e926` (artifact `c1239945…`) and, by its 2026-09-17 renewal, for the changed build `f45e037` (artifact `b0edf717…`, run `val-s17-native-20260918020600`). | Preserve the suite-proved repository gate, the accepted R5D10 exact-build result, zero-target promotion/recovery, and the controlled-twin-only execution boundary. Independent effect-occurrence proof and report/submission material remain later work. |
 | [ ] | OCB-R6 search/stopping | Passive/unwired bounded implementation and OCB-S18 are suite-proved and merged to `main` at the checkpoint above | Production orchestration and current-build native evidence remain open |
 | [ ] | OCB-R7 generalized candidate | Rev 2 and `OCB-S19` are suite-proved and merged to `main`: captured-request Shape R and non-replayable Family-D Shape A | Automatic upstream promotion and external submission remain open |
-| [ ] | OCB-R8 full ordinary click | Partial | `OCB-S20` |
+| [ ] | OCB-R8 full ordinary click | Partial; local `44c2444` persona-election witness and controls recorded without finding authority | Independent integrated-build verification and `OCB-S20` remain open |
 | [ ] | OCB-R5 family E workflow/business-logic | R5E1–R5E9 implemented in the canonical tree; default-off Foundry one-click and separately gated promotion | Preserve bounded admission/cleanup; current-build OCB-S21 native/lab and live effect evidence remain open |
 | [ ] | OCB-R5 family F concurrency | R5F1–R5F9 implemented in the canonical tree; default-off Foundry one-click and capture-bound thin selection; triage-only | Preserve bounded admission/cleanup; finding promotion and current-build native/lab effect evidence remain open |
 | [ ] | OCB-R9 release/payout evidence | Evidence in progress | Resolve or baseline remaining release gates, then separately authorized real-program evidence |

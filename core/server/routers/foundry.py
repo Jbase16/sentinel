@@ -30,8 +30,9 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -371,6 +372,9 @@ class CreateEnvelopeRequest(BaseModel):
                     "reference (program policy, scope statement).",
     )
     allowed_workflows: List[str] = Field(..., min_length=1)
+    provisioned_persona_ids_by_origin: Dict[str, List[str]] = Field(default_factory=dict)
+    signup_persona_ids_by_origin: Dict[str, List[str]] = Field(default_factory=dict)
+    signup_recipe_ids_by_origin: Dict[str, str] = Field(default_factory=dict)
     disclosure_attestation: bool = Field(
         default=False,
         description="The researcher attests they operate under disclosed, "
@@ -438,6 +442,7 @@ class RunBehavioralAuthorizationFromURLRequest(BaseModel):
     envelope_id: str = Field(..., pattern=r"^[0-9a-f]{32}$")
     source_persona_id: str = Field(..., pattern=r"^[0-9a-f]{32}$")
     peer_persona_id: str = Field(..., pattern=r"^[0-9a-f]{32}$")
+    witness_only: bool = False
     prior_source_records: Optional[List[Dict[str, Any]]] = Field(
         default=None,
         min_length=1,
@@ -453,6 +458,9 @@ class RunBehavioralAuthorizationFromURLRequest(BaseModel):
     workflow_effect: Optional[Dict[str, Any]] = None
     concurrency_effect: Optional[Dict[str, Any]] = None
     _assessment_session_id: Optional[str] = PrivateAttr(default=None)
+    _use_retained_peer_url: bool = PrivateAttr(default=False)
+    _lab_correlation_id: Optional[str] = PrivateAttr(default=None)
+    _scan_scope_filter: Callable[[str], bool] | None = PrivateAttr(default=None)
 
     @model_validator(mode="after")
     def validate_prior_capture_pair(
@@ -462,6 +470,17 @@ class RunBehavioralAuthorizationFromURLRequest(BaseModel):
             self.prior_peer_records is None
         ):
             raise ValueError("prior behavioral capture requires both personas")
+        if self.witness_only and any(
+            value is not None
+            for value in (
+                self.prior_source_records,
+                self.role_monotonicity,
+                self.capability_effect,
+                self.workflow_effect,
+                self.concurrency_effect,
+            )
+        ):
+            raise ValueError("witness-only capture forbids active or prior profiles")
         return self
 
 
@@ -882,6 +901,9 @@ async def create_envelope_endpoint(
         authorized_origins=req.authorized_origins,
         authorization_basis=req.authorization_basis,
         allowed_workflows=req.allowed_workflows,
+        provisioned_persona_ids_by_origin=req.provisioned_persona_ids_by_origin,
+        signup_persona_ids_by_origin=req.signup_persona_ids_by_origin,
+        signup_recipe_ids_by_origin=req.signup_recipe_ids_by_origin,
         disclosure_attestation=req.disclosure_attestation,
         max_accounts_per_service=req.max_accounts_per_service,
         legal_posture=req.legal_posture,
@@ -5324,6 +5346,245 @@ async def run_behavioral_authorization_endpoint(
     return response
 
 
+async def _run_cross_principal_witness_only(
+    req: RunBehavioralAuthorizationFromURLRequest,
+) -> Dict[str, Any]:
+    """Capture a paired observation through the existing URL boundary.
+
+    This branch never calls the active behavioral endpoint, the finding router,
+    or any promotion service. Its completed receipt explicitly denies finding
+    authority, even if a later caller presents that receipt to the ledger.
+    """
+    from core.base.scope import canonical_origin
+    from core.behavior.orchestrator import BehavioralShadowOrchestrator
+    from core.behavior.cross_principal_election import observed_ownership_records
+    from core.wraith.bola_scale import _extract_owner, _first_object
+    from core.behavior.receipts import (
+        COMPLETED,
+        BehavioralReceiptStore,
+        ReceiptStoreError,
+        redacted_outcome,
+        redacted_receipt_context,
+        request_fingerprint,
+    )
+    from core.foundry.authorization import get_envelope
+    from core.foundry.vault import PersonaVault
+    from core.base.exceptions import ScopePolicyViolationError
+    from core.net.egress import admit_egress
+    from core.behavior.active import (
+        ControlledExecutionDenied,
+        validate_controlled_capture_context,
+    )
+    from core.server.routers.driver import (
+        CaptureConflict,
+        DriverBridgeError,
+        PersonaWindowUnavailable,
+        capture_persona_pair,
+        ensure_capture_available,
+        retained_persona_url,
+        validate_capture_url,
+        validate_persona_windows,
+        validate_retained_peer_url,
+    )
+
+    try:
+        target_url = validate_capture_url(req.target_url)
+        target_origin, scope_filter = _behavioral_scope_filter(target_url)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if req._scan_scope_filter is not None:
+        try:
+            admit_egress(target_url, req._scan_scope_filter)
+        except ScopePolicyViolationError as exc:
+            raise HTTPException(
+                status_code=409, detail="witness URL outside scan scope"
+            ) from exc
+    canonical = canonical_origin(target_origin)
+    if canonical is None:
+        raise HTTPException(status_code=400, detail="invalid target origin")
+    origin = canonical.as_url()
+    envelope = get_envelope(req.envelope_id)
+    vault = PersonaVault()
+    source = vault.get_persona(req.source_persona_id)
+    peer = vault.get_persona(req.peer_persona_id)
+    if envelope is None or source is None or peer is None:
+        raise HTTPException(status_code=409, detail="witness identity source unavailable")
+    try:
+        validate_controlled_capture_context(
+            target_origin=origin,
+            authorization=envelope,
+            source_persona=source,
+            peer_persona=peer,
+        )
+    except ControlledExecutionDenied as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    bound_ids = set(envelope.provisioned_persona_ids_by_origin.get(origin, []))
+    bound_ids.update(envelope.signup_persona_ids_by_origin.get(origin, []))
+    if not {source.persona_id, peer.persona_id} <= bound_ids:
+        raise HTTPException(status_code=409, detail="personas are not envelope-bound")
+    if envelope.max_accounts_per_service < 2:
+        raise HTTPException(status_code=409, detail="envelope account budget is below paired minimum")
+
+    fingerprint_input = {
+        "mode": (
+            "cross_principal_witness_only_retained_peer_v1"
+            if req._use_retained_peer_url else "cross_principal_witness_only_v1"
+        ),
+        "target_url": target_url,
+        "envelope_id": envelope.envelope_id,
+        "source_persona_id": source.persona_id,
+        "peer_persona_id": peer.persona_id,
+    }
+    if req._use_retained_peer_url:
+        correlation_id = req._lab_correlation_id
+        if not isinstance(correlation_id, str) or re.fullmatch(
+            r"lab:[0-9a-f]{32}", correlation_id
+        ) is None:
+            raise HTTPException(
+                status_code=409,
+                detail="retained witness requires a lab correlation identifier",
+            )
+        fingerprint_input["lab_correlation_id"] = correlation_id
+    fingerprint = request_fingerprint(fingerprint_input)
+    store = BehavioralReceiptStore()
+    retained_peer_url = None
+    try:
+        existing = store.load(fingerprint)
+        if existing is not None:
+            if existing.state == COMPLETED and existing.outcome is not None:
+                return {
+                    **existing.outcome,
+                    "orchestration_receipt": {
+                        "receipt_id": existing.receipt_id,
+                        "state": existing.state,
+                        "reused": True,
+                    },
+                }
+            raise HTTPException(status_code=409, detail="witness capture already reserved or aborted")
+        ensure_capture_available()
+        await validate_persona_windows((source.persona_id, peer.persona_id))
+        if req._use_retained_peer_url:
+            retained_peer_url = validate_retained_peer_url(
+                target_url, await retained_persona_url(peer.persona_id)
+            )
+            if req._scan_scope_filter is not None:
+                admit_egress(retained_peer_url, req._scan_scope_filter)
+        reservation = store.reserve(
+            fingerprint,
+            context=redacted_receipt_context(
+                target_origin=origin,
+                envelope_id=envelope.envelope_id,
+                source_persona_id=source.persona_id,
+                peer_persona_id=peer.persona_id,
+            ),
+        )
+    except (CaptureConflict, PersonaWindowUnavailable) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ScopePolicyViolationError as exc:
+        raise HTTPException(
+            status_code=409, detail="retained witness URL outside scan scope"
+        ) from exc
+    except (OSError, ReceiptStoreError, DriverBridgeError, RuntimeError) as exc:
+        raise HTTPException(status_code=503, detail="witness capture preflight unavailable") from exc
+    if not reservation.created or reservation.reservation_token is None:
+        raise HTTPException(status_code=409, detail="witness capture already reserved")
+
+    try:
+        source_capture, peer_capture, _ = await capture_persona_pair(
+            target_url=target_url,
+            source_persona_id=source.persona_id,
+            peer_persona_id=peer.persona_id,
+            prefer_target_url=True,
+            retained_peer_url=retained_peer_url,
+            lab_correlation_id=req._lab_correlation_id,
+        )
+        source_records = _bounded_in_scope_records(
+            list(source_capture.records), scope_filter
+        )
+        peer_records = _bounded_in_scope_records(
+            list(peer_capture.records), scope_filter
+        )
+        retained_pair_indicated = True
+        if retained_peer_url is not None:
+            source_indicated = observed_ownership_records(
+                source_records, target_origin=origin, world_id=source.persona_id
+            )
+            peer_indicated = observed_ownership_records(
+                peer_records, target_origin=origin, world_id=peer.persona_id
+            )
+
+            def indicated_owners(records, expected_url):
+                values = set()
+                for record in records:
+                    if record.get("url") != expected_url:
+                        continue
+                    owner = _extract_owner(_first_object(json.loads(record["response_body"])))
+                    if owner is not None:
+                        values.add(owner[1])
+                return values
+
+            source_owners = indicated_owners(source_indicated, target_url)
+            peer_owners = indicated_owners(peer_indicated, retained_peer_url)
+            retained_pair_indicated = bool(
+                source_owners and peer_owners
+                and source_owners.isdisjoint(peer_owners)
+            )
+        shadow = BehavioralShadowOrchestrator().run(
+            source_records,
+            target_origin=origin,
+            world_id=source.persona_id,
+            peer_records=peer_records,
+            peer_world_id=peer.persona_id,
+        )
+        proposals = (
+            shadow.proposals.proposals
+            if retained_pair_indicated and shadow.proposals else ()
+        )
+        proposal_refs = sorted({item.proposal_id for item in proposals})[:16]
+        response = {
+            "kind": "cross_principal_witness_only",
+            "schema_version": 1,
+            "status": "constructed" if proposals else "captured_no_proposal",
+            "witness_run_id": shadow.run_id,
+            "proposal_count": len(proposals),
+            "proposal_refs": proposal_refs,
+            "capture_pair": {
+                "source": source_capture.summary(),
+                "peer": peer_capture.summary(),
+            },
+            "finding": None,
+            "finding_confirmed": False,
+            "finding_authority": False,
+            "promotion_authority": False,
+            "owned_target_origin_bound": False,
+            "live_observed": False,
+            "real_concurrency_effect_observed": False,
+        }
+        receipt = store.complete(
+            fingerprint,
+            reservation_token=reservation.reservation_token,
+            outcome=redacted_outcome(response),
+        )
+    except BaseException:
+        try:
+            store.abort(
+                fingerprint,
+                reservation_token=reservation.reservation_token,
+                reason="witness_capture_failed",
+            )
+        except (OSError, ReceiptStoreError):
+            logger.exception("failed to abort witness capture receipt")
+        raise
+    response["orchestration_receipt"] = {
+        "receipt_id": receipt.receipt_id,
+        "state": receipt.state,
+        "reused": False,
+    }
+    return response
+
+
 @router.post("/behavioral-authorization-from-url")
 async def run_behavioral_authorization_from_url_endpoint(
     req: RunBehavioralAuthorizationFromURLRequest,
@@ -5336,6 +5597,8 @@ async def run_behavioral_authorization_from_url_endpoint(
     Once capture begins, the durable receipt prevents an identical click from
     silently repeating target traffic after any terminal outcome.
     """
+    if req.witness_only:
+        return await _run_cross_principal_witness_only(req)
     import asyncio
     import os
 

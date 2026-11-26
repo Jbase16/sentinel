@@ -176,6 +176,7 @@ public class HelixAppState: ObservableObject {
         ptyClient.connect(url: SentinelRuntimeEndpoint.webSocketURL("/ws/pty"))
 
         self.refreshStatus()
+        self.refreshResults()
         self.refreshToolMetadata()
         self.refreshGraph()  // Force initial graph load
 

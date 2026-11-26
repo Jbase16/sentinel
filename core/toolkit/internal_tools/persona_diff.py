@@ -72,6 +72,27 @@ class WraithPersonaDiffTool(InternalTool):
             )
             return []
 
+        # The autonomous election has already drawn the envelope-bound worlds
+        # and constructed a passive witness. AuthDiffScanner writes findings
+        # directly, so it must not run for this lower-authority path.
+        if "cross_principal_election" in session.knowledge:
+            from core.behavior.cross_principal_election import (
+                authorized_witness_election,
+            )
+
+            if authorized_witness_election(session.knowledge, target_url=target):
+                await self.log(
+                    queue,
+                    "persona_diff: autonomous paired witness is ready; "
+                    "active differential confirmation requires a separate proof gate.",
+                )
+            else:
+                await self.log(
+                    queue,
+                    "persona_diff: autonomous election marker is unavailable or invalid; skipping.",
+                )
+            return []
+
         # Bridge knowledge.personas -> AuthSessionManager so AuthDiffScanner can
         # find the auth material it needs. from_knowledge() is idempotent and
         # caches the bridge in session.knowledge["session_bridge"]; it returns
