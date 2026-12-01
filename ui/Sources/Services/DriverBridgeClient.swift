@@ -192,23 +192,37 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
                             ]
                         )
                     }
-                    try getBrowser().restrictToOrigins(origins)
+                    guard args["lockdown_mode"] == nil
+                        || args["lockdown_mode"] is Bool else {
+                        throw NSError(
+                            domain: "SND", code: 400,
+                            userInfo: [NSLocalizedDescriptionKey:
+                                "lockdown_mode must be a boolean"]
+                        )
+                    }
+                    try await getBrowser().restrictToOrigins(
+                        origins,
+                        lockdownMode: args["lockdown_mode"] as? Bool ?? false
+                    )
                     result = "ok"
                 case "start_network_capture":
                     guard let captureSessionId = args["capture_session"] as? String,
-                          !captureSessionId.isEmpty else {
+                          !captureSessionId.isEmpty,
+                          let targetURL = args["target_url"] as? String,
+                          !targetURL.isEmpty else {
                         throw NSError(
                             domain: "SND",
                             code: 400,
                             userInfo: [
                                 NSLocalizedDescriptionKey:
-                                    "capture_session is required"
+                                    "capture_session and target_url are required"
                             ]
                         )
                     }
-                    result = try startNetworkCapture(
+                    result = try await startNetworkCapture(
                         personaId: args["persona"] as? String,
-                        captureSessionId: captureSessionId
+                        captureSessionId: captureSessionId,
+                        targetURL: targetURL
                     )
                 case "stop_network_capture":
                     result = try await stopNetworkCapture(personaId: args["persona"] as? String)
@@ -460,12 +474,14 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
     @MainActor
     private func startNetworkCapture(
         personaId: String? = nil,
-        captureSessionId: String
-    ) throws -> String {
+        captureSessionId: String,
+        targetURL: String
+    ) async throws -> String {
         let b = try getBrowser(personaId: personaId)
-        try b.startNetworkCapture(
+        try await b.startNetworkCapture(
             personaId: personaId,
-            captureSessionId: captureSessionId
+            captureSessionId: captureSessionId,
+            targetURL: targetURL
         )
         return "ok"
     }

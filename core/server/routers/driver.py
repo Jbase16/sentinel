@@ -649,6 +649,7 @@ async def _begin_owned_capture(
             "args": {
                 **({"persona": persona_id} if persona_id else {}),
                 "capture_session": capture_session_id,
+                "target_url": target_url,
             },
         })
         capture_hook_started = True

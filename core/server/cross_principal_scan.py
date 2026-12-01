@@ -87,6 +87,7 @@ async def _ensure_signup_window(
                 recipe_id,
                 persona.persona_id,
                 envelope_id=envelope.envelope_id,
+                native_egress_origin=target_origin,
             )
             job = await orchestrator.wait_for_job(job.job_id)
         except (AuthorizationDenied, ValueError, RuntimeError) as exc:
@@ -125,6 +126,10 @@ async def run_cross_principal_election(
     scope_context = getattr(session, "scope_context", None)
     if scope_context is None:
         return finish("declined", "scan_scope_unavailable")
+    try:
+        scan_attempt_id = uuid.UUID(str(session.id)).hex
+    except (AttributeError, TypeError, ValueError):
+        return finish("declined", "scan_identity_unavailable")
     try:
         origin_wide = scope_context.registry.permits_unrestricted_origin(origin)
     except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
@@ -230,6 +235,7 @@ async def run_cross_principal_election(
             item in sources.provisioned for item in pair
         )
         witness_request._lab_correlation_id = lab_correlation_id
+        witness_request._scan_attempt_id = scan_attempt_id
         witness_request._scan_scope_filter = scope_filter
         witness = await run_behavioral_authorization_from_url_endpoint(
             witness_request, _=True

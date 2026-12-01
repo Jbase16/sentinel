@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from types import SimpleNamespace
 
 import pytest
@@ -106,6 +107,7 @@ def _session(registry=None):
                 decision=ScopeDecision.ALLOW,
             ))
     return SimpleNamespace(
+        id=str(uuid.uuid4()),
         knowledge={},
         scope_context=ScopeContext(registry=registry, mode="BOUNTY", strict_scope=True),
     )
@@ -350,6 +352,31 @@ async def test_scan_election_declines_without_scope_context(sources, monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_scan_election_declines_without_scan_identity(sources, monkeypatch):
+    from core.server import cross_principal_scan as scan
+
+    _, alice, bob, _ = sources
+    envelope = _envelope(provisioned=(alice.persona_id, bob.persona_id))
+
+    async def forbidden(*_args, **_kwargs):
+        raise AssertionError("missing scan identity must not start capture")
+
+    monkeypatch.setattr(scan, "capture_persona_once", forbidden)
+    session = _session()
+    del session.id
+    result = await scan.run_cross_principal_election(
+        ScanRequest(
+            target=f"{ORIGIN}/rest/basket/1", mode="bug_bounty",
+            authorization_envelope_id=envelope.envelope_id,
+        ),
+        session=session,
+    )
+    assert result["status"] == "declined"
+    assert result["reason"] == "scan_identity_unavailable"
+    assert all(result[flag] is False for flag in FLAGS)
+
+
+@pytest.mark.asyncio
 async def test_provisioned_draw_feeds_existing_one_click_inputs(sources, monkeypatch):
     from core.server import cross_principal_scan as scan
     from core.server.routers import foundry
@@ -386,12 +413,13 @@ async def test_provisioned_draw_feeds_existing_one_click_inputs(sources, monkeyp
 
     monkeypatch.setattr(scan, "capture_persona_once", capture)
     monkeypatch.setattr(foundry, "run_behavioral_authorization_from_url_endpoint", witness)
+    session = _session()
     result = await scan.run_cross_principal_election(
         ScanRequest(
             target=f"{val_origin}/rest/basket/1", mode="bug_bounty",
             authorization_envelope_id=envelope.envelope_id,
         ),
-        session=_session(),
+        session=session,
     )
     assert result["status"] == "witness_constructed"
     assert result["account_source"] == "provisioned"
@@ -409,6 +437,7 @@ async def test_provisioned_draw_feeds_existing_one_click_inputs(sources, monkeyp
     assert routed[0].witness_only is True
     assert routed[0]._use_retained_peer_url is True
     assert routed[0]._lab_correlation_id == captured[0][1]
+    assert routed[0]._scan_attempt_id == uuid.UUID(session.id).hex
     assert routed[0]._scan_scope_filter(f"{val_origin}/rest/basket/1")
     assert not routed[0]._scan_scope_filter("https://outside.test/rest/basket/1")
     assert routed[0].source_persona_id == alice.persona_id
@@ -575,6 +604,99 @@ async def test_retained_provisioned_document_pair_constructs_passive_witness(
     assert routed[0]["retained_peer_url"] == peer_url
     assert result["finding"] is None
     assert all(result[flag] is False for flag in FLAGS)
+
+
+@pytest.mark.asyncio
+async def test_non_lab_scan_attempt_refreshes_witness_without_replaying_peer(
+    sources, monkeypatch
+):
+    from core.server.routers import driver, foundry
+
+    _, alice, bob, _ = sources
+    envelope = _envelope(provisioned=(alice.persona_id, bob.persona_id))
+    capture_count = 0
+
+    async def pair(**_kwargs):
+        nonlocal capture_count
+        capture_count += 1
+        peer = _record(bob.persona_id, resource_id=2, owner_value=8)
+        peer_capture = _capture(bob.persona_id, peer)
+        if capture_count == 2:
+            peer_capture = PersonaCaptureArtifact(
+                persona_id=bob.persona_id,
+                path="/unused/test-capture",
+                records=(),
+                captured_bytes=0,
+                limit_reached=False,
+                page_url=f"{ORIGIN}/rest/basket/1",
+            )
+        return (
+            _capture(alice.persona_id, _record(alice.persona_id)),
+            peer_capture,
+            (),
+        )
+
+    def request(scan_attempt_id):
+        value = foundry.RunBehavioralAuthorizationFromURLRequest(
+            target_url=f"{ORIGIN}/rest/basket/1",
+            envelope_id=envelope.envelope_id,
+            source_persona_id=alice.persona_id,
+            peer_persona_id=bob.persona_id,
+            witness_only=True,
+        )
+        value._scan_attempt_id = scan_attempt_id
+        return value
+
+    monkeypatch.setattr(driver, "ensure_capture_available", lambda: None)
+    monkeypatch.setattr(driver, "validate_persona_windows", lambda _ids: asyncio.sleep(0))
+    monkeypatch.setattr(driver, "capture_persona_pair", pair)
+    first = await foundry.run_behavioral_authorization_from_url_endpoint(
+        request("a" * 32), _=True
+    )
+    retry = await foundry.run_behavioral_authorization_from_url_endpoint(
+        request("a" * 32), _=True
+    )
+    second = await foundry.run_behavioral_authorization_from_url_endpoint(
+        request("b" * 32), _=True
+    )
+
+    assert first["status"] == retry["status"] == "constructed"
+    assert second["status"] == "captured_no_proposal"
+    assert first["orchestration_receipt"]["reused"] is False
+    assert retry["orchestration_receipt"]["reused"] is True
+    assert second["orchestration_receipt"]["reused"] is False
+    assert first["orchestration_receipt"]["receipt_id"] == retry["orchestration_receipt"]["receipt_id"]
+    assert first["orchestration_receipt"]["receipt_id"] != second["orchestration_receipt"]["receipt_id"]
+    assert capture_count == 2
+    assert all(result[flag] is False for result in (first, retry, second) for flag in FLAGS)
+
+
+@pytest.mark.asyncio
+async def test_invalid_scan_attempt_id_refuses_witness_before_capture(
+    sources, monkeypatch
+):
+    from core.server.routers import driver, foundry
+
+    _, alice, bob, _ = sources
+    envelope = _envelope(provisioned=(alice.persona_id, bob.persona_id))
+
+    async def forbidden_capture(**_kwargs):
+        raise AssertionError("invalid scan identity must not start capture")
+
+    monkeypatch.setattr(driver, "capture_persona_pair", forbidden_capture)
+    request = foundry.RunBehavioralAuthorizationFromURLRequest(
+        target_url=f"{ORIGIN}/rest/basket/1",
+        envelope_id=envelope.envelope_id,
+        source_persona_id=alice.persona_id,
+        peer_persona_id=bob.persona_id,
+        witness_only=True,
+    )
+    request._scan_attempt_id = "invalid"
+    with pytest.raises(HTTPException, match="invalid scan attempt identifier") as denied:
+        await foundry.run_behavioral_authorization_from_url_endpoint(
+            request, _=True
+        )
+    assert denied.value.status_code == 409
 
 
 @pytest.mark.asyncio
@@ -927,6 +1049,7 @@ async def test_signup_bootstrap_then_second_only_after_indication(sources, monke
     _, alice, bob, _ = sources
     envelope = _envelope(
         signup=(alice.persona_id, bob.persona_id), recipe_id="d" * 32,
+        authorized_origins=[ORIGIN, "https://other.test"],
     )
     actions = []
     indicated = False
@@ -990,8 +1113,10 @@ async def test_signup_uses_bound_recipe_and_service_account_budget(sources, monk
     started = []
 
     class Orchestrator:
-        async def start(self, recipe_id, persona_id, *, envelope_id):
-            started.append((recipe_id, persona_id, envelope_id))
+        async def start(
+            self, recipe_id, persona_id, *, envelope_id, native_egress_origin,
+        ):
+            started.append((recipe_id, persona_id, envelope_id, native_egress_origin))
             return SimpleNamespace(job_id="job")
 
         async def wait_for_job(self, job_id):
@@ -1020,7 +1145,9 @@ async def test_signup_uses_bound_recipe_and_service_account_budget(sources, monk
         alice, envelope=envelope, target_origin=ORIGIN,
         recipe_id="d" * 32, vault=vault,
     )
-    assert started == [("d" * 32, alice.persona_id, envelope.envelope_id)]
+    assert started == [(
+        "d" * 32, alice.persona_id, envelope.envelope_id, ORIGIN,
+    )]
     vault.record_account_creation(
         persona_id=alice.persona_id,
         service_handle="signup-service",

@@ -135,6 +135,7 @@ class SignupOrchestrator:
 
     async def start(
         self, recipe_id: str, persona_id: str, *, envelope_id: Optional[str] = None,
+        native_egress_origin: Optional[str] = None,
     ) -> SignupJob:
         """Load recipe + persona, ENFORCE the authorization envelope,
         create a job, launch the background replay. Returns the job
@@ -145,6 +146,9 @@ class SignupOrchestrator:
         (PF11) is checked BEFORE any browser launch. An action against a
         target the envelope doesn't authorize, or a workflow it doesn't
         permit, is refused here — execution never reaches the wire.
+
+        An autonomous scan supplies native_egress_origin to confine its
+        browser to the exact scope-checked recipe origin before replay.
 
         Raises:
           ValueError  — recipe/persona missing, or persona lacks a field
@@ -181,6 +185,17 @@ class SignupOrchestrator:
             target_origin=recipe.origin,
             workflow=recipe.service_handle,
         )
+        if native_egress_origin is not None:
+            from core.base.scope import canonical_origin
+
+            recipe_origin = canonical_origin(recipe.origin)
+            if (
+                recipe_origin is None
+                or native_egress_origin != recipe_origin.as_url()
+            ):
+                raise AuthorizationDenied(
+                    "native egress origin must equal the authorized recipe origin"
+                )
         auth_proof = envelope.authorization_proof(
             audit_reference=f"job:signup:{recipe_id}"
         )
@@ -211,13 +226,19 @@ class SignupOrchestrator:
         self._jobs[job.job_id] = job
 
         task = asyncio.create_task(
-            self._run_job(job, recipe, persona, vault),
+            self._run_job(
+                job, recipe, persona, vault,
+                native_egress_origin=native_egress_origin,
+            ),
             name=f"signup-{job.job_id[:8]}",
         )
         self._tasks[job.job_id] = task
         return job
 
-    async def _run_job(self, job: SignupJob, recipe, persona, vault) -> None:
+    async def _run_job(
+        self, job: SignupJob, recipe, persona, vault, *,
+        native_egress_origin: Optional[str] = None,
+    ) -> None:
         from core.foundry.replay import RecipeReplayer, ReplayState
 
         job.state = SignupJobState.RUNNING
@@ -229,13 +250,23 @@ class SignupOrchestrator:
             if isinstance(native_session_id, str) and native_session_id:
                 job.native_session_id = native_session_id
             restrict_to_origins = getattr(driver, "restrict_to_origins", None)
+            if native_egress_origin is not None and not callable(restrict_to_origins):
+                raise RuntimeError("native egress fence unavailable")
             if callable(restrict_to_origins):
                 from core.foundry.authorization import get_envelope
 
                 envelope = get_envelope(job.envelope_id or "")
                 if envelope is None:
                     raise RuntimeError("authorization envelope disappeared before replay")
-                await restrict_to_origins(envelope.authorized_origins)
+                allowed_origins = (
+                    [native_egress_origin]
+                    if native_egress_origin is not None
+                    else envelope.authorized_origins
+                )
+                if native_egress_origin is not None:
+                    await restrict_to_origins(allowed_origins, lockdown_mode=True)
+                else:
+                    await restrict_to_origins(allowed_origins)
             replayer = RecipeReplayer(driver, vault=vault)
             outcome = await replayer.run(
                 recipe, persona, challenge_handler=self._get_bus().as_handler(),

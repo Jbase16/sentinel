@@ -43,14 +43,18 @@ def _isolate(monkeypatch, tmp_path):
     _reset_bus_for_tests()
 
 
-def _make_envelope():
+def _make_envelope(authorized_origins=None):
     """An APPROVED envelope authorizing airtable signup on staging."""
     from core.foundry.authorization import create_envelope
 
     return create_envelope(
         researcher_identity="phishnchips16",
         target_handle="airtable",
-        authorized_origins=["https://staging.airtable.com"],
+        authorized_origins=(
+            authorized_origins
+            if authorized_origins is not None
+            else ["https://staging.airtable.com"]
+        ),
         authorization_basis="hackerone:airtable public bug bounty — staging signup in scope",
         allowed_workflows=["airtable"],
         disclosure_attestation=True,
@@ -205,11 +209,105 @@ class TestStartFailFast:
             _run(orch.start(recipe.recipe_id, persona.persona_id,
                             envelope_id=env.envelope_id))
 
+    def test_native_egress_origin_must_match_recipe_before_launch(self):
+        from core.foundry.authorization import AuthorizationDenied
+
+        recipe = _make_recipe()
+        vault = PersonaVault()
+        persona = _make_persona(vault)
+        env = _make_envelope([
+            "https://staging.airtable.com", "https://other.example.test",
+        ])
+        launched = []
+
+        async def factory():
+            launched.append(True)
+            return None
+
+        orch = _reset_orchestrator_for_tests(driver_factory=factory, vault=vault)
+        with pytest.raises(AuthorizationDenied, match="native egress origin"):
+            _run(orch.start(
+                recipe.recipe_id, persona.persona_id,
+                envelope_id=env.envelope_id,
+                native_egress_origin="https://other.example.test",
+            ))
+        assert launched == []
+
 
 # ───────────────────────── background run ─────────────────────────
 
 
 class TestBackgroundRun:
+    def test_autonomous_signup_fences_before_navigation(self):
+        from tests.unit.test_foundry_replay import MockDriver
+
+        recipe = _make_recipe()
+        vault = PersonaVault()
+        persona = _make_persona(vault)
+        env = _make_envelope([
+            "https://staging.airtable.com", "https://other.example.test",
+        ])
+        drivers = []
+
+        class FencedDriver(MockDriver):
+            async def restrict_to_origins(self, origins, *, lockdown_mode=False):
+                self.calls.append({
+                    "op": "restrict", "origins": origins,
+                    "lockdown_mode": lockdown_mode,
+                })
+
+        async def factory():
+            driver = FencedDriver()
+            drivers.append(driver)
+            return driver
+
+        orch = _reset_orchestrator_for_tests(driver_factory=factory, vault=vault)
+
+        async def scenario():
+            job = await orch.start(
+                recipe.recipe_id, persona.persona_id,
+                envelope_id=env.envelope_id,
+                native_egress_origin="https://staging.airtable.com",
+            )
+            return await orch.wait_for_job(job.job_id)
+
+        job = _run(scenario())
+        assert job.state is SignupJobState.COMPLETED
+        assert drivers[0].calls[0] == {
+            "op": "restrict", "origins": ["https://staging.airtable.com"],
+            "lockdown_mode": True,
+        }
+        assert drivers[0].calls[1]["op"] == "navigate"
+
+    def test_autonomous_signup_fails_without_native_egress_fence(self):
+        from tests.unit.test_foundry_replay import MockDriver
+
+        recipe = _make_recipe()
+        vault = PersonaVault()
+        persona = _make_persona(vault)
+        env = _make_envelope()
+        drivers = []
+
+        async def factory():
+            driver = MockDriver()
+            drivers.append(driver)
+            return driver
+
+        orch = _reset_orchestrator_for_tests(driver_factory=factory, vault=vault)
+
+        async def scenario():
+            job = await orch.start(
+                recipe.recipe_id, persona.persona_id,
+                envelope_id=env.envelope_id,
+                native_egress_origin="https://staging.airtable.com",
+            )
+            return await orch.wait_for_job(job.job_id)
+
+        job = _run(scenario())
+        assert job.state is SignupJobState.FAILED
+        assert "native egress fence unavailable" in job.error
+        assert drivers[0].calls == []
+
     def test_completed_driver_is_transferred_to_persona_instead_of_closed(self):
         from tests.unit.test_foundry_replay import MockDriver
 

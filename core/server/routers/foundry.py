@@ -460,6 +460,7 @@ class RunBehavioralAuthorizationFromURLRequest(BaseModel):
     _assessment_session_id: Optional[str] = PrivateAttr(default=None)
     _use_retained_peer_url: bool = PrivateAttr(default=False)
     _lab_correlation_id: Optional[str] = PrivateAttr(default=None)
+    _scan_attempt_id: Optional[str] = PrivateAttr(default=None)
     _scan_scope_filter: Callable[[str], bool] | None = PrivateAttr(default=None)
 
     @model_validator(mode="after")
@@ -5435,6 +5436,12 @@ async def _run_cross_principal_witness_only(
         "source_persona_id": source.persona_id,
         "peer_persona_id": peer.persona_id,
     }
+    if req._scan_attempt_id is not None:
+        if not isinstance(req._scan_attempt_id, str) or re.fullmatch(
+            r"[0-9a-f]{32}", req._scan_attempt_id
+        ) is None:
+            raise HTTPException(status_code=409, detail="invalid scan attempt identifier")
+        fingerprint_input["scan_attempt_id"] = req._scan_attempt_id
     if req._use_retained_peer_url:
         correlation_id = req._lab_correlation_id
         if not isinstance(correlation_id, str) or re.fullmatch(

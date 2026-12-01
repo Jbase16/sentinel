@@ -17,6 +17,52 @@ SOURCE_PERSONA_ID = "a" * 32
 PEER_PERSONA_ID = "b" * 32
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fence_fails", (False, True))
+async def test_native_capture_installs_target_fence_before_navigation(
+    monkeypatch, tmp_path, fence_fails
+):
+    target_url = "https://owned.example.test/object/1"
+    capture_file = tmp_path / "capture.jsonl"
+    capture_file.touch()
+    commands = []
+
+    async def ready():
+        return None
+
+    async def send_command(payload, **_kwargs):
+        commands.append(payload)
+        if fence_fails and payload["command"] == "start_network_capture":
+            raise RuntimeError("native egress fence unavailable")
+        return "ok"
+
+    monkeypatch.setattr(driver, "_wait_for_node", ready)
+    monkeypatch.setattr(driver, "_allocate_capture_file", lambda _persona: str(capture_file))
+    monkeypatch.setattr(driver.node_manager, "send_command", send_command)
+    driver._claim_capture_owner("test-owner")
+    try:
+        if fence_fails:
+            with pytest.raises(RuntimeError, match="native egress fence unavailable"):
+                await driver._begin_owned_capture(
+                    owner_id="test-owner", target_url=target_url,
+                    persona_id=SOURCE_PERSONA_ID,
+                )
+            assert [item["command"] for item in commands] == ["start_network_capture"]
+            assert driver.ACTIVE_CAPTURE_PATH is None
+        else:
+            await driver._begin_owned_capture(
+                owner_id="test-owner", target_url=target_url,
+                persona_id=SOURCE_PERSONA_ID,
+            )
+            assert [item["command"] for item in commands] == [
+                "start_network_capture", "navigate",
+            ]
+            assert commands[0]["args"]["target_url"] == target_url
+            assert commands[1]["args"]["url"] == target_url
+    finally:
+        driver._release_capture_owner("test-owner")
+
+
 def _interaction_control(index: int, *, destination_ref: str = ""):
     control = {
         "tag": "a",

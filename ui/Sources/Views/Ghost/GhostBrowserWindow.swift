@@ -91,6 +91,9 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     private var mainFrameCorrelationId = ""
     private var recordingEnabled = false
     private var authorizedNavigationOrigins: [String] = []
+    private var captureEgressOrigin: CaptureOrigin?
+    private var scanLockdownRequired = false
+    private var installedContentRuleIdentifiers: [String] = []
     private var retainedPersonaId = ""
     private var ownershipWitnessKey = Data()
     private var pendingOwnedCreateURL: URL?
@@ -124,6 +127,10 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     public override func close() {
         super.close()
         notifyCloseIfNeeded()
+        for identifier in installedContentRuleIdentifiers {
+            removeStoredContentRule(identifier)
+        }
+        installedContentRuleIdentifiers.removeAll()
     }
 
     /// Installs the one-shot close observer used by the native driver bridge.
@@ -293,16 +300,20 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     public func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
-        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        preferences: WKWebpagePreferences,
+        decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
     ) {
+        if scanLockdownRequired {
+            preferences.isLockdownModeEnabled = true
+        }
         guard navigationAction.targetFrame?.isMainFrame == true,
               let requestedURL = navigationAction.request.url else {
-            decisionHandler(.allow)
+            decisionHandler(.allow, preferences)
             return
         }
 
         if !isAuthorizedNavigation(requestedURL) {
-            decisionHandler(.cancel)
+            decisionHandler(.cancel, preferences)
             refusePendingNavigation(
                 "Authorization blocked an out-of-scope main-frame navigation"
             )
@@ -312,14 +323,14 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
         if networkCaptureEnabled,
            let allowedOrigin = networkCaptureOrigin,
            CaptureOrigin(url: requestedURL) != allowedOrigin {
-            decisionHandler(.cancel)
+            decisionHandler(.cancel, preferences)
             refusePendingNavigation(
                 "Capture blocked a cross-origin main-frame navigation"
             )
             return
         }
         observeOwnedCreationAction(navigationAction)
-        decisionHandler(.allow)
+        decisionHandler(.allow, preferences)
     }
 
     private func refusePendingNavigation(_ message: String) {
@@ -333,7 +344,11 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     }
 
     private func isAuthorizedNavigation(_ url: URL) -> Bool {
+        guard !didNotifyClose else { return false }
         guard let requested = CaptureOrigin(url: url) else { return false }
+        if let captureEgressOrigin, requested != captureEgressOrigin {
+            return false
+        }
         return authorizedNavigationOrigins.contains { allowed in
             guard let components = URLComponents(string: allowed),
                   let scheme = components.scheme?.lowercased(),
@@ -357,25 +372,70 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
         }
     }
 
-    public func restrictToOrigins(_ origins: [String]) throws {
-        guard !origins.isEmpty,
-              origins.allSatisfy({ allowed in
-                  guard let components = URLComponents(string: allowed),
-                        let scheme = components.scheme?.lowercased(),
-                        let host = components.host,
-                        !host.isEmpty else { return false }
-                  return ["http", "https"].contains(scheme)
-              }) else {
-            throw NSError(
-                domain: "SND",
-                code: 400,
-                userInfo: [
-                    NSLocalizedDescriptionKey:
-                        "Every authorized origin must be an absolute HTTP(S) origin"
-                ]
-            )
+    public func restrictToOrigins(
+        _ origins: [String], lockdownMode: Bool = false
+    ) async throws {
+        let rules = try GhostContentRulePolicy.encodedRules(for: origins)
+        if !authorizedNavigationOrigins.isEmpty {
+            guard authorizedNavigationOrigins == origins else {
+                throw NSError(
+                    domain: "SND", code: 409,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "Reopen the window to change its authorized origins"]
+                )
+            }
+            if lockdownMode {
+                scanLockdownRequired = true
+            }
+            return
+        }
+        try await installContentRules(rules)
+        if lockdownMode {
+            scanLockdownRequired = true
         }
         authorizedNavigationOrigins = origins
+    }
+
+    private func installContentRules(_ rules: String) async throws {
+        let identifier = "sentinel-egress-\(UUID().uuidString)"
+        let list = try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<WKContentRuleList, Error>) in
+            WKContentRuleListStore.default().compileContentRuleList(
+                forIdentifier: identifier,
+                encodedContentRuleList: rules
+            ) { list, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else if let list {
+                    continuation.resume(returning: list)
+                } else {
+                    continuation.resume(throwing: NSError(
+                        domain: "SND", code: 503,
+                        userInfo: [NSLocalizedDescriptionKey:
+                            "Browser egress rule compilation returned no list"]
+                    ))
+                }
+            }
+        }
+        guard !didNotifyClose else {
+            removeStoredContentRule(identifier)
+            throw NSError(
+                domain: "SND", code: 410,
+                userInfo: [NSLocalizedDescriptionKey: "Browser window was closed"]
+            )
+        }
+        webView.configuration.userContentController.add(list)
+        installedContentRuleIdentifiers.append(identifier)
+    }
+
+    private func removeStoredContentRule(_ identifier: String) {
+        WKContentRuleListStore.default().removeContentRuleList(
+            forIdentifier: identifier
+        ) { error in
+            if let error {
+                logToSnd("[snd-browser] content rule cleanup failed: \(error)")
+            }
+        }
     }
 
     public func isAuthorizedRequestURL(_ rawURL: String) -> Bool {
@@ -485,15 +545,13 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
                 ]
             )
         }
-        if networkCaptureEnabled {
-            guard let origin = CaptureOrigin(url: nsurl) else {
-                throw NSError(
-                    domain: "SND",
-                    code: 400,
-                    userInfo: [NSLocalizedDescriptionKey: "Invalid capture origin"]
-                )
-            }
-            networkCaptureOrigin = origin
+        if networkCaptureEnabled,
+           CaptureOrigin(url: nsurl) != networkCaptureOrigin {
+            throw NSError(
+                domain: "SND", code: 403,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "Capture navigation left its fenced origin"]
+            )
         }
         
         if let labCorrelationId {
@@ -874,8 +932,9 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     
     public func startNetworkCapture(
         personaId: String? = nil,
-        captureSessionId: String
-    ) throws {
+        captureSessionId: String,
+        targetURL: String
+    ) async throws {
         guard networkCaptureScriptCount < 128 else {
             throw NSError(
                 domain: "SND",
@@ -886,6 +945,29 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
                 ]
             )
         }
+        guard isAuthorizedRequestURL(targetURL) else {
+            throw NSError(
+                domain: "SND", code: 403,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "Capture requires an authorized target URL"]
+            )
+        }
+        let origin = try GhostContentRulePolicy.exactOrigin(of: targetURL)
+        if let captureEgressOrigin {
+            guard captureEgressOrigin == origin else {
+                throw NSError(
+                    domain: "SND", code: 409,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "Reopen the window for a different capture origin"]
+                )
+            }
+        } else {
+            let rules = try GhostContentRulePolicy.encodedRules(for: origin)
+            try await installContentRules(rules)
+            captureEgressOrigin = origin
+        }
+        networkCaptureOrigin = origin
+        scanLockdownRequired = true
         networkCapturePersonaId = personaId ?? ""
         networkCaptureSessionId = captureSessionId
         networkCaptureEnabled = true

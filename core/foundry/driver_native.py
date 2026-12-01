@@ -98,11 +98,17 @@ class GhostNativeDriver:
         """Instructs the node to inject the recording hooks and stream events back."""
         await self._send("start_recording", timeout=10.0)
 
-    async def restrict_to_origins(self, origins: list[str]) -> None:
-        """Fail closed on main-frame navigation outside signed scope."""
+    async def restrict_to_origins(
+        self, origins: list[str], *, lockdown_mode: bool = False,
+    ) -> None:
+        """Install WebKit resource rules before browser navigation."""
         if not origins:
             raise ValueError("at least one authorized origin is required")
-        await self._send("restrict_origins", {"origins": origins}, timeout=10.0)
+        await self._send(
+            "restrict_origins",
+            {"origins": origins, "lockdown_mode": lockdown_mode},
+            timeout=10.0,
+        )
 
     async def wait_for_close(self) -> None:
         """Wait until the node reports that the window has been closed."""

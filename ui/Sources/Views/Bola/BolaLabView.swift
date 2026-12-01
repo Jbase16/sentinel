@@ -480,6 +480,7 @@ final class BolaLabViewModel: ObservableObject {
 
 struct BolaLabView: View {
     @StateObject private var vm = BolaLabViewModel()
+    @State private var openingPersonaWindowIds: Set<String> = []
     let panelColors: [Color] = [.purple, .orange, .green, .blue, .red, .pink, .yellow]
     
     var body: some View {
@@ -624,12 +625,19 @@ struct BolaLabView: View {
                             isCapturing: vm.isCapturing[persona.personaId] ?? false,
                             captureBlocked: vm.isRunningBehavioral || vm.isAnyCaptureActive
                                 && !(vm.isCapturing[persona.personaId] ?? false),
+                            windowOpening: openingPersonaWindowIds.contains(persona.personaId),
                             color: panelColors[index % panelColors.count]
                         ) {
                             vm.startCapture(for: persona)
                         } onStop: {
                             vm.stopCapture(for: persona)
                         } onOpenWindow: {
+                            guard !openingPersonaWindowIds.contains(persona.personaId) else {
+                                return
+                            }
+                            openingPersonaWindowIds.insert(persona.personaId)
+                            Task { @MainActor in
+                            defer { openingPersonaWindowIds.remove(persona.personaId) }
                             guard let envelope = vm.envelopes.first(where: {
                                 $0.envelopeId == vm.selectedEnvelopeId
                             }) else {
@@ -640,12 +648,12 @@ struct BolaLabView: View {
                             if let existing = DriverBridgeClient.shared
                                 .personaWindows[persona.personaId] {
                                 do {
-                                    try existing.restrictToOrigins(
+                                    try await existing.restrictToOrigins(
                                         envelope.authorizedOrigins
                                     )
                                 } catch {
                                     vm.behavioralStatus =
-                                        "The selected envelope has invalid authorized origins."
+                                        "Could not authorize this window for the selected envelope."
                                     return
                                 }
                                 DriverBridgeClient.shared.bindOwnershipWitness(
@@ -664,12 +672,12 @@ struct BolaLabView: View {
                             )
                             window.title = "SND Window - \(persona.label)"
                             do {
-                                try window.restrictToOrigins(
+                                try await window.restrictToOrigins(
                                     envelope.authorizedOrigins
                                 )
                             } catch {
                                 vm.behavioralStatus =
-                                    "The selected envelope has invalid authorized origins."
+                                    "Could not authorize this window for the selected envelope."
                                 window.close()
                                 return
                             }
@@ -707,8 +715,7 @@ struct BolaLabView: View {
                                 }
                             }
                             
-                            Task {
-                                try? await window.navigate(url: vm.targetUrl)
+                            try? await window.navigate(url: vm.targetUrl)
                             }
                         }
                     }
@@ -731,7 +738,7 @@ struct BolaLabView: View {
         }
     }
     
-    private func actorPanel(name: String, status: String, isCapturing: Bool, captureBlocked: Bool, color: Color, onStart: @escaping () -> Void, onStop: @escaping () -> Void, onOpenWindow: @escaping () -> Void) -> some View {
+    private func actorPanel(name: String, status: String, isCapturing: Bool, captureBlocked: Bool, windowOpening: Bool, color: Color, onStart: @escaping () -> Void, onStop: @escaping () -> Void, onOpenWindow: @escaping () -> Void) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("\(name) (Attacker/Victim)")
                 .font(.system(size: 18, weight: .bold, design: .monospaced))
@@ -747,6 +754,7 @@ struct BolaLabView: View {
                     Label("Window", systemImage: "macwindow")
                 }
                 .buttonStyle(.bordered)
+                .disabled(windowOpening)
                 
                 Button(action: onStart) {
                     Label("Capture \(name)", systemImage: "record.circle")
