@@ -162,6 +162,7 @@ def _bounded_behavioral_phase_summary(
     result: Optional[Dict[str, Any]] = None,
     finding: Optional[Dict[str, Any]] = None,
     reason: Optional[str] = None,
+    expected_session_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build the small redacted behavioral status exposed to operators."""
 
@@ -177,7 +178,11 @@ def _bounded_behavioral_phase_summary(
     adaptive = adaptive if isinstance(adaptive, dict) else {}
     independent = result.get("independent_proof")
     independent = independent if isinstance(independent, dict) else {}
-    canonical_result = _capability_effect_canonical_result(result)
+    canonical_result = _capability_effect_canonical_result(result) or (
+        _workflow_effect_promotion_result(
+            result, expected_session_id=expected_session_id
+        )
+    )
 
     if canonical_result:
         finding_id = (
@@ -302,6 +307,45 @@ def _capability_effect_canonical_result(result: Any) -> Dict[str, Any]:
     ):
         value = promotion.get(field_name)
         if not isinstance(value, str) or not value.strip():
+            return {}
+    return promotion
+
+
+def _workflow_effect_promotion_result(
+    result: Any, *, expected_session_id: Optional[str]
+) -> Dict[str, Any]:
+    """Project only a workflow status bound to this Scan's original session."""
+
+    if (
+        not isinstance(result, dict)
+        or result.get("kind") != "workflow_invariant_effect_one_click"
+        or not isinstance(expected_session_id, str)
+        or not expected_session_id
+    ):
+        return {}
+    promotion = result.get("workflow_effect_promotion")
+    if (
+        not isinstance(promotion, dict)
+        or promotion.get("schema_version") != 1
+        or promotion.get("slice") != "R5E9f"
+        or promotion.get("assessment_session_id") != expected_session_id
+        or not isinstance(promotion.get("promotion_state"), str)
+        or not isinstance(promotion.get("source_receipt_id"), str)
+    ):
+        return {}
+    source_receipt_id = promotion["source_receipt_id"]
+    digest = source_receipt_id.removeprefix("behavioral-")
+    if (
+        not source_receipt_id.startswith("behavioral-")
+        or len(digest) != 64
+        or any(character not in "0123456789abcdef" for character in digest)
+    ):
+        return {}
+    if promotion["promotion_state"] in {"promoted", "canonical_result_inactive"}:
+        if any(
+            not isinstance(promotion.get(name), str) or not promotion[name]
+            for name in ("canonical_observation_id", "canonical_finding_id")
+        ):
             return {}
     return promotion
 
@@ -973,6 +1017,7 @@ async def _run_behavioral_one_click_phase(
         ordinary_orchestration_config is not None
         and ordinary_orchestration_config.enabled
     )
+    workflow_promotion_status: Dict[str, Any] = {}
     _record_behavioral_phase_summary(
         session,
         _bounded_behavioral_phase_summary(
@@ -1019,6 +1064,7 @@ async def _run_behavioral_one_click_phase(
             foundry_request._assessment_session_id = session.id
             if ordinary_orchestration_enabled:
                 from core.server.ordinary_orchestration import (
+                    OrdinaryClickFamily,
                     run_ordinary_click_orchestration,
                 )
 
@@ -1034,11 +1080,29 @@ async def _run_behavioral_one_click_phase(
                     family: Any,
                     native_result: Any,
                 ) -> Any:
+                    native_value = dict(native_result)
+                    if (
+                        family is OrdinaryClickFamily.D
+                        and profile.workflow_effect is not None
+                        and native_value.get("kind")
+                        == "workflow_invariant_effect_one_click"
+                        and "workflow_effect_promotion" in native_value
+                    ):
+                        promotion = _workflow_effect_promotion_result(
+                            native_value, expected_session_id=session.id
+                        )
+                        if not promotion:
+                            raise SentinelError(
+                                ErrorCode.AUTH_PERMISSION_DENIED,
+                                "Workflow promotion did not match this scan session",
+                                details={"phase": "behavioral_one_click"},
+                            )
+                        workflow_promotion_status.update(promotion)
                     return await _handoff_ordinary_orchestration_result(
                         req,
                         session=session,
                         family=family,
-                        result=dict(native_result),
+                        result=native_value,
                     )
 
                 orchestration = await run_ordinary_click_orchestration(
@@ -1138,18 +1202,54 @@ async def _run_behavioral_one_click_phase(
             "incomplete",
         }:
             phase_status = "incomplete"
-        _record_behavioral_phase_summary(
-            session,
-            _bounded_behavioral_phase_summary(
-                phase_status=phase_status,
-                result=result,
-            ),
+        summary = _bounded_behavioral_phase_summary(
+            phase_status=phase_status,
+            result=result,
         )
+        if workflow_promotion_status:
+            summary.update({
+                "assessment_session_id": workflow_promotion_status[
+                    "assessment_session_id"
+                ],
+                "promotion_state": workflow_promotion_status["promotion_state"],
+                "canonical_observation_id": workflow_promotion_status.get(
+                    "canonical_observation_id"
+                ),
+                "canonical_finding_id": workflow_promotion_status.get(
+                    "canonical_finding_id"
+                ),
+                "finding_id": (
+                    workflow_promotion_status.get("canonical_finding_id")
+                    if workflow_promotion_status["promotion_state"] == "promoted"
+                    else None
+                ),
+            })
+        _record_behavioral_phase_summary(session, summary)
         session.log(
             "[behavior] Ordinary-click family sequence reached its bounded "
             f"terminal state (status={phase_status})."
         )
         return result
+
+    if (
+        result.get("kind") == "workflow_invariant_effect_one_click"
+        and "workflow_effect_promotion" in result
+        and not _workflow_effect_promotion_result(
+            result, expected_session_id=session.id
+        )
+    ):
+        _record_behavioral_phase_summary(
+            session,
+            _bounded_behavioral_phase_summary(
+                phase_status="refused",
+                reason="workflow promotion does not match this scan session",
+            ),
+        )
+        raise SentinelError(
+            ErrorCode.AUTH_PERMISSION_DENIED,
+            "Workflow promotion did not match this scan session",
+            details={"phase": "behavioral_one_click"},
+        )
 
     finding = _behavioral_result_finding(result)
 
@@ -1179,7 +1279,11 @@ async def _run_behavioral_one_click_phase(
     execution_status = (
         execution.get("status") if isinstance(execution, dict) else None
     )
-    canonical_result = _capability_effect_canonical_result(result)
+    canonical_result = _capability_effect_canonical_result(result) or (
+        _workflow_effect_promotion_result(
+            result, expected_session_id=session.id
+        )
+    )
     if result.get("kind") == "passive_visibility_observation":
         phase_status = "passive_visibility_observed"
     elif canonical_result:
@@ -1202,6 +1306,7 @@ async def _run_behavioral_one_click_phase(
             phase_status=phase_status,
             result=result,
             finding=finding,
+            expected_session_id=session.id,
         ),
     )
     return result

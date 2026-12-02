@@ -1109,7 +1109,7 @@ def _workflow_effect_receipt_projection(
     *,
     retain_authoritative_evidence: bool = False,
 ) -> Mapping[str, Any]:
-    """Persist only a generic root status until workflow receipts exist."""
+    """Retain typed workflow evidence only for a completed outer source."""
 
     if response.get("kind") != "workflow_invariant_effect_one_click":
         return response
@@ -2627,13 +2627,48 @@ async def run_behavioral_authorization_endpoint(
                 if (
                     workflow_effect_profile_selected
                     and workflow_effect_promotion_service is not None
-                    and "workflow_effect_evidence" in cached
                 ):
-                    cached["workflow_effect_promotion"] = (
-                        workflow_effect_promotion_service.status(
-                            reservation.receipt.receipt_id
-                        ).to_dict()
-                    )
+                    if "workflow_effect_evidence" not in cached:
+                        if req._assessment_session_id is not None:
+                            raise HTTPException(
+                                status_code=409,
+                                detail="workflow_effect_session_unbound",
+                            )
+                    else:
+                        try:
+                            evidence = WorkflowEffectEvidence.from_mapping(
+                                cached["workflow_effect_evidence"]
+                            )
+                            if (
+                                req._assessment_session_id is not None
+                                and evidence.assessment_session_id
+                                != req._assessment_session_id
+                            ):
+                                raise HTTPException(
+                                    status_code=409,
+                                    detail="workflow_effect_assessment_session_mismatch",
+                                )
+                            status = workflow_effect_promotion_service.status(
+                                evidence.source_receipt_id
+                            )
+                            if (
+                                status.source_receipt_id
+                                != evidence.source_receipt_id
+                                or status.assessment_session_id
+                                != evidence.assessment_session_id
+                                or status.evidence_classification
+                                in {"invalid", "unavailable", "legacy_unavailable"}
+                            ):
+                                raise ValueError("workflow source receipt is invalid")
+                        except HTTPException:
+                            raise
+                        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                            raise HTTPException(
+                                status_code=503,
+                                detail="workflow evidence unavailable; retry refused",
+                            ) from exc
+                        cached["assessment_session_id"] = status.assessment_session_id
+                        cached["workflow_effect_promotion"] = status.to_dict()
                 return cached
             if (
                 reservation.receipt.state == ABORTED
@@ -5697,6 +5732,10 @@ async def run_behavioral_authorization_from_url_endpoint(
         WorkflowEffectOneClickRun,
         WorkflowEffectOneClickSpecification,
     )
+    from core.behavior.workflow_effect_evidence import WorkflowEffectEvidence
+    from core.behavior.workflow_effect_promotion import (
+        WorkflowEffectPromotionService,
+    )
     from core.behavior.concurrency_invariant_effect_one_click import (
         ConcurrencyEffectExecutionConfig,
         ConcurrencyEffectOneClickRun,
@@ -6342,6 +6381,7 @@ async def run_behavioral_authorization_from_url_endpoint(
 
     receipt_store = BehavioralReceiptStore()
     capability_effect_promotion_service = None
+    workflow_effect_promotion_service = None
     capability_effect_intake_admission = None
     capability_effect_intake_id = None
     capability_effect_policy_snapshot = None
@@ -6373,6 +6413,16 @@ async def run_behavioral_authorization_from_url_endpoint(
                     "capability evidence persistence unavailable; "
                     "capture refused"
                 ),
+            ) from exc
+    if workflow_effect_profile_selected:
+        try:
+            workflow_effect_promotion_service = WorkflowEffectPromotionService(
+                receipt_store=receipt_store,
+            )
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="workflow evidence persistence unavailable; capture refused",
             ) from exc
 
     def duplicate_response(receipt):
@@ -6409,6 +6459,50 @@ async def run_behavioral_authorization_from_url_endpoint(
                     intake_status.assessment_session_id
                 )
                 cached["capability_effect_promotion"] = intake_status.to_dict()
+            if (
+                workflow_effect_profile_selected
+                and workflow_effect_promotion_service is not None
+            ):
+                if "workflow_effect_evidence" not in cached:
+                    if req._assessment_session_id is not None:
+                        raise HTTPException(
+                            status_code=409,
+                            detail="workflow_effect_session_unbound",
+                        )
+                else:
+                    try:
+                        evidence = WorkflowEffectEvidence.from_mapping(
+                            cached["workflow_effect_evidence"]
+                        )
+                        if (
+                            req._assessment_session_id is not None
+                            and evidence.assessment_session_id
+                            != req._assessment_session_id
+                        ):
+                            raise HTTPException(
+                                status_code=409,
+                                detail="workflow_effect_assessment_session_mismatch",
+                            )
+                        status = workflow_effect_promotion_service.status(
+                            evidence.source_receipt_id
+                        )
+                        if (
+                            status.source_receipt_id != evidence.source_receipt_id
+                            or status.assessment_session_id
+                            != evidence.assessment_session_id
+                            or status.evidence_classification
+                            in {"invalid", "unavailable", "legacy_unavailable"}
+                        ):
+                            raise ValueError("workflow source receipt is invalid")
+                    except HTTPException:
+                        raise
+                    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                        raise HTTPException(
+                            status_code=503,
+                            detail="workflow evidence unavailable; retry refused",
+                        ) from exc
+                    cached["assessment_session_id"] = status.assessment_session_id
+                    cached["workflow_effect_promotion"] = status.to_dict()
             return cached
         raise HTTPException(
             status_code=409,
@@ -6566,6 +6660,8 @@ async def run_behavioral_authorization_from_url_endpoint(
                 capability_effect_intake_admission.session_id
             )
             inner_request._capability_intake_id = capability_effect_intake_id
+        elif workflow_effect_profile_selected:
+            inner_request._assessment_session_id = req._assessment_session_id
         response = await run_behavioral_authorization_endpoint(
             inner_request,
             _=True,
@@ -6635,9 +6731,47 @@ async def run_behavioral_authorization_from_url_endpoint(
         ) from exc
 
     receiptable_response = dict(response)
+    workflow_evidence = None
+    if workflow_effect_profile_selected and "workflow_effect_evidence" in response:
+        try:
+            workflow_evidence = WorkflowEffectEvidence.from_mapping(
+                response["workflow_effect_evidence"]
+            )
+            source_receipt = response.get("receipt")
+            promotion = response.get("workflow_effect_promotion")
+            if (
+                not isinstance(source_receipt, Mapping)
+                or source_receipt.get("receipt_id")
+                != workflow_evidence.source_receipt_id
+                or response.get("assessment_session_id")
+                != workflow_evidence.assessment_session_id
+                or (
+                    req._assessment_session_id is not None
+                    and workflow_evidence.assessment_session_id
+                    != req._assessment_session_id
+                )
+                or not isinstance(promotion, Mapping)
+                or promotion.get("schema_version") != 1
+                or promotion.get("slice") != "R5E9f"
+                or promotion.get("source_receipt_id")
+                != workflow_evidence.source_receipt_id
+                or promotion.get("assessment_session_id")
+                != workflow_evidence.assessment_session_id
+            ):
+                raise ValueError("workflow source session does not correspond")
+        except (TypeError, ValueError) as exc:
+            abort_receipt("workflow_evidence_correspondence_failed")
+            raise HTTPException(
+                status_code=503,
+                detail="workflow evidence correspondence failed; capture refused",
+            ) from exc
     if receiptable_response.get("status") == "already_executed":
         execution = receiptable_response.get("execution")
-        if isinstance(execution, dict) and execution.get("status") in {
+        if workflow_evidence is not None:
+            receiptable_response["status"] = workflow_evidence.oracle[
+                "correspondence"
+            ]
+        elif isinstance(execution, dict) and execution.get("status") in {
             "completed",
             "aborted",
             "cleanup_failed",
@@ -6692,7 +6826,8 @@ async def run_behavioral_authorization_from_url_endpoint(
             outcome=redacted_outcome(
                 _concurrency_effect_receipt_projection(
                     _workflow_effect_receipt_projection(
-                        _capability_effect_receipt_projection(receiptable_response)
+                        _capability_effect_receipt_projection(receiptable_response),
+                        retain_authoritative_evidence=True,
                     )
                 )
             ),

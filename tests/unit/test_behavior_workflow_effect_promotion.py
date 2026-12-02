@@ -267,7 +267,8 @@ def test_gate_and_journal_wiring_stays_inside_the_inner_route():
     assert "workflow_effect_promotion_service.reserve_execution(" in inner
     assert "WorkflowEffectEvidence.build(" in inner
     assert "workflow_effect_promotion_service.promote(" in inner
-    assert "workflow_effect_promotion_service" not in outer
+    assert "workflow_effect_promotion_service.reserve_execution(" not in outer
+    assert "workflow_effect_promotion_service.promote(" not in outer
     assert service.index("if not gate_enabled:") < service.index(
         "ledger.admit_workflow_invariant_finding("
     )

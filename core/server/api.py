@@ -142,6 +142,25 @@ async def lifespan(app: FastAPI):
             "state": "unavailable",
         }
 
+    # Workflow recovery consumes completed local receipts only. It neither
+    # resumes the target workflow nor grants promotion when its gate is off.
+    try:
+        from core.behavior.workflow_effect_promotion import (
+            WorkflowEffectPromotionService,
+        )
+
+        reconciled = WorkflowEffectPromotionService(config).reconcile()
+        app.state.boot_status["workflow_effect_reconciliation"] = {
+            "state": "bounded_pass",
+            "outcomes_returned": len(reconciled),
+            "attempt_limit": 256,
+        }
+    except Exception as exc:
+        logger.error("[Startup] workflow evidence reconciliation failed: %s", exc)
+        app.state.boot_status["workflow_effect_reconciliation"] = {
+            "state": "unavailable",
+        }
+
     # Initialize global event sequence counter
     from core.cortex.events import initialize_event_sequence_from_db, set_strict_contract_mode
     await initialize_event_sequence_from_db()

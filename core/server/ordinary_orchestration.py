@@ -410,12 +410,28 @@ def _cleanup_report(result: Mapping[str, Any]) -> Optional[CleanupReport]:
     return CleanupReport(status, orphaned, attention)
 
 
+def _effect_promotion(result: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
+    capability = result.get("capability_effect_promotion")
+    if isinstance(capability, Mapping):
+        return capability
+    if result.get("kind") != "workflow_invariant_effect_one_click":
+        return None
+    promotion = result.get("workflow_effect_promotion")
+    if (
+        not isinstance(promotion, Mapping)
+        or promotion.get("schema_version") != 1
+        or promotion.get("slice") != "R5E9f"
+    ):
+        return None
+    return promotion
+
+
 def _native_confirmation(result: Mapping[str, Any]) -> bool:
     if isinstance(result.get("finding"), Mapping):
         return True
     if result.get("finding_confirmed") is True:
         return True
-    promotion = result.get("capability_effect_promotion")
+    promotion = _effect_promotion(result)
     return bool(
         isinstance(promotion, Mapping)
         and promotion.get("promotion_state") == "promoted"
@@ -458,7 +474,7 @@ def _classify_native_result(
         for value in _nested_mappings(result)
         if (token := _token(value.get("status"))) is not None
     }
-    promotion = result.get("capability_effect_promotion")
+    promotion = _effect_promotion(result)
     promotion_state = (
         _token(promotion.get("promotion_state"))
         if isinstance(promotion, Mapping)
