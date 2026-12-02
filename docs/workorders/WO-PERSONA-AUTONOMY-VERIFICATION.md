@@ -40,7 +40,7 @@ It is an implementation and verification record, not a target authorization.
 
 1. `ScanRequest.authorization_envelope_id` is accepted only in `bug_bounty` or `owned_lab` mode and cannot share a request with explicit personas or behavioral one-click profiles. Normal scan scope admission and policy enforcement complete before the election runner.
 2. `resolve_account_sources` rechecks the envelope's approval, exact target origin, `behavioral_object_authorization` workflow, account budget, and signed vault identities. A signup recipe ID is required only when provisioned identities are insufficient. The Foundry signup orchestrator checks the recipe origin and service workflow again before browser replay.
-3. The runner takes one provisioned identity first; with none available, it may run one signed bootstrap signup. It captures only that authenticated world. A same-origin successful object GET with an owner field is an indication, never a counterfactual or finding. With no indication, it stops before drawing a second world.
+3. The runner requires a signed provisioned identity and declines before signup or native capture when none is available. It captures only that authenticated world. A same-origin successful object GET with an owner field is an indication, never a counterfactual or finding. With no indication, it stops before drawing a second world. After an indication, a separately signed signup peer may be drawn if the account budget and recipe gates allow it.
 4. After an indication, it draws the planner's paired-world minimum, preferring remaining provisioned identities. The planner elects only when its blockers clear. For the provisioned VAL origin, the source window navigates to the scan URL and the peer window navigates to its already open, same-origin document URL. Both URLs must share the exact route parent and differ only in the terminal ID. The current native witness route captures exactly two worlds; if a future topology raises the minimum above two, the route declines until native multi-world capture exists.
 5. The URL witness branch runs passive capture and `BehavioralShadowOrchestrator` only. It persists a redacted receipt with `finding=None` and all six authority flags false. The retained VAL path requires a scan-generated lab correlation ID in its receipt fingerprint; a new scan captures a new pair. Any VAL scan declines a reused witness receipt, including signup and mixed account sources that use the legacy fingerprint. A paired capture with zero proposals is recorded as `captured_no_proposal` and does not create a positive election marker.
 6. Strategos accepts only a marker bound to an approved envelope, target origin, both signed identities, and the completed witness receipt. The elected `wraith_persona_diff` path returns no scanner findings. The receipt cannot satisfy the existing canonical active-proof gate.
@@ -109,5 +109,39 @@ with strict host scope and only `httpx`.
 This is a local, build-bound rerun and target-ledger observation. No independent
 external verifier bound an accepted artifact to `44c2444`; `lab-attested`,
 `native-proven`, and `live-observed` are therefore unclaimed. The branch is committed
-locally but not pushed or merged, so the OCB slice remains incomplete under the master
-plan. The witness is not an active proof, canonical finding, or payout claim.
+locally but was not pushed or merged at that checkpoint. The witness is not an
+active proof, canonical finding, or payout claim.
+
+## Guarded candidate rerun at `a0166f4`
+
+The exact candidate commit is
+`a0166f40d2ef0e9e82c87df4a180eb26e079ceb8`. A fresh backend from that
+checkout served `127.0.0.1:8766` (PID `83246`), and a fresh native Debug build
+launched the app (PID `84778`). The built app's Debug dylib SHA-256 was
+`eadb0f0a65fb1db6c432548ac9f1d6eb0a1463dc56558d5db15ea7f38f2e4bdd`.
+The native UI showed the external core connected. A separate exact-origin login
+recipe replayed each existing persona's vault credentials in retained native
+windows. Fresh captures returned 200 JSON for Alice's and Bob's own private
+documents with their distinct expected `owner.id` values. Recipe completion
+alone was not treated as login proof.
+
+The approved signed behavioral envelope
+`9d2d0fd0d7d94a4abaea6bf303748fa4` carried only
+`https://app.sentinel-lab.test:8443`, the behavioral workflow, the two
+provisioned vault identities in Alice/Bob order, and an account budget of two.
+It carried no signup source or recipe. The scans used strict host scope and
+only the `httpx` module. Each result was read before starting the next scan.
+
+| Run | Exact-build result | Independent target-side check |
+| --- | --- | --- |
+| Positive | Session `8f96e7ff-ea90-4e33-8a49-ca512252e60a` completed with `witness_constructed`, `account_source=provisioned`, one proposal, the ordered source-indication-pair-election-witness trace, and zero canonical findings or issues. | The target ledger recorded three correlated 200 HTTPS GETs under `lab:15b40e1b9e8e4ba1816ca4bd023fbd78`: Alice's document twice and Bob's once. Fresh completed receipt `behavioral-0741e01b302e5aded6e2ed4d1120ed14ed3586003f533ac75476c47755389593` has `kind=cross_principal_witness_only`, `finding=null`, one proposal, one bounded source and one bounded peer capture, and all six authority flags false. Its fingerprint matches this scan and correlation ID. |
+| No envelope | Session `c6384ccc-f33d-4e00-93af-95f762ae259d` completed on the same Alice URL with election `null` and zero canonical findings or issues. | No election witness was returned. |
+| No indication | A fresh Alice `/settings` preflight capture returned one 200 GET with no document request. Session `881c2f7c-b873-4b3b-a3a1-1b2b80e91f5d` completed with `declined / ownership_indication_unavailable`, source-only trace, no receipt, and zero canonical findings or issues. | The target ledger recorded one correlated 200 HTTPS GET of `/settings` under `lab:0d0fbb5dbcd646f1a87f0f747ccd868a`, with no peer document GET. |
+
+The zero-provisioned refusal passed focused target-free tests, including the
+signed-signup-source case, but this run did not execute a live control with a
+real exact-origin signup recipe. The three native controls are a bounded local
+VAL observation of this candidate. They are not full `OCB-S20` or `OCB-S21`
+acceptance, an external verifier attestation, a canonical vulnerability
+finding, a `live_observed` receipt, or payout evidence. Main landing and any
+subsequent work-order gate are separate from this observation.
