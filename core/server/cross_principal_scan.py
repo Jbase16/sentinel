@@ -154,17 +154,7 @@ async def run_cross_principal_election(
             envelope, target_origin=origin, vault=vault
         )
         trace.append("account_sources_authorized")
-        if sources.provisioned:
-            first = sources.provisioned[0]
-        else:
-            first = sources.signup[0]
-            await _ensure_signup_window(
-                first,
-                envelope=envelope,
-                target_origin=origin,
-                recipe_id=sources.signup_recipe_id or "",
-                vault=vault,
-            )
+        first = sources.provisioned[0]
         trace.append("source_world_ready")
 
         capture_kwargs = (
@@ -275,7 +265,6 @@ async def run_cross_principal_election(
             selected_goal_id=plan.selected_goal_id,
             account_source=(
                 "provisioned" if all(item in sources.provisioned for item in pair)
-                else "self_registration" if all(item in sources.signup for item in pair)
                 else "mixed"
             ),
             witness_run_id=witness["witness_run_id"],

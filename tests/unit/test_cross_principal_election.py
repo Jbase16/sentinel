@@ -166,6 +166,42 @@ def test_tampered_identity_binding_and_unsigned_signup_decline(sources):
         resolve_account_sources(envelope, target_origin=ORIGIN, vault=vault)
 
 
+@pytest.mark.asyncio
+async def test_zero_provisioned_signed_signup_declines_before_election_traffic(
+    sources, monkeypatch
+):
+    from core.server import cross_principal_scan as scan
+    from core.server.routers import foundry
+
+    vault, alice, bob, _ = sources
+    envelope = _envelope(
+        signup=(alice.persona_id, bob.persona_id), recipe_id="d" * 32,
+    )
+    with pytest.raises(ElectionDenied, match="insufficient_provisioned_accounts"):
+        resolve_account_sources(envelope, target_origin=ORIGIN, vault=vault)
+
+    async def forbidden(*_args, **_kwargs):
+        raise AssertionError("zero provisioned accounts must not start election traffic")
+
+    monkeypatch.setattr(scan, "_ensure_signup_window", forbidden)
+    monkeypatch.setattr(scan, "capture_persona_once", forbidden)
+    monkeypatch.setattr(foundry, "run_behavioral_authorization_from_url_endpoint", forbidden)
+    session = _session()
+    result = await scan.run_cross_principal_election(
+        ScanRequest(
+            target=f"{ORIGIN}/rest/basket/1", mode="bug_bounty",
+            authorization_envelope_id=envelope.envelope_id,
+        ),
+        session=session,
+    )
+    assert result["status"] == "declined"
+    assert result["reason"] == "insufficient_provisioned_accounts"
+    assert result["trace"] == []
+    assert "receipt_id" not in result
+    assert "cross_principal_election" not in session.knowledge
+    assert all(result[flag] is False for flag in FLAGS)
+
+
 def test_scan_request_keeps_election_separate_from_manual_personas():
     with pytest.raises(ValidationError):
         ScanRequest(
@@ -494,9 +530,8 @@ async def test_reused_retained_witness_cannot_elect(sources, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("account_source", ("signup", "mixed"))
-async def test_reused_val_witness_cannot_elect_with_signup_source(
-    sources, monkeypatch, account_source
+async def test_reused_val_witness_cannot_elect_with_signup_peer(
+    sources, monkeypatch
 ):
     from core.server import cross_principal_scan as scan
     from core.server.routers import foundry
@@ -504,10 +539,8 @@ async def test_reused_val_witness_cannot_elect_with_signup_source(
     _, alice, bob, _ = sources
     origin = "https://app.sentinel-lab.test:8443"
     envelope = _envelope(
-        provisioned=(alice.persona_id,) if account_source == "mixed" else (),
-        signup=(bob.persona_id,) if account_source == "mixed" else (
-            alice.persona_id, bob.persona_id
-        ),
+        provisioned=(alice.persona_id,),
+        signup=(bob.persona_id,),
         recipe_id="d" * 32,
         origin=origin,
     )
@@ -1042,13 +1075,14 @@ async def test_paired_capture_without_proposal_does_not_elect(sources, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_signup_bootstrap_then_second_only_after_indication(sources, monkeypatch):
+async def test_signup_peer_only_after_provisioned_indication(sources, monkeypatch):
     from core.server import cross_principal_scan as scan
     from core.server.routers import foundry
 
     _, alice, bob, _ = sources
     envelope = _envelope(
-        signup=(alice.persona_id, bob.persona_id), recipe_id="d" * 32,
+        provisioned=(alice.persona_id,),
+        signup=(bob.persona_id,), recipe_id="d" * 32,
         authorized_origins=[ORIGIN, "https://other.test"],
     )
     actions = []
@@ -1086,15 +1120,14 @@ async def test_signup_bootstrap_then_second_only_after_indication(sources, monke
     )
     declined = await scan.run_cross_principal_election(req, session=_session())
     assert declined["status"] == "declined"
-    assert actions == [("signup", alice.persona_id), ("capture", alice.persona_id)]
+    assert actions == [("capture", alice.persona_id)]
     actions.clear()
     indicated = True
     selected = await scan.run_cross_principal_election(req, session=_session())
     assert selected["status"] == "witness_constructed"
-    assert selected["account_source"] == "self_registration"
+    assert selected["account_source"] == "mixed"
     assert selected["trace"].index("ownership_indication_observed") < selected["trace"].index("paired_worlds_ready")
     assert actions == [
-        ("signup", alice.persona_id),
         ("capture", alice.persona_id),
         ("signup", bob.persona_id),
         ("witness", alice.persona_id, bob.persona_id),
@@ -1224,6 +1257,33 @@ async def test_witness_route_receipt_is_authority_free_and_gate_requires_it(sour
     assert authorized_witness_election(marker, target_url=ORIGIN)
     assert not authorized_witness_election(marker, target_url="https://outside.test")
     marker["cross_principal_election"]["persona_ids"] = [bob.persona_id, alice.persona_id]
+    assert not authorized_witness_election(marker, target_url=ORIGIN)
+
+
+@pytest.mark.parametrize("source_binding", ("signup_only", "signup_first"))
+def test_old_signup_first_marker_cannot_authorize_witness(
+    sources, monkeypatch, source_binding
+):
+    _, alice, bob, _ = sources
+    envelope = _envelope(
+        provisioned=(bob.persona_id,) if source_binding == "signup_first" else (),
+        signup=(alice.persona_id,) if source_binding == "signup_first" else (
+            alice.persona_id, bob.persona_id
+        ),
+        recipe_id="d" * 32,
+    )
+
+    def forbidden_receipt(*_args):
+        raise AssertionError("signup-first marker must be refused before receipt load")
+
+    monkeypatch.setattr(BehavioralReceiptStore, "load", forbidden_receipt)
+    marker = {
+        "cross_principal_election": {
+            "envelope_id": envelope.envelope_id,
+            "persona_ids": [alice.persona_id, bob.persona_id],
+            "receipt_id": "behavioral-" + "a" * 64,
+        },
+    }
     assert not authorized_witness_election(marker, target_url=ORIGIN)
 
 

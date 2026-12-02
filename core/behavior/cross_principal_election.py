@@ -118,7 +118,7 @@ def resolve_account_sources(
         not isinstance(recipe_id, str) or _PERSONA_ID.fullmatch(recipe_id) is None
     ):
         raise ElectionDenied("signup_not_explicitly_permitted")
-    if len(provisioned) < required and not signup:
+    if not provisioned:
         raise ElectionDenied("insufficient_provisioned_accounts")
     return AccountSources(provisioned, signup, recipe_id, required)
 
@@ -250,8 +250,12 @@ def authorized_witness_election(
             target_origin=origin,
             workflow="behavioral_object_authorization",
         )
-        bound_ids = set(envelope.provisioned_persona_ids_by_origin.get(origin, []))
-        bound_ids.update(envelope.signup_persona_ids_by_origin.get(origin, []))
+        provisioned_ids = set(envelope.provisioned_persona_ids_by_origin.get(origin, []))
+        if ids[0] not in provisioned_ids:
+            return False
+        bound_ids = provisioned_ids | set(
+            envelope.signup_persona_ids_by_origin.get(origin, [])
+        )
         if not set(ids) <= bound_ids:
             return False
         receipt = BehavioralReceiptStore().load(receipt_id.removeprefix("behavioral-"))
