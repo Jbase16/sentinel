@@ -3,6 +3,13 @@
 This appendix covers the `product/persona-autonomy` change from `2287c1c`.
 It is an implementation and verification record, not a target authorization.
 
+> **Current owner decision, 2026-12-04:** Jason superseded the historical
+> zero-provisioned refusal described below. A signed, exact-origin signup
+> recipe may supply the first account. H1 execution additionally requires
+> current program admission, a separate signed signup envelope, independently
+> verified account truth, and continuity with the verified native session.
+> The historical runbook and evidence below describe their older build.
+
 ## Grounding in the current code
 
 | Seam | Current source and observed contract |
