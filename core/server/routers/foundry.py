@@ -352,6 +352,11 @@ class StartSignupRequest(BaseModel):
     envelope_id: str = Field(..., pattern=r"^[0-9a-f]{32}$")
 
 
+class KrispStageRecaptchaProbeRequest(BaseModel):
+    envelope_id: str = Field(..., pattern=r"^[0-9a-f]{32}$")
+    site_key: str = Field(..., pattern=r"^[A-Za-z0-9_-]{40}$")
+
+
 class RecordRecipeRequest(BaseModel):
     service_handle: str
     name: str
@@ -375,6 +380,12 @@ class CreateEnvelopeRequest(BaseModel):
     provisioned_persona_ids_by_origin: Dict[str, List[str]] = Field(default_factory=dict)
     signup_persona_ids_by_origin: Dict[str, List[str]] = Field(default_factory=dict)
     signup_recipe_ids_by_origin: Dict[str, str] = Field(default_factory=dict)
+    signup_recipe_ids_by_origin_and_persona: Dict[str, Dict[str, str]] = Field(
+        default_factory=dict
+    )
+    h1_capture_urls_by_origin_and_persona: Dict[str, Dict[str, str]] = Field(
+        default_factory=dict
+    )
     disclosure_attestation: bool = Field(
         default=False,
         description="The researcher attests they operate under disclosed, "
@@ -384,6 +395,68 @@ class CreateEnvelopeRequest(BaseModel):
     max_accounts_per_service: int = 3
     legal_posture: str = ""
     ttl_days: int = 30
+
+    @model_validator(mode="after")
+    def validate_persona_recipe_bindings(self) -> "CreateEnvelopeRequest":
+        bindings = self.signup_recipe_ids_by_origin_and_persona
+        if not bindings:
+            return self
+        if (
+            self.signup_recipe_ids_by_origin
+            or set(bindings) != set(self.signup_persona_ids_by_origin)
+            or not set(bindings) <= set(self.authorized_origins)
+        ):
+            raise ValueError("ambiguous or off-scope signup recipe bindings")
+        for origin, recipes in bindings.items():
+            signup_ids = self.signup_persona_ids_by_origin[origin]
+            provisioned_ids = self.provisioned_persona_ids_by_origin.get(origin, [])
+            if (
+                not signup_ids
+                or len(set(signup_ids)) != len(signup_ids)
+                or set(signup_ids) & set(provisioned_ids)
+                or len(signup_ids) + len(provisioned_ids)
+                > self.max_accounts_per_service
+                or set(recipes) != set(signup_ids)
+                or any(
+                    re.fullmatch(r"[0-9a-f]{32}", persona_id) is None
+                    or re.fullmatch(r"[0-9a-f]{32}", recipe_id) is None
+                    for persona_id, recipe_id in recipes.items()
+                )
+            ):
+                raise ValueError("signup recipes must bind exact signed personas")
+        return self
+
+    @model_validator(mode="after")
+    def validate_h1_capture_url_bindings(self) -> "CreateEnvelopeRequest":
+        bindings = self.h1_capture_urls_by_origin_and_persona
+        if not bindings:
+            return self
+        if len(self.authorized_origins) != 1 or set(bindings) != set(self.authorized_origins):
+            raise ValueError("H1 capture URL bindings require one signed origin")
+        origin = self.authorized_origins[0]
+        personas = set(self.provisioned_persona_ids_by_origin.get(origin, [])) | set(
+            self.signup_persona_ids_by_origin.get(origin, [])
+        )
+        urls = bindings[origin]
+        if (
+            len(urls) != 2
+            or set(urls) != personas
+            or any(re.fullmatch(r"[0-9a-f]{32}", persona_id) is None
+                   for persona_id in urls)
+            or any(
+                not isinstance(url, str)
+                or len(url) > 4096
+                or any(character.isspace() or ord(character) < 32 for character in url)
+                or urlsplit(url).query
+                or urlsplit(url).fragment
+                or urlsplit(url).username is not None
+                or urlsplit(url).password is not None
+                or f"{urlsplit(url).scheme}://{urlsplit(url).netloc}" != origin
+                for url in urls.values()
+            )
+        ):
+            raise ValueError("H1 capture URLs must bind both signed personas")
+        return self
 
 
 class RunBehavioralAuthorizationRequest(BaseModel):
@@ -425,6 +498,9 @@ class RunBehavioralAuthorizationRequest(BaseModel):
     concurrency_effect: Optional[Dict[str, Any]] = None
     _assessment_session_id: Optional[str] = PrivateAttr(default=None)
     _capability_intake_id: Optional[str] = PrivateAttr(default=None)
+    _scan_scope_filter: Callable[[str], bool] | None = PrivateAttr(default=None)
+    _require_independent_witness: bool = PrivateAttr(default=False)
+    _native_session_ids: Optional[Dict[str, str]] = PrivateAttr(default=None)
 
     @model_validator(mode="after")
     def validate_prior_capture_pair(self) -> "RunBehavioralAuthorizationRequest":
@@ -442,7 +518,12 @@ class RunBehavioralAuthorizationFromURLRequest(BaseModel):
     envelope_id: str = Field(..., pattern=r"^[0-9a-f]{32}$")
     source_persona_id: str = Field(..., pattern=r"^[0-9a-f]{32}$")
     peer_persona_id: str = Field(..., pattern=r"^[0-9a-f]{32}$")
+    peer_target_url: Optional[str] = Field(default=None, min_length=8, max_length=4096)
     witness_only: bool = False
+    h1_program_handle: Optional[str] = Field(
+        default=None, min_length=1, max_length=128,
+        pattern=r"^[a-z0-9][a-z0-9_-]*$",
+    )
     prior_source_records: Optional[List[Dict[str, Any]]] = Field(
         default=None,
         min_length=1,
@@ -482,6 +563,10 @@ class RunBehavioralAuthorizationFromURLRequest(BaseModel):
             )
         ):
             raise ValueError("witness-only capture forbids active or prior profiles")
+        if self.h1_program_handle is not None and not self.witness_only:
+            raise ValueError("H1 native capture requires witness-only mode")
+        if self.peer_target_url is not None and self.h1_program_handle is None:
+            raise ValueError("peer target URL requires H1 native capture")
         return self
 
 
@@ -491,6 +576,22 @@ class RunOwnedReadProofRequest(BaseModel):
     proof_url: str = Field(..., min_length=8, max_length=4096)
     envelope_id: str = Field(..., pattern=r"^[0-9a-f]{32}$")
     persona_id: str = Field(..., pattern=r"^[0-9a-f]{32}$")
+
+
+class DraftDerivedArtifactOpenAPIRequest(BaseModel):
+    """Select a captured OpenAPI document and exact native artifact lead."""
+
+    target_origin: str = Field(..., min_length=8, max_length=4096)
+    envelope_id: str = Field(..., pattern=r"^[0-9a-f]{32}$")
+    source_persona_id: str = Field(..., pattern=r"^[0-9a-f]{32}$")
+    peer_persona_id: str = Field(..., pattern=r"^[0-9a-f]{32}$")
+    capture_ref: str = Field(..., pattern=r"^native_ordered_capture:[0-9a-f]{64}$")
+    candidate_id: str = Field(..., pattern=r"^artifact_lineage_candidate:[0-9a-f]{64}$")
+    document_source_ref: str = Field(..., pattern=r"^source_ref:[0-9a-f]{64}$")
+    creation_source_ref: Optional[str] = Field(
+        default=None, pattern=r"^source_ref:[0-9a-f]{64}$"
+    )
+    selected_operation_ids: Dict[str, str] = Field(default_factory=dict, max_length=3)
 
 
 class RunOwnedStateTransitionProofRequest(BaseModel):
@@ -610,6 +711,9 @@ async def list_recipes_endpoint(
             "source": r.source,
             "visual_variant": r.visual_variant,
             "secret_audit_status": r.secret_audit.get("status", "not_run"),
+            "h1_reviewable": (
+                "h1_review_marker" in r.provenance
+            ),
         }
         for r in list_recipes(service_handle)
     ]
@@ -669,14 +773,16 @@ async def record_recipe_endpoint(
     req: RecordRecipeRequest,
     _: bool = Depends(verify_sensitive_token),
 ):
-    """Record one human-driven signup under prevalidated authority.
+    """Record one human-driven non-H1 signup under prevalidated authority.
 
     Every authorization, persona, and rate-limit check happens before the
     native window is launched. A refused request therefore produces no target
-    traffic.
+    traffic. H1 signup must use a reviewed recipe and counted native execution;
+    this legacy recorder cannot safely retain and verify a submitted account.
     """
     from core.foundry.authorization import AuthorizationDenied, get_envelope
     from core.foundry.driver_native import GhostNativeDriver
+    from core.foundry.h1_staged_signup import requires_h1_signup_review
     from core.foundry.recorder import (
         RecordedAction,
         record_to_recipe,
@@ -696,6 +802,17 @@ async def record_recipe_endpoint(
         )
     except AuthorizationDenied as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if (
+        requires_h1_signup_review(None, envelope)
+        or any(
+            token.startswith(("h1_scope_sha256:", "h1_review_sha256:"))
+            for token in envelope.authorization_basis.split()
+        )
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="h1_signup_recording_requires_reviewed_recipe",
+        )
 
     vault = PersonaVault(
         max_accounts_per_service=envelope.max_accounts_per_service,
@@ -905,6 +1022,12 @@ async def create_envelope_endpoint(
         provisioned_persona_ids_by_origin=req.provisioned_persona_ids_by_origin,
         signup_persona_ids_by_origin=req.signup_persona_ids_by_origin,
         signup_recipe_ids_by_origin=req.signup_recipe_ids_by_origin,
+        signup_recipe_ids_by_origin_and_persona=(
+            req.signup_recipe_ids_by_origin_and_persona
+        ),
+        h1_capture_urls_by_origin_and_persona=(
+            req.h1_capture_urls_by_origin_and_persona
+        ),
         disclosure_attestation=req.disclosure_attestation,
         max_accounts_per_service=req.max_accounts_per_service,
         legal_posture=req.legal_posture,
@@ -1484,6 +1607,20 @@ async def run_behavioral_authorization_endpoint(
 
     try:
         target_origin, scope_filter = _behavioral_scope_filter(req.target_origin)
+        if req._scan_scope_filter is not None:
+            from core.base.exceptions import ScopePolicyViolationError
+            from core.net.egress import admit_egress
+
+            origin_filter = scope_filter
+            scan_filter = req._scan_scope_filter
+            def scope_filter(url: str) -> bool:
+                return origin_filter(url) and scan_filter(url)
+            try:
+                admit_egress(target_origin, scope_filter)
+            except ScopePolicyViolationError as exc:
+                raise HTTPException(
+                    status_code=409, detail="scan_scope_denied_behavioral_replay"
+                ) from exc
         if (
             _behavioral_capture_bytes(req.source_records, req.peer_records)
             > _MAX_BEHAVIORAL_CAPTURE_BYTES
@@ -1639,6 +1776,25 @@ async def run_behavioral_authorization_endpoint(
     peer_persona = vault.get_persona(req.peer_persona_id)
     if source_persona is None or peer_persona is None:
         raise HTTPException(status_code=404, detail="one or both research personas were not found")
+    if req._require_independent_witness:
+        sessions = req._native_session_ids
+        if (
+            not isinstance(sessions, dict)
+            or set(sessions) != {
+                source_persona.persona_id, peer_persona.persona_id
+            }
+            or any(
+                not isinstance(value, str)
+                or not value
+                or len(value) > 512
+                or any(ord(character) < 32 for character in value)
+                for value in sessions.values()
+            )
+            or len(set(sessions.values())) != 2
+        ):
+            raise HTTPException(
+                status_code=409, detail="native proof session binding is unavailable"
+            )
     envelope = get_envelope(req.envelope_id)
     if envelope is None:
         raise HTTPException(status_code=404, detail=f"envelope {req.envelope_id!r} not found")
@@ -2148,17 +2304,24 @@ async def run_behavioral_authorization_endpoint(
                     response_cap = _MAX_BEHAVIORAL_RESPONSE_CHARS
                 if redirect_mode not in {"follow", "manual"}:
                     raise ValueError("unsupported replay redirect mode")
-                response = await transport.send(
-                    persona_id,
-                    ReplayRequest(
-                        method=str(method),
-                        url=str(url),
-                        body=(body if isinstance(body, str) or body is None else json.dumps(body)),
-                        headers={str(key): str(value) for key, value in headers.items()},
-                        max_response_chars=response_cap,
-                        redirect_mode=redirect_mode,
-                    ),
+                replay_request = ReplayRequest(
+                    method=str(method),
+                    url=str(url),
+                    body=(body if isinstance(body, str) or body is None else json.dumps(body)),
+                    headers={str(key): str(value) for key, value in headers.items()},
+                    max_response_chars=response_cap,
+                    redirect_mode=redirect_mode,
                 )
+                if req._native_session_ids is not None:
+                    session_id = req._native_session_ids.get(persona_id)
+                    if not isinstance(session_id, str) or not session_id:
+                        raise ValueError("native proof session binding is unavailable")
+                    bound = await transport.send_bound(
+                        persona_id, session_id, replay_request
+                    )
+                    response = bound.response
+                else:
+                    response = await transport.send(persona_id, replay_request)
                 return response.status, BoundedResponseText(
                     response.body,
                     body_truncated=response.body_truncated,
@@ -4566,6 +4729,10 @@ async def run_behavioral_authorization_endpoint(
             and shadow_run is not None
             and controlled_executor is not None
             and receipt_store is not None
+            # An explicitly witness-bound owned-VAL report run uses the
+            # canonical four-leg BOLA proof. A nonpromoting generalized
+            # experiment must not consume that run's selection first.
+            and not req._require_independent_witness
             and not (
                 graph_bound_one_click_run is not None
                 and graph_bound_one_click_run.selected
@@ -4700,6 +4867,7 @@ async def run_behavioral_authorization_endpoint(
                     omission_confirmation_admission
                 ),
                 expected_plan=sealed_plan,
+                require_independent_witness=req._require_independent_witness,
             )
     except asyncio.CancelledError:
         abort_reserved_root_receipt("behavioral_execution_cancelled")
@@ -5393,6 +5561,19 @@ async def _run_cross_principal_witness_only(
     """
     from core.base.scope import canonical_origin
     from core.behavior.orchestrator import BehavioralShadowOrchestrator
+    from core.behavior.native_artifact_lineage import (
+        prepare_native_ordered_artifact_leads,
+    )
+    from core.behavior.native_capture_store import (
+        NativeCaptureStoreError,
+        load_native_ordered_capture,
+        remember_native_ordered_capture,
+    )
+    from core.bounty.h1_active_admission import (
+        H1ActiveAdmissionError,
+        fetch_h1_active_snapshot,
+    )
+    from core.bounty.h1_client import HackerOneClient
     from core.behavior.cross_principal_election import observed_ownership_records
     from core.wraith.bola_scale import _extract_owner, _first_object
     from core.behavior.receipts import (
@@ -5417,8 +5598,10 @@ async def _run_cross_principal_witness_only(
         PersonaWindowUnavailable,
         capture_persona_pair,
         ensure_capture_available,
+        persona_session_binding,
         retained_persona_url,
         validate_capture_url,
+        validate_h1_owned_peer_url,
         validate_persona_windows,
         validate_retained_peer_url,
     )
@@ -5428,13 +5611,6 @@ async def _run_cross_principal_witness_only(
         target_origin, scope_filter = _behavioral_scope_filter(target_url)
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if req._scan_scope_filter is not None:
-        try:
-            admit_egress(target_url, req._scan_scope_filter)
-        except ScopePolicyViolationError as exc:
-            raise HTTPException(
-                status_code=409, detail="witness URL outside scan scope"
-            ) from exc
     canonical = canonical_origin(target_origin)
     if canonical is None:
         raise HTTPException(status_code=400, detail="invalid target origin")
@@ -5445,6 +5621,76 @@ async def _run_cross_principal_witness_only(
     peer = vault.get_persona(req.peer_persona_id)
     if envelope is None or source is None or peer is None:
         raise HTTPException(status_code=409, detail="witness identity source unavailable")
+    h1_peer_url = None
+    h1_snapshot = None
+    h1_admission = None
+    if req.h1_program_handle is not None:
+        if req._use_retained_peer_url or envelope.authorized_origins != [origin]:
+            raise HTTPException(status_code=409, detail="h1_native_capture_context_invalid")
+        signed_urls = envelope.h1_capture_urls_by_origin_and_persona
+        if req.peer_target_url is not None:
+            try:
+                h1_peer_url = validate_h1_owned_peer_url(
+                    target_url, req.peer_target_url,
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=409, detail="h1_owned_peer_url_invalid",
+                ) from exc
+            if (
+                set(signed_urls) != {origin}
+                or signed_urls[origin] != {
+                    source.persona_id: target_url,
+                    peer.persona_id: h1_peer_url,
+                }
+                or not envelope.signature_is_valid()
+            ):
+                raise HTTPException(
+                    status_code=409, detail="h1_owned_peer_url_not_signed",
+                )
+        elif signed_urls:
+            raise HTTPException(
+                status_code=409, detail="h1_owned_peer_url_required",
+            )
+        try:
+            h1_snapshot = fetch_h1_active_snapshot(
+                HackerOneClient(), handle=req.h1_program_handle,
+                target_url=target_url,
+            )
+            from core.bounty.h1_attribution import required_per_request_header
+            if required_per_request_header(
+                h1_snapshot.program.policy, target_url=target_url,
+            ) is not None or h1_peer_url is not None and required_per_request_header(
+                h1_snapshot.program.policy, target_url=h1_peer_url,
+            ) is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="h1_native_per_request_attribution_unavailable",
+                )
+            h1_admission = h1_snapshot.admit(envelope)
+            if h1_peer_url is not None and not h1_admission.allows(h1_peer_url):
+                raise HTTPException(
+                    status_code=409, detail="h1_owned_peer_url_outside_scope",
+                )
+        except H1ActiveAdmissionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+    origin_scope_filter = scope_filter
+    scan_scope_filter = req._scan_scope_filter
+
+    def scope_filter(url: str) -> bool:
+        return (
+            origin_scope_filter(url)
+            and (h1_admission is None or h1_admission.allows(url))
+            and (scan_scope_filter is None or scan_scope_filter(url))
+        )
+    try:
+        admit_egress(target_url, scope_filter)
+        if h1_peer_url is not None:
+            admit_egress(h1_peer_url, scope_filter)
+    except ScopePolicyViolationError as exc:
+        raise HTTPException(
+            status_code=409, detail="witness URL outside admitted scope"
+        ) from exc
     try:
         validate_controlled_capture_context(
             target_origin=origin,
@@ -5454,23 +5700,66 @@ async def _run_cross_principal_witness_only(
         )
     except ControlledExecutionDenied as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    bound_ids = set(envelope.provisioned_persona_ids_by_origin.get(origin, []))
-    bound_ids.update(envelope.signup_persona_ids_by_origin.get(origin, []))
-    if not {source.persona_id, peer.persona_id} <= bound_ids:
-        raise HTTPException(status_code=409, detail="personas are not envelope-bound")
+    expected_native_sessions: dict[str, str] = {}
+    if h1_snapshot is not None:
+        from core.server.h1_account_sources import (
+            H1AccountSourceDenied, checked_h1_account_sessions,
+        )
+
+        try:
+            account_sessions = await checked_h1_account_sessions(
+                envelope, target_origin=origin,
+                target_handle=h1_snapshot.handle,
+                personas=(source, peer), vault=vault,
+            )
+        except H1AccountSourceDenied as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        try:
+            for persona in (source, peer):
+                binding = await persona_session_binding(persona.persona_id)
+                account_session_id = account_sessions[persona.persona_id]
+                if (
+                    account_session_id is not None
+                    and binding.session_id != account_session_id
+                ) or (
+                    canonical_origin(binding.current_url) != canonical
+                    or not scope_filter(binding.current_url)
+                ):
+                    raise H1AccountSourceDenied("h1_native_session_changed")
+                expected_native_sessions[persona.persona_id] = binding.session_id
+            if len(set(expected_native_sessions.values())) != 2:
+                raise H1AccountSourceDenied("h1_native_sessions_not_distinct")
+        except (KeyError, ValueError, PersonaWindowUnavailable, DriverBridgeError,
+                H1AccountSourceDenied) as exc:
+            raise HTTPException(
+                status_code=409, detail="h1_native_session_unavailable",
+            ) from exc
+    else:
+        bound_ids = set(envelope.provisioned_persona_ids_by_origin.get(origin, []))
+        bound_ids.update(envelope.signup_persona_ids_by_origin.get(origin, []))
+        if not {source.persona_id, peer.persona_id} <= bound_ids:
+            raise HTTPException(status_code=409, detail="personas are not envelope-bound")
     if envelope.max_accounts_per_service < 2:
         raise HTTPException(status_code=409, detail="envelope account budget is below paired minimum")
 
     fingerprint_input = {
         "mode": (
-            "cross_principal_witness_only_retained_peer_v1"
-            if req._use_retained_peer_url else "cross_principal_witness_only_v1"
+            "h1_native_derived_artifact_capture_v1"
+            if h1_snapshot is not None else (
+                "cross_principal_witness_only_retained_peer_v1"
+                if req._use_retained_peer_url else "cross_principal_witness_only_v1"
+            )
         ),
         "target_url": target_url,
         "envelope_id": envelope.envelope_id,
         "source_persona_id": source.persona_id,
         "peer_persona_id": peer.persona_id,
     }
+    if h1_snapshot is not None:
+        fingerprint_input["h1_program_handle"] = h1_snapshot.handle
+        fingerprint_input["h1_review_digest"] = h1_snapshot.review_digest
+        if h1_peer_url is not None:
+            fingerprint_input["h1_peer_target_url"] = h1_peer_url
     if req._scan_attempt_id is not None:
         if not isinstance(req._scan_attempt_id, str) or re.fullmatch(
             r"[0-9a-f]{32}", req._scan_attempt_id
@@ -5489,11 +5778,34 @@ async def _run_cross_principal_witness_only(
         fingerprint_input["lab_correlation_id"] = correlation_id
     fingerprint = request_fingerprint(fingerprint_input)
     store = BehavioralReceiptStore()
-    retained_peer_url = None
+    retained_peer_url = h1_peer_url
     try:
         existing = store.load(fingerprint)
         if existing is not None:
             if existing.state == COMPLETED and existing.outcome is not None:
+                if h1_snapshot is not None:
+                    lineage = existing.outcome.get("native_artifact_lineage")
+                    if not isinstance(lineage, dict):
+                        raise HTTPException(
+                            status_code=409,
+                            detail="h1_native_capture_receipt_invalid",
+                        )
+                    capture_ref = lineage.get("capture_ref")
+                    if capture_ref is not None:
+                        try:
+                            load_native_ordered_capture(
+                                capture_ref,
+                                expected_target_origin=origin,
+                                expected_source_persona_id=source.persona_id,
+                                expected_peer_persona_id=peer.persona_id,
+                                expected_envelope_id=envelope.envelope_id,
+                                expected_envelope_signature=envelope.attestation_signature,
+                            )
+                        except NativeCaptureStoreError as exc:
+                            raise HTTPException(
+                                status_code=409,
+                                detail="h1_native_capture_handoff_expired",
+                            ) from exc
                 return {
                     **existing.outcome,
                     "orchestration_receipt": {
@@ -5509,8 +5821,7 @@ async def _run_cross_principal_witness_only(
             retained_peer_url = validate_retained_peer_url(
                 target_url, await retained_persona_url(peer.persona_id)
             )
-            if req._scan_scope_filter is not None:
-                admit_egress(retained_peer_url, req._scan_scope_filter)
+            admit_egress(retained_peer_url, scope_filter)
         reservation = store.reserve(
             fingerprint,
             context=redacted_receipt_context(
@@ -5541,7 +5852,22 @@ async def _run_cross_principal_witness_only(
             prefer_target_url=True,
             retained_peer_url=retained_peer_url,
             lab_correlation_id=req._lab_correlation_id,
+            bind_native_sessions=h1_snapshot is not None,
+            allow_websockets=h1_snapshot is None,
+            **({"h1_owned_peer_url": True} if h1_peer_url is not None else {}),
+            **({"expected_native_session_ids": expected_native_sessions}
+               if h1_snapshot is not None else {}),
         )
+        if expected_native_sessions and any(
+            capture.session_id != expected_native_sessions.get(capture.persona_id)
+            for capture in (source_capture, peer_capture)
+        ):
+            raise NativeCaptureStoreError("h1_signup_native_session_changed")
+        if h1_snapshot is not None and not all(
+            scope_filter(capture.page_url)
+            for capture in (source_capture, peer_capture)
+        ):
+            raise NativeCaptureStoreError("h1_native_capture_final_url_outside_scope")
         source_records = _bounded_in_scope_records(
             list(source_capture.records), scope_filter
         )
@@ -5604,10 +5930,34 @@ async def _run_cross_principal_witness_only(
             "live_observed": False,
             "real_concurrency_effect_observed": False,
         }
+        if h1_snapshot is not None:
+            prepared = prepare_native_ordered_artifact_leads(
+                source_capture.records,
+                peer_capture.records,
+                source_persona_id=source.persona_id,
+                peer_persona_id=peer.persona_id,
+                source_capture_persona_id=source_capture.persona_id,
+                peer_capture_persona_id=peer_capture.persona_id,
+                source_limit_reached=source_capture.limit_reached,
+                peer_limit_reached=peer_capture.limit_reached,
+                scope_filter=scope_filter,
+            )
+            remember_native_ordered_capture(
+                prepared,
+                target_origin=origin,
+                source_persona_id=source.persona_id,
+                peer_persona_id=peer.persona_id,
+                envelope_id=envelope.envelope_id,
+                envelope_signature=envelope.attestation_signature,
+                source_session_id=source_capture.session_id,
+                peer_session_id=peer_capture.session_id,
+            )
+            response["native_artifact_lineage"] = prepared.summary
+        response = redacted_outcome(response)
         receipt = store.complete(
             fingerprint,
             reservation_token=reservation.reservation_token,
-            outcome=redacted_outcome(response),
+            outcome=response,
         )
     except BaseException:
         try:
@@ -5746,6 +6096,13 @@ async def run_behavioral_authorization_from_url_endpoint(
     from core.behavior.capability_effect_promotion import (
         CapabilityEffectPromotionService,
     )
+    from core.behavior.native_artifact_lineage import (
+        prepare_native_ordered_artifact_leads,
+    )
+    from core.behavior.native_capture_store import (
+        NativeCaptureStoreError,
+        remember_native_ordered_capture,
+    )
     from core.cortex.execution_policy import ExecutionPolicy
     from core.foundry.authorization import get_envelope
     from core.foundry.identity_adapter import (
@@ -5769,6 +6126,20 @@ async def run_behavioral_authorization_from_url_endpoint(
         target_origin, scope_filter = _behavioral_scope_filter(target_url)
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if req._scan_scope_filter is not None:
+        from core.base.exceptions import ScopePolicyViolationError
+        from core.net.egress import admit_egress
+
+        origin_filter = scope_filter
+        scan_filter = req._scan_scope_filter
+        def scope_filter(url: str) -> bool:
+            return origin_filter(url) and scan_filter(url)
+        try:
+            admit_egress(target_url, scope_filter)
+        except ScopePolicyViolationError as exc:
+            raise HTTPException(
+                status_code=409, detail="scan_scope_denied_behavioral_capture"
+            ) from exc
 
     role_specification = None
     if req.role_monotonicity is not None:
@@ -5912,6 +6283,29 @@ async def run_behavioral_authorization_from_url_endpoint(
         )
     except ControlledExecutionDenied as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    from core.behavior.val_owned_cleanup import (
+        VAL_OWNED_CLEANUP_WORKFLOW,
+        validate_val_owned_cleanup_origin,
+    )
+
+    val_owned_report_profile = (
+        req._assessment_session_id is not None
+        and urlsplit(target_origin).scheme == "https"
+        and urlsplit(target_origin).hostname == "app.sentinel-lab.test"
+        and urlsplit(target_origin).port in (None, 443, 8443)
+        and VAL_OWNED_CLEANUP_WORKFLOW in envelope.allowed_workflows
+    )
+    if val_owned_report_profile:
+        try:
+            validate_val_owned_cleanup_origin(target_origin)
+            envelope.authorize_action(
+                target_origin=target_origin,
+                workflow=VAL_OWNED_CLEANUP_WORKFLOW,
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=409, detail="val_owned_cleanup_authorization_denied"
+            ) from exc
     if capability_effect_profile_selected and capability_effect_config.enabled:
         try:
             envelope.authorize_action(
@@ -6334,6 +6728,13 @@ async def run_behavioral_authorization_from_url_endpoint(
             },
             "target_url": target_url,
             "envelope_id": req.envelope_id,
+            **({
+                "val_owned_report_profile": {
+                    "profile_version": 1,
+                    "envelope_signature": envelope.attestation_signature,
+                    "assessment_session_id": req._assessment_session_id,
+                }
+            } if val_owned_report_profile else {}),
             "source_persona_id": source_persona.persona_id,
             "peer_persona_id": peer_persona.persona_id,
             "role_specification_id": (
@@ -6615,12 +7016,83 @@ async def run_behavioral_authorization_from_url_endpoint(
                 ),
             ) from exc
 
+    val_owned_cleanup_result = None
+    partial_val_captures = []
+    partial_val_capture_failed = False
     try:
-        source_capture, peer_capture, script_urls = await capture_persona_pair(
-            target_url=target_url,
+        try:
+            source_capture, peer_capture, script_urls = await capture_persona_pair(
+                target_url=target_url,
+                source_persona_id=source_persona.persona_id,
+                peer_persona_id=peer_persona.persona_id,
+                bind_native_sessions=True,
+                **({"on_artifact": partial_val_captures.append}
+                   if val_owned_report_profile else {}),
+            )
+        except (Exception, asyncio.CancelledError):
+            if val_owned_report_profile:
+                partial_val_capture_failed = True
+                from core.behavior.val_owned_cleanup import (
+                    cleanup_val_owned_capture_pair,
+                    cleanup_val_owned_partial_capture,
+                )
+
+                try:
+                    if len(partial_val_captures) == 1:
+                        partial_result = await cleanup_val_owned_partial_capture(
+                            target_origin=target_origin,
+                            authorization=envelope,
+                            scope_filter=scope_filter,
+                            capture=partial_val_captures[0],
+                            persona=(
+                                source_persona
+                                if partial_val_captures[0].persona_id
+                                == source_persona.persona_id
+                                else peer_persona
+                            ),
+                        )
+                        logger.warning(
+                            "VAL paired capture failed; known document absent=%s; "
+                            "orphan state remains uncertain",
+                            partial_result.known_document_absent,
+                        )
+                    elif len(partial_val_captures) == 2:
+                        partial_pair_result = await cleanup_val_owned_capture_pair(
+                            target_origin=target_origin,
+                            authorization=envelope,
+                            scope_filter=scope_filter,
+                            source_capture=partial_val_captures[0],
+                            peer_capture=partial_val_captures[1],
+                            source_persona=source_persona,
+                            peer_persona=peer_persona,
+                        )
+                        logger.warning(
+                            "VAL paired capture failed; two known documents "
+                            "cleaned=%s; orphan state remains uncertain",
+                            partial_pair_result.verified,
+                        )
+                    else:
+                        logger.warning(
+                            "VAL paired capture failed without complete document "
+                            "lineage; orphan state remains uncertain"
+                        )
+                except Exception:
+                    logger.exception(
+                        "VAL partial capture cleanup could not be verified"
+                    )
+            raise
+        native_artifact_analysis = prepare_native_ordered_artifact_leads(
+            source_capture.records,
+            peer_capture.records,
             source_persona_id=source_persona.persona_id,
             peer_persona_id=peer_persona.persona_id,
+            source_capture_persona_id=source_capture.persona_id,
+            peer_capture_persona_id=peer_capture.persona_id,
+            source_limit_reached=source_capture.limit_reached,
+            peer_limit_reached=peer_capture.limit_reached,
+            scope_filter=scope_filter,
         )
+        native_artifact_lineage = native_artifact_analysis.summary
         inner_request = RunBehavioralAuthorizationRequest(
                 target_origin=target_origin,
                 envelope_id=req.envelope_id,
@@ -6660,14 +7132,43 @@ async def run_behavioral_authorization_from_url_endpoint(
                 capability_effect_intake_admission.session_id
             )
             inner_request._capability_intake_id = capability_effect_intake_id
-        elif workflow_effect_profile_selected:
+        elif req._assessment_session_id is not None:
             inner_request._assessment_session_id = req._assessment_session_id
-        response = await run_behavioral_authorization_endpoint(
-            inner_request,
-            _=True,
-        )
+        inner_request._require_independent_witness = val_owned_report_profile
+        if val_owned_report_profile:
+            inner_request._native_session_ids = {
+                source_persona.persona_id: source_capture.session_id,
+                peer_persona.persona_id: peer_capture.session_id,
+            }
+        inner_request._scan_scope_filter = req._scan_scope_filter
+        try:
+            response = await run_behavioral_authorization_endpoint(
+                inner_request,
+                _=True,
+            )
+        finally:
+            if val_owned_report_profile:
+                from core.behavior.val_owned_cleanup import (
+                    cleanup_val_owned_capture_pair,
+                )
+
+                try:
+                    val_owned_cleanup_result = await cleanup_val_owned_capture_pair(
+                        target_origin=target_origin,
+                        authorization=envelope,
+                        scope_filter=scope_filter,
+                        source_capture=source_capture,
+                        peer_capture=peer_capture,
+                        source_persona=source_persona,
+                        peer_persona=peer_persona,
+                    )
+                except Exception:
+                    logger.exception("VAL owned capture cleanup could not be verified")
     except asyncio.CancelledError:
-        abort_receipt("capture_orchestration_cancelled")
+        abort_receipt(
+            "val_owned_capture_incomplete_orphan_possible"
+            if partial_val_capture_failed else "capture_orchestration_cancelled"
+        )
         raise
     except HTTPException as exc:
         detail = exc.detail
@@ -6714,22 +7215,105 @@ async def run_behavioral_authorization_from_url_endpoint(
                 status_code=409,
                 detail=denial_response,
             ) from exc
-        abort_receipt("behavioral_run_rejected")
+        abort_receipt(
+            "val_owned_capture_incomplete_orphan_possible"
+            if partial_val_capture_failed else "behavioral_run_rejected"
+        )
         raise
     except (CaptureConflict, PersonaWindowUnavailable) as exc:
-        abort_receipt("capture_unavailable")
+        abort_receipt(
+            "val_owned_capture_incomplete_orphan_possible"
+            if partial_val_capture_failed else "capture_unavailable"
+        )
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (DriverBridgeError, OSError, RuntimeError) as exc:
-        abort_receipt("capture_orchestration_failed")
+        abort_receipt(
+            "val_owned_capture_incomplete_orphan_possible"
+            if partial_val_capture_failed else "capture_orchestration_failed"
+        )
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
-        abort_receipt("capture_orchestration_failed")
+        abort_receipt(
+            "val_owned_capture_incomplete_orphan_possible"
+            if partial_val_capture_failed else "capture_orchestration_failed"
+        )
         logger.exception("unexpected one-click behavioral orchestration failure")
         raise HTTPException(
             status_code=500,
             detail="one-click behavioral orchestration failed",
         ) from exc
 
+    response["native_artifact_lineage"] = native_artifact_lineage
+    if val_owned_cleanup_result is not None:
+        response["val_owned_cleanup"] = val_owned_cleanup_result.to_dict()
+    if (
+        val_owned_report_profile
+        and val_owned_cleanup_result is not None
+        and val_owned_cleanup_result.verified
+        and val_owned_cleanup_result.account_binding_verified
+        and not val_owned_cleanup_result.orphaned_owned_state_possible
+        and response.get("status") == "completed"
+    ):
+        from core.reporting.bola_attestation import (
+            BolaEvidenceAttestation,
+            bola_finding_claim_sha256,
+        )
+
+        execution = response.get("execution")
+        plan = response.get("plan")
+        finding = response.get("finding")
+        if (
+            isinstance(execution, Mapping)
+            and execution.get("status") == "completed"
+            and execution.get("legacy_verdict") == "BOLA_CONFIRMED"
+            and execution.get("finding_confirmed") is True
+            and execution.get("independent_witness_sent") is True
+            and execution.get("independent_witness_valid") is True
+            and execution.get("requests_attempted") == 4
+            and execution.get("requests_sent") == 4
+            and isinstance(execution.get("provenance_root"), str)
+            and isinstance(plan, Mapping)
+            and isinstance(plan.get("selected_proposal_id"), str)
+            and isinstance(finding, Mapping)
+            and isinstance(finding.get("metadata"), Mapping)
+            and finding["metadata"].get("vuln_class") == "bola"
+            and finding["metadata"].get("sentinel_provenance_root")
+            == execution.get("provenance_root")
+        ):
+            claim_sha256 = bola_finding_claim_sha256(finding)
+            proof_ref = stable_hash("bola_proof_evidence", {
+                "source_receipt_id": f"behavioral-{fingerprint}",
+                "assessment_session_id": req._assessment_session_id,
+                "provenance_root": execution["provenance_root"],
+                "selected_proposal_id": plan.get("selected_proposal_id"),
+                "finding_claim_sha256": claim_sha256,
+                "source_session_ref": stable_hash(
+                    "native_session", source_capture.session_id
+                ),
+                "peer_session_ref": stable_hash(
+                    "native_session", peer_capture.session_id
+                ),
+                "requests_sent": 4,
+                "independent_witness_valid": True,
+            })
+            response["bola_evidence_attestation"] = (
+                BolaEvidenceAttestation(
+                    schema_version=1,
+                    kind="legacy_bola_receipt_attestation",
+                    source_receipt_id=f"behavioral-{fingerprint}",
+                    assessment_session_id=req._assessment_session_id,
+                    provenance_root=execution["provenance_root"],
+                    selected_proposal_id=plan["selected_proposal_id"],
+                    finding_claim_sha256=claim_sha256,
+                    proof_evidence_ref=proof_ref,
+                    owner_baseline_verified=True,
+                    cross_principal_private_marker_verified=True,
+                    independent_witness_verified=True,
+                    cleanup_evidence_ref=val_owned_cleanup_result.evidence_ref,
+                    cleanup_verified=True,
+                    orphaned_owned_state_possible=False,
+                ).to_dict()
+            )
     receiptable_response = dict(response)
     workflow_evidence = None
     if workflow_effect_profile_selected and "workflow_effect_evidence" in response:
@@ -6820,17 +7404,23 @@ async def run_behavioral_authorization_from_url_endpoint(
         elif execution is None:
             receiptable_response["status"] = "no_executable_candidate"
     try:
+        projected_outcome = _concurrency_effect_receipt_projection(
+            _workflow_effect_receipt_projection(
+                _capability_effect_receipt_projection(receiptable_response),
+                retain_authoritative_evidence=True,
+            )
+        )
+        # The store validates the raw BOLA finding claim before discarding it.
+        # Pre-redacting here would make that exact-claim check impossible.
+        outcome_for_store = (
+            projected_outcome
+            if "bola_evidence_attestation" in projected_outcome
+            else redacted_outcome(projected_outcome)
+        )
         completed_receipt = receipt_store.complete(
             fingerprint,
             reservation_token=reservation_token,
-            outcome=redacted_outcome(
-                _concurrency_effect_receipt_projection(
-                    _workflow_effect_receipt_projection(
-                        _capability_effect_receipt_projection(receiptable_response),
-                        retain_authoritative_evidence=True,
-                    )
-                )
-            ),
+            outcome=outcome_for_store,
         )
     except (OSError, ReceiptStoreError) as exc:
         raise HTTPException(
@@ -6840,6 +7430,20 @@ async def run_behavioral_authorization_from_url_endpoint(
                 "be finalized; identical retries remain blocked"
             ),
         ) from exc
+
+    try:
+        remember_native_ordered_capture(
+            native_artifact_analysis,
+            target_origin=target_origin,
+            source_persona_id=source_persona.persona_id,
+            peer_persona_id=peer_persona.persona_id,
+            envelope_id=envelope.envelope_id,
+            envelope_signature=envelope.attestation_signature,
+            source_session_id=source_capture.session_id,
+            peer_session_id=peer_capture.session_id,
+        )
+    except NativeCaptureStoreError:
+        logger.warning("native ordered capture handoff unavailable")
 
     response["capture_pair"] = {
         "source": source_capture.summary(),
@@ -6851,6 +7455,89 @@ async def run_behavioral_authorization_from_url_endpoint(
         "reused": False,
     }
     return response
+
+
+@router.post("/behavioral-derived-artifact-openapi-draft")
+async def draft_derived_artifact_openapi_endpoint(
+    req: DraftDerivedArtifactOpenAPIRequest,
+    _: bool = Depends(verify_sensitive_token),
+):
+    """Draft routes from one exact native capture without target traffic."""
+
+    from core.base.scope import canonical_origin
+    from core.behavior.active import (
+        ControlledExecutionDenied,
+        validate_controlled_capture_context,
+    )
+    from core.behavior.affordances import ClientArtifact
+    from core.behavior.derived_artifact_openapi import (
+        DerivedArtifactOpenAPIDenied,
+        compile_derived_artifact_openapi_draft,
+    )
+    from core.behavior.native_capture_store import (
+        NativeCaptureStoreError,
+        load_native_ordered_capture,
+    )
+    from core.foundry.authorization import get_envelope
+    from core.foundry.vault import PersonaVault
+
+    vault = PersonaVault()
+    source_persona = vault.get_persona(req.source_persona_id)
+    peer_persona = vault.get_persona(req.peer_persona_id)
+    envelope = get_envelope(req.envelope_id)
+    if source_persona is None or peer_persona is None or envelope is None:
+        raise HTTPException(status_code=404, detail="capture context unavailable")
+    try:
+        target_origin = validate_controlled_capture_context(
+            target_origin=req.target_origin,
+            authorization=envelope,
+            source_persona=source_persona,
+            peer_persona=peer_persona,
+        )
+        captured = load_native_ordered_capture(
+            req.capture_ref,
+            expected_target_origin=target_origin,
+            expected_source_persona_id=source_persona.persona_id,
+            expected_peer_persona_id=peer_persona.persona_id,
+            expected_envelope_id=envelope.envelope_id,
+            expected_envelope_signature=envelope.attestation_signature,
+        )
+        ledger = captured.ledger()
+        candidate = captured.select_candidate(req.candidate_id)
+        if req.document_source_ref not in {
+            item.source_ref for item in ledger.observations
+        }:
+            raise DerivedArtifactOpenAPIDenied("openapi_capture_source_unavailable")
+        record = ledger._record(req.document_source_ref)
+        document_url = record.get("url")
+        document_text = record.get("response_body")
+        if (
+            record.get("method") != "GET"
+            or type(record.get("response_status")) is not int
+            or not 200 <= record["response_status"] < 300
+            or not isinstance(document_url, str)
+            or canonical_origin(document_url) != canonical_origin(target_origin)
+            or not isinstance(document_text, str)
+        ):
+            raise DerivedArtifactOpenAPIDenied("openapi_capture_document_invalid")
+        draft = compile_derived_artifact_openapi_draft(
+            ClientArtifact(document_url, document_text, kind="openapi"),
+            ledger,
+            candidate,
+            target_origin=target_origin,
+            owner_persona_id=source_persona.persona_id,
+            member_persona_id=peer_persona.persona_id,
+            creation_source_ref=req.creation_source_ref,
+            selected_operation_ids=req.selected_operation_ids,
+        )
+    except (
+        ControlledExecutionDenied,
+        NativeCaptureStoreError,
+        DerivedArtifactOpenAPIDenied,
+        ValueError,
+    ) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return draft.to_dict()
 
 
 @router.post("/behavioral-owned-read-proof")
@@ -6962,6 +7649,350 @@ async def run_owned_state_transition_proof_endpoint(
     return result.to_dict()
 
 
+def _review_krisp_stage_signup(req: StartSignupRequest) -> tuple[Any, str]:
+    """Reuse the exact signed two-origin gate before signup or read-only preflight."""
+
+    from core.bounty.h1_active_admission import (
+        H1ActiveAdmissionError,
+        fetch_h1_active_snapshot,
+    )
+    from core.bounty.h1_client import HackerOneClient
+    from core.foundry.authorization import get_envelope
+    from core.foundry.h1_staged_signup import is_reviewed_h1_signup_recipe
+    from core.foundry.krisp_stage_recipe import (
+        API_ORIGIN, API_SIGNUP_URLS, AUTHORIZED_ORIGINS, ORIGIN,
+        SERVICE_HANDLE, SIGNUP_URL, is_reviewed_krisp_stage_signup_recipe,
+    )
+    from core.foundry.recipe import StepKind
+    from core.foundry.recipe_store import load_recipe
+    from core.foundry.vault import PersonaVault
+
+    envelope = get_envelope(req.envelope_id)
+    recipe = load_recipe(req.recipe_id)
+    persona = PersonaVault().get_persona(req.persona_id)
+    h1_client = HackerOneClient()
+    try:
+        credential_username = h1_client.credential_username()
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=409, detail="krisp_stage_h1_credential_unavailable"
+        ) from exc
+    if (
+        recipe is None
+        or persona is None
+        or envelope is None
+        or envelope.target_handle != "krisp"
+        or envelope.researcher_identity != credential_username
+        or envelope.authorized_origins != list(AUTHORIZED_ORIGINS)
+        or envelope.allowed_workflows != [SERVICE_HANDLE]
+        or envelope.signup_recipe_ids_by_origin.get(ORIGIN) != req.recipe_id
+        or envelope.signup_recipe_ids_by_origin_and_persona
+        or envelope.h1_capture_urls_by_origin_and_persona
+        or req.persona_id not in envelope.signup_persona_ids_by_origin.get(ORIGIN, [])
+        or not persona.email.strip().lower().endswith("@wearehackerone.com")
+    ):
+        raise HTTPException(status_code=409, detail="krisp_stage_signup_binding_invalid")
+    try:
+        current = fetch_h1_active_snapshot(
+            h1_client, handle="krisp", target_url=SIGNUP_URL,
+        )
+        admission = current.admit(envelope)
+        api_current = fetch_h1_active_snapshot(
+            h1_client, handle="krisp", target_url=API_SIGNUP_URLS[0],
+        )
+        api_admission = api_current.admit(envelope)
+    except (H1ActiveAdmissionError, ValueError) as exc:
+        raise HTTPException(
+            status_code=409, detail="krisp_stage_h1_admission_unavailable"
+        ) from exc
+    if (
+        not is_reviewed_krisp_stage_signup_recipe(
+            recipe, current.required_basis_marker,
+            api_review_marker=api_current.required_basis_marker,
+            credential_username=credential_username,
+        )
+        or api_current.target_origin != API_ORIGIN
+        or api_current.target_url != API_SIGNUP_URLS[0]
+        or not is_reviewed_h1_signup_recipe(
+            recipe, persona, envelope, current.required_basis_marker,
+            credential_username=credential_username,
+        )
+        or not all(
+            admission.allows(step.url)
+            for step in recipe.steps
+            if step.kind is StepKind.NAVIGATE and step.url is not None
+        )
+        or not all(api_admission.allows(url) for url in API_SIGNUP_URLS)
+    ):
+        raise HTTPException(status_code=409, detail="krisp_stage_signup_recipe_unreviewed")
+    return (recipe, persona, envelope, current.required_basis_marker), credential_username
+
+
+def _redacted_krisp_recaptcha_probe(raw: Any) -> dict[str, Any]:
+    """Keep only phase outcomes and Google reCAPTCHA origin/path evidence."""
+
+    if not isinstance(raw, dict):
+        raise ValueError("Krisp challenge probe result is unavailable")
+    phase_map = {
+        "loader": {"loaded": "loaded", "error": "failed", "pending": "timed_out"},
+        "ready": {
+            "ready": "ready", "error": "failed", "unavailable": "failed",
+            "unobserved": "unobserved",
+        },
+        "execute": {
+            "resolved": "resolved", "rejected": "failed", "error": "failed",
+            "unavailable": "failed", "pending": "timed_out",
+            "unobserved": "unobserved",
+        },
+    }
+    result: dict[str, Any] = {}
+    for phase, choices in phase_map.items():
+        value = raw.get(phase)
+        if not isinstance(value, str) or value not in choices:
+            raise ValueError("Krisp challenge probe phase changed")
+        result[phase] = choices[value]
+    entries = raw.get("resources")
+    if not isinstance(entries, list) or len(entries) > 32:
+        raise ValueError("Krisp challenge probe resources changed")
+    resources: list[dict[str, str]] = []
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {"kind", "url"}:
+            raise ValueError("Krisp challenge probe resource changed")
+        kind, raw_url = entry["kind"], entry["url"]
+        if kind not in {"script", "iframe", "performance"} or not isinstance(raw_url, str):
+            raise ValueError("Krisp challenge probe resource changed")
+        parsed = urlsplit(raw_url)
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname not in {"www.google.com", "recaptcha.google.com", "www.gstatic.com"}
+            or parsed.port not in {None, 443}
+            or parsed.username is not None or parsed.password is not None
+            or parsed.query or parsed.fragment
+            or not parsed.path.startswith("/recaptcha/")
+            or len(parsed.path) > 200
+        ):
+            raise ValueError("Krisp challenge probe resource changed")
+        resource = {"kind": kind, "origin": f"https://{parsed.hostname}",
+                    "path": parsed.path}
+        if resource not in resources:
+            resources.append(resource)
+    result["resources"] = resources[:32]
+    return result
+
+
+@router.post("/signup/krisp-stage-recaptcha-probe")
+async def krisp_stage_recaptcha_probe_endpoint(
+    req: KrispStageRecaptchaProbeRequest,
+    _: bool = Depends(verify_sensitive_token),
+) -> dict[str, Any]:
+    """Run one signed, no-submit challenge dependency probe on staging."""
+
+    import hashlib
+
+    from core.bounty.h1_active_admission import fetch_h1_active_snapshot
+    from core.bounty.h1_client import HackerOneClient
+    from core.foundry.authorization import get_envelope
+    from core.foundry.driver_native import GhostNativeDriver
+    from core.foundry.krisp_challenge_probe_receipt import claim, finish, reserve
+    from core.foundry.krisp_stage_recipe import (
+        API_ORIGIN, API_SIGNUP_URLS, AUTHORIZED_ORIGINS,
+        CHALLENGE_RESOURCE_PROFILE, ORIGIN, SIGNUP_URL,
+        normalize_krisp_stage_wire_snapshot,
+    )
+
+    envelope = get_envelope(req.envelope_id)
+    client = HackerOneClient()
+    try:
+        username = client.credential_username()
+        site_key_marker = "krisp_stage_recaptcha_key_sha256:" + hashlib.sha256(
+            req.site_key.encode("ascii")
+        ).hexdigest()
+        if (
+            envelope is None or not envelope.is_approved()
+            or envelope.target_handle != "krisp"
+            or envelope.researcher_identity != username
+            or envelope.authorized_origins != list(AUTHORIZED_ORIGINS)
+            or envelope.allowed_workflows != ["krisp_staging_recaptcha_probe"]
+            or envelope.max_accounts_per_service != 0
+            or envelope.signup_persona_ids_by_origin
+            or envelope.signup_recipe_ids_by_origin
+            or envelope.signup_recipe_ids_by_origin_and_persona
+            or envelope.h1_capture_urls_by_origin_and_persona
+            or envelope.provisioned_persona_ids_by_origin
+            or site_key_marker not in envelope.authorization_basis.split()
+        ):
+            raise ValueError("Krisp challenge probe authority changed")
+        app = fetch_h1_active_snapshot(client, handle="krisp", target_url=SIGNUP_URL)
+        api = fetch_h1_active_snapshot(
+            client, handle="krisp", target_url=API_SIGNUP_URLS[0]
+        )
+        app_admission = app.admit(envelope)
+        api_admission = api.admit(envelope)
+        if (
+            app.target_origin != ORIGIN or api.target_origin != API_ORIGIN
+            or not app_admission.allows(SIGNUP_URL)
+            or not all(api_admission.allows(url) for url in API_SIGNUP_URLS)
+        ):
+            raise ValueError("Krisp challenge probe target is not admitted")
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=409, detail="krisp_stage_recaptcha_probe_unreviewed"
+        ) from exc
+
+    try:
+        reservation = reserve(
+            envelope.envelope_id, app.required_basis_marker,
+            api.required_basis_marker, SIGNUP_URL,
+        )
+    except (OSError, ValueError) as exc:
+        raise HTTPException(
+            status_code=409, detail="krisp_stage_recaptcha_probe_budget_used"
+        ) from exc
+    driver = None
+    try:
+        driver = await GhostNativeDriver.launch(headless=False)
+        await driver.restrict_to_origins(
+            list(AUTHORIZED_ORIGINS), lockdown_mode=True,
+            challenge_resource_profile=CHALLENGE_RESOURCE_PROFILE,
+        )
+        await driver.start_krisp_signup_wire_diagnostic()
+        driver.set_h1_research_username(username)
+        fresh_envelope = get_envelope(req.envelope_id)
+        if (
+            fresh_envelope is None
+            or not fresh_envelope.is_approved()
+            or fresh_envelope.to_dict() != envelope.to_dict()
+        ):
+            raise ValueError("Krisp challenge probe envelope changed before navigation")
+        fresh_app = fetch_h1_active_snapshot(
+            client, handle="krisp", target_url=SIGNUP_URL
+        )
+        fresh_api = fetch_h1_active_snapshot(
+            client, handle="krisp", target_url=API_SIGNUP_URLS[0]
+        )
+        if (
+            fresh_app.required_basis_marker != app.required_basis_marker
+            or fresh_api.required_basis_marker != api.required_basis_marker
+            or fresh_app.target_origin != ORIGIN
+            or fresh_api.target_origin != API_ORIGIN
+            or not fresh_app.admit(fresh_envelope).allows(SIGNUP_URL)
+            or not all(
+                fresh_api.admit(fresh_envelope).allows(url)
+                for url in API_SIGNUP_URLS
+            )
+        ):
+            raise ValueError("Krisp challenge probe H1 review changed before navigation")
+        claim(reservation, "navigation")
+        await driver.navigate(SIGNUP_URL)
+        await driver.wait_for(
+            {"by": "css", "value": 'button[data-test-id="continueWithEmail"]'},
+            15.0,
+        )
+        if await driver.current_url() != SIGNUP_URL:
+            raise ValueError("Krisp challenge probe page changed")
+        claim(reservation, "loader")
+        claim(reservation, "execute")
+        raw = await driver._send(
+            "krisp_stage_recaptcha_probe", {"site_key": req.site_key},
+            timeout=35.0,
+        )
+        result = _redacted_krisp_recaptcha_probe(raw)
+        if await driver.current_url() != SIGNUP_URL:
+            raise ValueError("Krisp challenge probe page changed")
+        wire = normalize_krisp_stage_wire_snapshot(
+            await driver.krisp_signup_wire_snapshot()
+        )
+        if wire["observation_state"] != "not_observed":
+            raise ValueError("Krisp challenge probe observed a signup page API call")
+        receipt = finish(reservation, result=result)
+        return {
+            "state": "completed", "result": receipt["result"],
+            "receipt_id": receipt.get("receipt_id"),
+            "signup_page_api_observation": "not_observed",
+            "account_attempt_reserved": False,
+        }
+    except Exception as exc:
+        try:
+            finish(reservation, error="probe_failed")
+        except (OSError, ValueError):
+            logger.exception("Krisp challenge probe receipt finalization failed")
+        raise HTTPException(
+            status_code=409, detail="krisp_stage_recaptcha_probe_failed"
+        ) from exc
+    finally:
+        if driver is not None:
+            await driver.close()
+
+
+@router.post("/signup/krisp-stage-preflight")
+async def krisp_stage_signup_preflight_endpoint(
+    req: StartSignupRequest,
+    _: bool = Depends(verify_sensitive_token),
+) -> dict[str, Any]:
+    """Observe the reviewed staging form without credentials or a submit click."""
+
+    from core.foundry.driver_native import GhostNativeDriver
+    from core.foundry.krisp_stage_recipe import (
+        AUTHORIZED_ORIGINS, CHALLENGE_RESOURCE_PROFILE, SIGNUP_URL,
+        normalize_krisp_stage_wire_snapshot,
+    )
+
+    reviewed, researcher_username = _review_krisp_stage_signup(req)
+    recipe = reviewed[0]
+    driver = await GhostNativeDriver.launch(headless=False)
+    try:
+        await driver.restrict_to_origins(
+            list(AUTHORIZED_ORIGINS), lockdown_mode=True,
+            challenge_resource_profile=CHALLENGE_RESOURCE_PROFILE,
+        )
+        await driver.start_krisp_signup_wire_diagnostic()
+        driver.set_h1_research_username(researcher_username)
+        await driver.navigate(SIGNUP_URL)
+        await driver.wait_for(recipe.steps[1].selector, 15.0)
+        await driver.click(recipe.steps[1].selector)
+        await driver.wait_for(recipe.steps[2].selector, 15.0)
+        diagnostic = await driver._send("krisp_stage_signup_diagnostic")
+        if (
+            not isinstance(diagnostic, dict)
+            or diagnostic.get("page_url") != SIGNUP_URL
+            or await driver.current_url() != SIGNUP_URL
+        ):
+            raise ValueError("Krisp staging preflight page changed")
+        errors = diagnostic.get("visible_error_markers")
+        if not isinstance(errors, list) or not all(
+            isinstance(marker, str) for marker in errors
+        ):
+            raise ValueError("Krisp staging diagnostic changed")
+        wire = normalize_krisp_stage_wire_snapshot(
+            await driver.krisp_signup_wire_snapshot()
+        )
+        if wire["observation_state"] != "not_observed":
+            raise ValueError("Krisp staging preflight observed a signup POST")
+        recaptcha_readiness = (
+            "observed_failure" if any("ReCaptcha" in marker for marker in errors)
+            else "observed_ready"
+            if diagnostic.get("enterprise_execute_present") is True
+            else "unobserved"
+        )
+        return {
+            "page_preflight": (
+                "observed_form" if diagnostic.get("email_field_visible") is True
+                else "form_unavailable"
+            ),
+            "recaptcha_readiness": recaptcha_readiness,
+            "diagnostic": diagnostic,
+            "wire_hook_ready": wire["hook_ready"],
+            "submitted": False,
+            "attempt_reserved": False,
+        }
+    except Exception as exc:
+        raise HTTPException(
+            status_code=409, detail="krisp_stage_preflight_unavailable",
+        ) from exc
+    finally:
+        await driver.close()
+
+
 @router.post("/signup")
 async def start_signup_endpoint(
     req: StartSignupRequest,
@@ -6980,13 +8011,106 @@ async def start_signup_endpoint(
     background). Poll /signup/{job_id}; challenges surface via
     GET /challenges and resolve via /challenges/{id}/resolve.
     """
-    from core.foundry.authorization import AuthorizationDenied
+    from core.foundry.authorization import AuthorizationDenied, get_envelope
+    from core.foundry.krisp_stage_recipe import (
+        ORIGIN as KRISP_STAGE_ORIGIN,
+        touches_krisp_stage_signup,
+    )
+    from core.foundry.h1_staged_signup import (
+        is_reviewed_h1_signup_recipe,
+        requires_h1_signup_review,
+    )
+    from core.foundry.recipe import StepKind
+    from core.foundry.recipe_store import load_recipe
     from core.foundry.signup import get_orchestrator
+
+    native_egress_origin = None
+    reviewed_objects = None
+    reviewed_h1_credential_username = None
+    envelope = get_envelope(req.envelope_id)
+    recipe = load_recipe(req.recipe_id)
+    if (
+        (
+            envelope is not None
+            and (
+                envelope.target_handle == "krisp"
+                or KRISP_STAGE_ORIGIN in envelope.authorized_origins
+            )
+        )
+        or (recipe is not None and touches_krisp_stage_signup(recipe))
+    ):
+        reviewed_objects, reviewed_h1_credential_username = (
+            _review_krisp_stage_signup(req)
+        )
+        native_egress_origin = KRISP_STAGE_ORIGIN
+    elif requires_h1_signup_review(recipe, envelope):
+        from core.bounty.h1_active_admission import (
+            H1ActiveAdmissionError,
+            fetch_h1_active_snapshot,
+        )
+        from core.bounty.h1_attribution import required_per_request_header
+        from core.bounty.h1_client import HackerOneClient
+        from core.foundry.vault import PersonaVault
+
+        persona = PersonaVault().get_persona(req.persona_id)
+        if (
+            recipe is None
+            or persona is None
+            or envelope is None
+            or not recipe.steps
+            or recipe.steps[0].kind is not StepKind.NAVIGATE
+            or not isinstance(recipe.steps[0].url, str)
+        ):
+            raise HTTPException(status_code=409, detail="h1_staged_signup_binding_invalid")
+        try:
+            h1_client = HackerOneClient()
+            credential_username = h1_client.credential_username()
+            current = fetch_h1_active_snapshot(
+                h1_client, handle=envelope.target_handle,
+                target_url=recipe.steps[0].url,
+            )
+            if required_per_request_header(
+                current.program.policy, target_url=recipe.steps[0].url,
+            ) is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="h1_native_per_request_attribution_unavailable",
+                )
+            admission = current.admit(envelope)
+        except (H1ActiveAdmissionError, ValueError) as exc:
+            raise HTTPException(
+                status_code=409, detail="h1_staged_signup_admission_unavailable"
+            ) from exc
+        if (
+            not is_reviewed_h1_signup_recipe(
+                recipe, persona, envelope, current.required_basis_marker,
+                credential_username=credential_username,
+            )
+            or not all(
+                admission.allows(step.url)
+                for step in recipe.steps
+                if step.kind is StepKind.NAVIGATE and step.url is not None
+            )
+        ):
+            raise HTTPException(status_code=409, detail="h1_staged_signup_recipe_unreviewed")
+        native_egress_origin = current.target_origin
+        reviewed_h1_credential_username = credential_username
+        reviewed_objects = (
+            recipe, persona, envelope, current.required_basis_marker,
+        )
 
     orch = get_orchestrator()
     try:
+        reviewed_kwargs = (
+            {"reviewed_objects": reviewed_objects}
+            if reviewed_objects is not None else {}
+        )
+        if reviewed_h1_credential_username is not None:
+            reviewed_kwargs["h1_credential_username"] = reviewed_h1_credential_username
         job = await orch.start(
             req.recipe_id, req.persona_id, envelope_id=req.envelope_id,
+            native_egress_origin=native_egress_origin,
+            **reviewed_kwargs,
         )
     except AuthorizationDenied as e:
         raise HTTPException(status_code=403, detail=str(e))

@@ -91,7 +91,16 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     private var mainFrameCorrelationId = ""
     private var recordingEnabled = false
     private var authorizedNavigationOrigins: [String] = []
+    private var challengeResourceProfile: String?
+    private var challengePageURL: String?
+    private var challengeResourceDiagnosticCount = 0
+    private var krispRecaptchaProbeStarted = false
+    private var krispRecaptchaSubframes: [[String: String]] = []
+    private var krispSignupWireHookInstalled = false
+    private var krispSignupWireEnabled = false
+    private var krispSignupWireEvents: [[String: Any]] = []
     private var captureEgressOrigin: CaptureOrigin?
+    private var captureWebSocketsAllowed: Bool?
     private var scanLockdownRequired = false
     private var installedContentRuleIdentifiers: [String] = []
     private var retainedPersonaId = ""
@@ -306,6 +315,15 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
         if scanLockdownRequired {
             preferences.isLockdownModeEnabled = true
         }
+        if krispRecaptchaProbeStarted,
+           navigationAction.targetFrame?.isMainFrame == false,
+           krispRecaptchaSubframes.count < 16,
+           let url = navigationAction.request.url,
+           let resource = GhostChallengeResourceDiagnostic.sanitizedRecaptchaProbeResource(
+               kind: "iframe", resourceURL: url.absoluteString
+           ), !krispRecaptchaSubframes.contains(resource) {
+            krispRecaptchaSubframes.append(resource)
+        }
         guard navigationAction.targetFrame?.isMainFrame == true,
               let requestedURL = navigationAction.request.url else {
             decisionHandler(.allow, preferences)
@@ -373,15 +391,27 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     }
 
     public func restrictToOrigins(
-        _ origins: [String], lockdownMode: Bool = false
+        _ origins: [String], lockdownMode: Bool = false,
+        challengeResourceProfile requestedProfile: String? = nil,
+        challengePageURL requestedPageURL: String? = nil
     ) async throws {
-        let rules = try GhostContentRulePolicy.encodedRules(for: origins)
+        guard requestedProfile == nil || lockdownMode else {
+            throw NSError(domain: "SND", code: 400, userInfo: [
+                NSLocalizedDescriptionKey: "Challenge resource profile requires lockdown"
+            ])
+        }
+        let rules = try GhostContentRulePolicy.encodedRules(
+            for: origins, challengeResourceProfile: requestedProfile,
+            challengePageURL: requestedPageURL
+        )
         if !authorizedNavigationOrigins.isEmpty {
-            guard authorizedNavigationOrigins == origins else {
+            guard authorizedNavigationOrigins == origins,
+                  challengeResourceProfile == requestedProfile,
+                  challengePageURL == requestedPageURL else {
                 throw NSError(
                     domain: "SND", code: 409,
                     userInfo: [NSLocalizedDescriptionKey:
-                        "Reopen the window to change its authorized origins"]
+                        "Reopen the window to change its authorized resource policy"]
                 )
             }
             if lockdownMode {
@@ -390,10 +420,45 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
             return
         }
         try await installContentRules(rules)
+        if requestedProfile == GhostContentRulePolicy.krispStageRecaptchaProfile {
+            installChallengeResourceDiagnostic()
+        }
         if lockdownMode {
             scanLockdownRequired = true
         }
         authorizedNavigationOrigins = origins
+        challengeResourceProfile = requestedProfile
+        challengePageURL = requestedPageURL
+    }
+
+    private func installChallengeResourceDiagnostic() {
+        let controller = webView.configuration.userContentController
+        controller.add(self, name: "sndChallengeResourceDiagnostic")
+        let source = """
+        (() => {
+            const bridge = window.webkit && window.webkit.messageHandlers &&
+                window.webkit.messageHandlers.sndChallengeResourceDiagnostic;
+            if (!bridge) return;
+            const report = event => {
+                const target = event.target;
+                if (!(target instanceof HTMLScriptElement) || !target.src) return;
+                try {
+                    const url = new URL(target.src, document.baseURI);
+                    if (url.protocol !== 'https:') return;
+                    if (event.type === 'load' && ![
+                        'www.google.com', 'www.gstatic.com', 'www.recaptcha.net'
+                    ].includes(url.hostname)) return;
+                    bridge.postMessage({event: event.type, url: url.origin + url.pathname});
+                } catch (_) {}
+            };
+            window.addEventListener('error', report, true);
+            window.addEventListener('load', report, true);
+        })();
+        """
+        controller.addUserScript(WKUserScript(
+            source: source, injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        ))
     }
 
     private func installContentRules(_ rules: String) async throws {
@@ -442,6 +507,26 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
         guard !authorizedNavigationOrigins.isEmpty,
               let url = URL(string: rawURL) else { return false }
         return isAuthorizedNavigation(url)
+    }
+
+    public func allowsMenderStageOwnUserJWTReplay() -> Bool {
+        MenderStageOwnUserJWTPolicy.admitsWindow(
+            authorizedOrigins: authorizedNavigationOrigins,
+            lockdown: scanLockdownRequired,
+            pageURL: webView.url,
+            captureInstalled: networkCaptureScriptCount != 0,
+            challengeResourceProfile: challengeResourceProfile
+        )
+    }
+
+    public func allowsKrispStageUserProfileBearerReplay() -> Bool {
+        KrispStageUserProfileBearerPolicy.admitsWindow(
+            authorizedOrigins: authorizedNavigationOrigins,
+            lockdown: scanLockdownRequired,
+            pageURL: webView.url,
+            captureInstalled: networkCaptureScriptCount != 0,
+            challengeResourceProfile: challengeResourceProfile
+        )
     }
     
     public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -530,7 +615,8 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     }
     
     public func navigate(
-        url: String, labCorrelationId: String? = nil
+        url: String, labCorrelationId: String? = nil,
+        h1ResearchUsername: String? = nil
     ) async throws {
         guard let nsurl = URL(string: url) else {
             throw NSError(domain: "SND", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid URL"])
@@ -566,6 +652,18 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
                 ])
             }
         }
+        if let h1ResearchUsername {
+            guard GhostResearchHeaderPolicy.admits(
+                username: h1ResearchUsername, url: nsurl,
+                authorizedOrigins: authorizedNavigationOrigins,
+                lockdown: scanLockdownRequired
+            ) else {
+                throw NSError(domain: "SND", code: 403, userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "HackerOne research header requires one locked origin and a valid handle"
+                ])
+            }
+        }
         return try await withCheckedThrowingContinuation { continuation in
             self.mainFrameResponseStatus = 0
             self.mainFrameCorrelationId = ""
@@ -573,6 +671,11 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
             var request = URLRequest(url: nsurl)
             if let labCorrelationId {
                 request.setValue(labCorrelationId, forHTTPHeaderField: "X-Lab-Correlation-Id")
+            }
+            if let h1ResearchUsername {
+                request.setValue(
+                    h1ResearchUsername, forHTTPHeaderField: "X-HackerOne-Research"
+                )
             }
             webView.load(request)
         }
@@ -655,23 +758,57 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     public func waitFor(selector: [String: String], timeoutS: TimeInterval) async throws {
         _ = try await getBoundingRect(selector: selector, timeoutS: timeoutS)
     }
+
+    public func scrollIntoView(selector: [String: String]) async throws {
+        guard SentinelBackgroundAutomation.enabled else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "Background scroll requires background automation"
+            ])
+        }
+        let script = try GhostJavaScript.backgroundScrollIntoView(selector)
+        guard try await webView.evaluateJavaScript(script) as? Bool == true else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "Reviewed button is not visible and interactable"
+            ])
+        }
+    }
     
     // MARK: - Hardware Event Synthesis
     
     public func click(selector: [String: String]) async throws {
-        NSApp.activate(ignoringOtherApps: true)
-        makeKeyAndOrderFront(nil)
-        guard makeFirstResponder(webView) else {
+        if SentinelBackgroundAutomation.enabled {
+            _ = try await getBoundingRect(selector: selector)
+            let script = try GhostJavaScript.backgroundClick(selector)
+            guard try await webView.evaluateJavaScript(script) as? Bool == true else {
+                throw NSError(domain: "SND", code: 409, userInfo: [
+                    NSLocalizedDescriptionKey: "Background click target is not interactable"
+                ])
+            }
+            return
+        }
+        let rect = try await getBoundingRect(selector: selector)
+        var readyForInput = false
+        for attempt in 0..<5 {
+            // DOM lookup can suspend while another app becomes frontmost.
+            // Reclaim this native window immediately before posting input.
+            NSApp.activate(ignoringOtherApps: true)
+            makeKeyAndOrderFront(nil)
+            if NSApp.isActive && isKeyWindow && makeFirstResponder(webView) {
+                readyForInput = true
+                break
+            }
+            try await Task.sleep(nanoseconds: UInt64(attempt + 1) * 100_000_000)
+        }
+        guard readyForInput else {
             throw NSError(
                 domain: "SND",
                 code: 409,
                 userInfo: [
                     NSLocalizedDescriptionKey:
-                        "Native driver could not focus the WKWebView before hardware input"
+                        "Native driver could not activate and focus the WKWebView before hardware input"
                 ]
             )
         }
-        let rect = try await getBoundingRect(selector: selector)
         let centerWebX = rect.midX
         let centerWebY = rect.midY
         
@@ -714,6 +851,25 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     }
     
     public func fill(selector: [String: String], value: String) async throws {
+        if SentinelBackgroundAutomation.enabled {
+            _ = try await getBoundingRect(selector: selector)
+            let script = try GhostJavaScript.backgroundFill(selector, value: value)
+            guard try await webView.evaluateJavaScript(script) as? Bool == true else {
+                throw NSError(domain: "SND", code: 409, userInfo: [
+                    NSLocalizedDescriptionKey: "Background fill did not preserve exact value"
+                ])
+            }
+            // Give page frameworks one turn to process input/change listeners.
+            // The readback stays inside the native process; no field value is logged.
+            try await Task.sleep(nanoseconds: 50_000_000)
+            let readback = try GhostJavaScript.backgroundValueMatches(selector, value: value)
+            guard try await webView.evaluateJavaScript(readback) as? Bool == true else {
+                throw NSError(domain: "SND", code: 409, userInfo: [
+                    NSLocalizedDescriptionKey: "Background fill did not preserve exact value"
+                ])
+            }
+            return
+        }
         let jsSelector = try buildJsSelector(selector)
         var focused = false
         for attempt in 1...3 {
@@ -933,7 +1089,8 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     public func startNetworkCapture(
         personaId: String? = nil,
         captureSessionId: String,
-        targetURL: String
+        targetURL: String,
+        allowWebSockets: Bool = true
     ) async throws {
         guard networkCaptureScriptCount < 128 else {
             throw NSError(
@@ -961,10 +1118,20 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
                         "Reopen the window for a different capture origin"]
                 )
             }
+            guard allowWebSockets || captureWebSocketsAllowed == false else {
+                throw NSError(
+                    domain: "SND", code: 409,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "Reopen the window for HTTPS-only capture"]
+                )
+            }
         } else {
-            let rules = try GhostContentRulePolicy.encodedRules(for: origin)
+            let rules = try GhostContentRulePolicy.encodedRules(
+                for: origin, allowWebSockets: allowWebSockets
+            )
             try await installContentRules(rules)
             captureEgressOrigin = origin
+            captureWebSocketsAllowed = allowWebSockets
         }
         networkCaptureOrigin = origin
         scanLockdownRequired = true
@@ -1249,6 +1416,468 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
         """
         let value = try await webView.evaluateJavaScript(js)
         return value as? [String] ?? []
+    }
+
+    public func h1SignupPageDiagnostic(expectedOrigin: String) async throws -> [String: Any] {
+        guard let initialURL = webView.url,
+              let expectedURL = URL(string: expectedOrigin),
+              let expected = CaptureOrigin(url: expectedURL),
+              CaptureOrigin(url: initialURL) == expected,
+              authorizedNavigationOrigins == [expectedOrigin],
+              scanLockdownRequired else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "H1 signup diagnostic origin changed"
+            ])
+        }
+        let js = """
+        (() => {
+            const visible = el => {
+                const rect = el.getBoundingClientRect();
+                const style = getComputedStyle(el);
+                return rect.width > 0 && rect.height > 0 &&
+                    style.display !== 'none' && style.visibility !== 'hidden';
+            };
+            const inputs = Array.from(document.querySelectorAll('input')).slice(0, 64);
+            const alerts = Array.from(document.querySelectorAll(
+                '[role="alert"], [aria-live="assertive"], [aria-invalid="true"]'
+            )).slice(0, 32).filter(visible);
+            const alertText = alerts.map(el => (
+                el.innerText || el.getAttribute('aria-label') || ''
+            ).slice(0, 256).toLowerCase()).join(' ').slice(0, 1024);
+            let category = 'none';
+            if (alerts.length > 0) {
+                if (/captcha|recaptcha|turnstile|robot/.test(alertText))
+                    category = 'challenge';
+                else if (/rate.limit|too.many|try.again.later/.test(alertText))
+                    category = 'rate_limited';
+                else if (/email|address/.test(alertText))
+                    category = 'email_validation';
+                else if (/password/.test(alertText))
+                    category = 'password_validation';
+                else category = 'visible_error';
+            }
+            const bodyText = (document.body?.innerText || '')
+                .slice(0, 4096).toLowerCase();
+            return {
+                form_count: Math.min(document.querySelectorAll('form').length, 64),
+                input_count: Math.min(inputs.length, 64),
+                email_input_count: Math.min(inputs.filter(el => el.type === 'email').length, 64),
+                password_input_count: Math.min(inputs.filter(el => el.type === 'password').length, 64),
+                visible_error_category: category,
+                verification_prompt_visible: /check your email|check your inbox|verify your email|confirm your email/.test(bodyText)
+            };
+        })();
+        """
+        guard let result = try await webView.evaluateJavaScript(js) as? [String: Any],
+              webView.url == initialURL else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "H1 signup page changed during diagnostic"
+            ])
+        }
+        return result
+    }
+
+    public func h1SignupReadinessSnapshot(
+        expectedPageURL: String
+    ) async throws -> [String: Any] {
+        guard let initialURL = webView.url,
+              let expectedURL = URL(string: expectedPageURL),
+              let allowedURL = authorizedNavigationOrigins.first.flatMap(URL.init(string:)),
+              let expectedOrigin = CaptureOrigin(url: expectedURL),
+              CaptureOrigin(url: allowedURL) == expectedOrigin,
+              initialURL.absoluteString == expectedPageURL,
+              authorizedNavigationOrigins.count == 1,
+              challengeResourceProfile == GhostContentRulePolicy.recaptchaV3SignupProfile,
+              challengePageURL == expectedPageURL,
+              scanLockdownRequired else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "H1 signup readiness page changed"
+            ])
+        }
+        let js = """
+        (() => {
+            const scripts = Array.from(document.querySelectorAll('script[src]'));
+            const recaptchaScript = scripts.some(script => {
+                try {
+                    const url = new URL(script.src, document.baseURI);
+                    return url.origin === 'https://www.google.com' &&
+                        url.pathname === '/recaptcha/api.js' &&
+                        url.searchParams.has('render');
+                } catch (_) { return false; }
+            });
+            return {
+                form_count: Math.min(document.forms.length, 10),
+                input_count: Math.min(document.querySelectorAll('input').length, 30),
+                recaptcha_script_present: recaptchaScript,
+                recaptcha_execute_present:
+                    typeof window.grecaptcha?.execute === 'function'
+            };
+        })();
+        """
+        guard let raw = try await webView.evaluateJavaScript(js) as? [String: Any],
+              webView.url == initialURL,
+              let forms = raw["form_count"] as? Int,
+              let inputs = raw["input_count"] as? Int,
+              let scriptPresent = raw["recaptcha_script_present"] as? Bool,
+              let executePresent = raw["recaptcha_execute_present"] as? Bool,
+              0...10 ~= forms, 0...30 ~= inputs else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "H1 signup readiness result changed"
+            ])
+        }
+        return [
+            "form_count": forms, "input_count": inputs,
+            "recaptcha_script_present": scriptPresent,
+            "recaptcha_execute_present": executePresent,
+        ]
+    }
+
+    public func krispStageSignupDiagnostic() async throws -> [String: Any] {
+        guard GhostChallengeResourceDiagnostic.admitsPageProbe(
+                pageURL: webView.url,
+                profile: challengeResourceProfile,
+                authorizedOrigins: authorizedNavigationOrigins,
+                lockdown: scanLockdownRequired
+              ),
+              let initialURL = webView.url else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "Krisp signup diagnostic requires the reviewed stage page"
+            ])
+        }
+        let js = """
+        (() => {
+            const text = document.body ? document.body.innerText : '';
+            const markers = [
+                'ReCaptcha not loaded', 'Something went wrong',
+                'Please try again', 'Verify your email',
+                'ReCaptcha timed out', 'ReCaptcha failed in execute',
+                'ReCaptcha failed in ready', 'ReCaptcha failed after 3 attempts'
+            ];
+            const scripts = Array.from(document.scripts || []).flatMap(script => {
+                if (!script.src) return [];
+                try {
+                    const url = new URL(script.src, document.baseURI);
+                    return url.protocol === 'https:' &&
+                        url.pathname === '/recaptcha/enterprise.js'
+                        ? [url.origin + url.pathname] : [];
+                } catch (_) { return []; }
+            }).slice(0, 8);
+            const email = document.querySelector('input[placeholder="name@company.com"]');
+            return {
+                visible_error_markers: markers.filter(marker => text.includes(marker)),
+                enterprise_script_paths: scripts,
+                grecaptcha_present: !!window.grecaptcha,
+                enterprise_execute_present: typeof window.grecaptcha?.enterprise?.execute === 'function',
+                email_field_visible: !!email && email.getClientRects().length > 0,
+                recaptcha_iframe_count: Math.min(
+                    document.querySelectorAll('iframe[src*="/recaptcha/"]').length, 8
+                )
+            };
+        })();
+        """
+        guard let raw = try await webView.evaluateJavaScript(js) as? [String: Any],
+              webView.url == initialURL,
+              let errors = raw["visible_error_markers"] as? [String],
+              let scriptURLs = raw["enterprise_script_paths"] as? [String],
+              let grecaptchaPresent = raw["grecaptcha_present"] as? Bool,
+              let enterpriseExecutePresent = raw["enterprise_execute_present"] as? Bool,
+              let emailFieldVisible = raw["email_field_visible"] as? Bool,
+              let iframeCount = raw["recaptcha_iframe_count"] as? Int else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "Krisp signup page changed during diagnostic"
+            ])
+        }
+        let allowedErrors: Set<String> = [
+            "ReCaptcha not loaded", "Something went wrong",
+            "Please try again", "Verify your email",
+            "ReCaptcha timed out", "ReCaptcha failed in execute",
+            "ReCaptcha failed in ready", "ReCaptcha failed after 3 attempts"
+        ]
+        let sanitizedScripts = scriptURLs.prefix(8).compactMap { rawURL -> String? in
+            guard URL(string: rawURL)?.path == "/recaptcha/enterprise.js" else {
+                return nil
+            }
+            return GhostChallengeResourceDiagnostic.sanitizedScriptEventURL(
+                pageURL: initialURL, frameScheme: "https",
+                frameHost: "stage.app.krisp.ai", framePort: 443,
+                isMainFrame: true, profile: challengeResourceProfile,
+                event: "error", resourceURL: rawURL
+            )
+        }
+        return [
+            "page_url": "https://stage.app.krisp.ai/sign-up",
+            "visible_error_markers": errors.filter { allowedErrors.contains($0) },
+            "enterprise_script_paths": Array(Set(sanitizedScripts)).sorted(),
+            "grecaptcha_present": grecaptchaPresent,
+            "enterprise_execute_present": enterpriseExecutePresent,
+            "email_field_visible": emailFieldVisible,
+            "recaptcha_iframe_count": max(0, min(iframeCount, 8)),
+        ]
+    }
+
+    public func krispStageRecaptchaProbe(siteKey: String) async throws -> [String: Any] {
+        guard !krispRecaptchaProbeStarted,
+              !eventSessionId.isEmpty,
+              siteKey.range(
+                of: "^[A-Za-z0-9_-]{40}$", options: .regularExpression
+              ) != nil,
+              GhostChallengeResourceDiagnostic.admitsPageProbe(
+                pageURL: webView.url, profile: challengeResourceProfile,
+                authorizedOrigins: authorizedNavigationOrigins,
+                lockdown: scanLockdownRequired
+              ), let initialURL = webView.url else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "Krisp challenge probe requires a fresh reviewed signup page"
+            ])
+        }
+        krispRecaptchaProbeStarted = true
+        let source = """
+        (() => {
+            if (window.__sndKrispRecaptchaProbe) return false;
+            const key = '\(siteKey)';
+            const state = {loader: 'pending', ready: 'unobserved',
+                execute: 'unobserved', resources: []};
+            Object.defineProperty(window, '__sndKrispRecaptchaProbe', {
+                value: state, configurable: false, writable: false
+            });
+            const remember = (kind, raw) => {
+                try {
+                    const url = new URL(raw, document.baseURI);
+                    if (url.protocol !== 'https:' || ![
+                        'www.google.com', 'recaptcha.google.com', 'www.gstatic.com'
+                    ].includes(url.hostname) ||
+                    !url.pathname.startsWith('/recaptcha/')) return;
+                    const item = {kind, url: url.origin + url.pathname};
+                    if (state.resources.length < 16 && !state.resources.some(
+                        prior => prior.kind === item.kind && prior.url === item.url
+                    )) state.resources.push(item);
+                } catch (_) {}
+            };
+            const frames = new MutationObserver(() => {
+                for (const frame of document.querySelectorAll('iframe[src]')) {
+                    remember('iframe', frame.src);
+                }
+            });
+            frames.observe(document.documentElement, {
+                subtree: true, childList: true, attributes: true,
+                attributeFilter: ['src']
+            });
+            const script = document.createElement('script');
+            script.src = 'https://www.google.com/recaptcha/enterprise.js?render=' +
+                encodeURIComponent(key);
+            remember('script', script.src);
+            script.onerror = () => { state.loader = 'error'; };
+            script.onload = () => {
+                state.loader = 'loaded';
+                const enterprise = window.grecaptcha && window.grecaptcha.enterprise;
+                if (!enterprise || typeof enterprise.ready !== 'function') {
+                    state.ready = 'unavailable'; return;
+                }
+                try {
+                    enterprise.ready(() => {
+                        state.ready = 'ready';
+                        if (typeof enterprise.execute !== 'function') {
+                            state.execute = 'unavailable'; return;
+                        }
+                        state.execute = 'pending';
+                        try {
+                            Promise.resolve(enterprise.execute(key, {
+                                action: 'send_email'
+                            })).then(
+                                () => { state.execute = 'resolved'; },
+                                () => { state.execute = 'rejected'; }
+                            );
+                        } catch (_) { state.execute = 'error'; }
+                    });
+                } catch (_) { state.ready = 'error'; }
+            };
+            document.body.appendChild(script);
+            return true;
+        })();
+        """
+        guard (try await webView.evaluateJavaScript(source) as? Bool) == true else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "Krisp challenge probe could not start"
+            ])
+        }
+        try await Task.sleep(nanoseconds: 23_000_000_000)
+        guard webView.url == initialURL else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "Krisp challenge probe page changed"
+            ])
+        }
+        let snapshot = """
+        (() => {
+            const state = window.__sndKrispRecaptchaProbe;
+            if (!state) return null;
+            const resources = state.resources.slice(0, 16);
+            for (const entry of performance.getEntriesByType('resource')) {
+                try {
+                    const url = new URL(entry.name);
+                    if (url.protocol !== 'https:' || ![
+                        'www.google.com', 'recaptcha.google.com', 'www.gstatic.com'
+                    ].includes(url.hostname) ||
+                    !url.pathname.startsWith('/recaptcha/')) continue;
+                    const item = {kind: 'performance', url: url.origin + url.pathname};
+                    if (resources.length < 16 && !resources.some(
+                        prior => prior.kind === item.kind && prior.url === item.url
+                    )) resources.push(item);
+                } catch (_) {}
+            }
+            return {loader: state.loader, ready: state.ready,
+                execute: state.execute, resources};
+        })();
+        """
+        guard let raw = try await webView.evaluateJavaScript(snapshot) as? [String: Any],
+              let loader = raw["loader"] as? String,
+              ["pending", "loaded", "error"].contains(loader),
+              let ready = raw["ready"] as? String,
+              ["unobserved", "unavailable", "ready", "error"].contains(ready),
+              let execute = raw["execute"] as? String,
+              ["unobserved", "unavailable", "pending", "resolved", "rejected", "error"]
+                .contains(execute),
+              let rawResources = raw["resources"] as? [[String: String]] else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "Krisp challenge probe result unavailable"
+            ])
+        }
+        let resources = (rawResources + krispRecaptchaSubframes).prefix(32)
+            .compactMap { item -> [String: String]? in
+                guard let kind = item["kind"], let url = item["url"] else { return nil }
+                return GhostChallengeResourceDiagnostic.sanitizedRecaptchaProbeResource(
+                    kind: kind, resourceURL: url
+                )
+            }
+        return ["loader": loader, "ready": ready, "execute": execute,
+                "resources": Array(resources)]
+    }
+
+    public func startKrispSignupWireDiagnostic() throws -> [String: Bool] {
+        guard !krispSignupWireHookInstalled,
+              !eventSessionId.isEmpty,
+              webView.url == nil || webView.url?.absoluteString == "about:blank",
+              KrispStageSignupWirePolicy.admitsInstallation(
+                authorizedOrigins: authorizedNavigationOrigins,
+                lockdown: scanLockdownRequired,
+                challengeResourceProfile: challengeResourceProfile,
+                captureInstalled: networkCaptureEnabled || captureEgressOrigin != nil
+              ) else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "Krisp wire diagnostic requires a fresh reviewed window"
+            ])
+        }
+        let script = """
+        (() => {
+            const urls = new Set([
+                'https://stage.api.krisp.ai/v2/auth/email/web-sign-up',
+                'https://stage.api.krisp.ai/v2/auth/web-sign-up/enterprise/'
+            ]);
+            const exactURL = raw => {
+                try { return new URL(raw, window.location.href).href; }
+                catch (_) { return ''; }
+            };
+            const observe = (method, url, source, transportState, status) => {
+                try {
+                    if (String(method).toUpperCase() !== 'POST' || !urls.has(url)) return;
+                    window.webkit.messageHandlers.sndRecordingBridge.postMessage({
+                        action: 'krisp_signup_wire', method: 'POST', url,
+                        source, transport_state: transportState, status
+                    });
+                } catch (_) {
+                    // Diagnostics must never alter the site's request behavior.
+                }
+            };
+            const originalFetch = window.fetch;
+            window.fetch = function(resource, init) {
+                let url = '';
+                let method = 'GET';
+                let observed = false;
+                try {
+                    const rawURL = typeof resource === 'string' ? resource : resource?.url;
+                    url = exactURL(rawURL);
+                    method = init?.method || resource?.method || 'GET';
+                    observed = String(method).toUpperCase() === 'POST' && urls.has(url);
+                } catch (_) { observed = false; }
+                if (!observed) {
+                    return originalFetch.apply(this, arguments);
+                }
+                observe(method, url, 'fetch', 'started', 0);
+                let pending;
+                try { pending = originalFetch.apply(this, arguments); }
+                catch (error) {
+                    observe(method, url, 'fetch', 'transport_error', 0);
+                    throw error;
+                }
+                return Promise.resolve(pending).then(
+                    response => {
+                        observe(method, url, 'fetch',
+                            response.status >= 100 ? 'response' : 'opaque_response',
+                            response.status >= 100 ? response.status : 0);
+                        return response;
+                    },
+                    error => {
+                        observe(method, url, 'fetch', 'transport_error', 0);
+                        throw error;
+                    }
+                );
+            };
+            const originalOpen = XMLHttpRequest.prototype.open;
+            const originalSend = XMLHttpRequest.prototype.send;
+            XMLHttpRequest.prototype.open = function(method, rawURL) {
+                try {
+                    this._sndKrispSignupWire = {
+                        method: String(method).toUpperCase(), url: exactURL(rawURL)
+                    };
+                } catch (_) { this._sndKrispSignupWire = null; }
+                return originalOpen.apply(this, arguments);
+            };
+            XMLHttpRequest.prototype.send = function() {
+                const target = this._sndKrispSignupWire;
+                if (!target || target.method !== 'POST' || !urls.has(target.url)) {
+                    return originalSend.apply(this, arguments);
+                }
+                let observed = false;
+                const finish = (state, status) => {
+                    if (observed) return;
+                    observed = true;
+                    observe('POST', target.url, 'xhr', state, status);
+                };
+                try {
+                    this.addEventListener('abort', () => finish('aborted', 0), {once: true});
+                    this.addEventListener('error', () => finish('transport_error', 0), {once: true});
+                    this.addEventListener('loadend', () => {
+                        const status = Number.isInteger(this.status) ? this.status : 0;
+                        finish(status >= 100 ? 'response' : 'transport_error', status);
+                    }, {once: true});
+                } catch (_) {
+                    // Observation setup cannot block the original send.
+                }
+                observe('POST', target.url, 'xhr', 'started', 0);
+                try { return originalSend.apply(this, arguments); }
+                catch (error) {
+                    finish('transport_error', 0);
+                    throw error;
+                }
+            };
+        })();
+        """
+        webView.configuration.userContentController.addUserScript(
+            WKUserScript(source: script, injectionTime: .atDocumentStart,
+                         forMainFrameOnly: true)
+        )
+        krispSignupWireHookInstalled = true
+        krispSignupWireEnabled = true
+        return ["hook_ready": true]
+    }
+
+    public func krispSignupWireSnapshot() -> [String: Any] {
+        krispSignupWireEnabled = false
+        return [
+            "hook_ready": krispSignupWireHookInstalled,
+            "observation_state": krispSignupWireEvents.isEmpty
+                ? "not_observed" : "page_api_observed",
+            "events": krispSignupWireEvents,
+        ]
     }
 
     public func interactionControlSnapshot() async throws -> [[String: Any]] {
@@ -1938,6 +2567,26 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     }
     
     public func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.name == "sndChallengeResourceDiagnostic" {
+            guard challengeResourceDiagnosticCount < 32,
+                  let body = message.body as? [String: String],
+                  let event = body["event"], let resourceURL = body["url"],
+                  let sanitized = GhostChallengeResourceDiagnostic.sanitizedScriptEventURL(
+                    pageURL: webView.url,
+                    frameScheme: message.frameInfo.securityOrigin.protocol,
+                    frameHost: message.frameInfo.securityOrigin.host,
+                    framePort: message.frameInfo.securityOrigin.port,
+                    isMainFrame: message.frameInfo.isMainFrame,
+                    profile: challengeResourceProfile,
+                    event: event, resourceURL: resourceURL
+                  ) else { return }
+            challengeResourceDiagnosticCount += 1
+            NSLog(
+                "[SND] challenge script %@ session=%@ url=%@",
+                event, eventSessionId, sanitized
+            )
+            return
+        }
         guard message.name == "sndRecordingBridge" else { return }
         // The capture scripts run in subframes; only the current page's origin
         // may report their activity through the native bridge.
@@ -1949,6 +2598,28 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
             framePort: frameOrigin.port
         ) else { return }
         if let dict = message.body as? [String: Any] {
+            if dict["action"] as? String == "krisp_signup_wire" {
+                guard krispSignupWireEnabled,
+                      message.frameInfo.isMainFrame,
+                      krispSignupWireEvents.count < 8,
+                      KrispStageSignupWirePolicy.admitsInstallation(
+                        authorizedOrigins: authorizedNavigationOrigins,
+                        lockdown: scanLockdownRequired,
+                        challengeResourceProfile: challengeResourceProfile,
+                        captureInstalled: networkCaptureEnabled || captureEgressOrigin != nil
+                      ),
+                      let method = dict["method"] as? String,
+                      let url = dict["url"] as? String,
+                      let source = dict["source"] as? String,
+                      let state = dict["transport_state"] as? String,
+                      let status = dict["status"] as? Int,
+                      let event = KrispStageSignupWirePolicy.sanitizedEvent(
+                        method: method, url: url, source: source,
+                        transportState: state, status: status
+                      ) else { return }
+                krispSignupWireEvents.append(event)
+                return
+            }
             // Forward back to python backend
             DriverBridgeClient.shared.sendSpontaneousEvent(
                 event: "recorded_action",

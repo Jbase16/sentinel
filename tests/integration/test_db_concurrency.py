@@ -74,7 +74,7 @@ class TestDBConcurrency(unittest.IsolatedAsyncioTestCase):
         
         async with db._db_lock:
              try:
-                 async with db._db_connection.execute("BEGIN TRANSACTION") as cursor:
+                 async with db._db_connection.execute("BEGIN TRANSACTION"):
                      # A. Valid Write
                      await db._db_connection.execute(
                          "INSERT INTO system_state (key, value) VALUES (?, ?)", 
@@ -150,6 +150,66 @@ class TestDBConcurrency(unittest.IsolatedAsyncioTestCase):
                 f"SELECT DISTINCT session_id FROM {table}",
             )
             self.assertEqual(rows, [(session_id,)])
+
+    async def test_behavioral_request_count_survives_database_reopen(self):
+        from core.base.session import ScanSession
+
+        db = Database.instance()
+        await db.init()
+        session = ScanSession("https://owned.example.test")
+        session.behavioral_one_click_summary = {
+            "status": "passive_visibility_observed",
+            "requests_sent": 3,
+            "finding_id": None,
+        }
+        await db._save_session_impl(session.to_dict())
+        await db.close()
+
+        Database._instance = None
+        reopened = Database.instance()
+        await reopened.init()
+        saved = await reopened.get_session(session.id)
+        self.assertEqual(
+            saved["behavioral_one_click"],
+            session.behavioral_one_click_summary,
+        )
+        await reopened._execute_internal(
+            "UPDATE sessions SET behavioral_one_click = ? WHERE id = ?",
+            ("{invalid", session.id),
+        )
+        self.assertIsNone((await reopened.get_session(session.id))["behavioral_one_click"])
+
+    async def test_h1_report_hold_survives_database_reopen(self):
+        from core.base.session import ScanSession
+
+        db = Database.instance()
+        await db.init()
+        session = ScanSession("https://owned.example.test")
+        session.h1_report_review = {
+            "schema_version": 1,
+            "source": "h1_active_scope",
+            "review_digest": "a" * 64,
+            "report_prohibitions_count": 1,
+            "report_hold": True,
+            "automatic_report_eligible": False,
+            "automatic_submission_eligible": False,
+        }
+        await db._save_session_impl(session.to_dict())
+        await db.close()
+
+        Database._instance = None
+        reopened = Database.instance()
+        await reopened.init()
+        saved = await reopened.get_session(session.id)
+        self.assertEqual(saved["h1_report_review"], session.h1_report_review)
+        await reopened._execute_internal(
+            "UPDATE sessions SET h1_report_review = ? WHERE id = ?",
+            ("{invalid", session.id),
+        )
+        self.assertEqual(
+            (await reopened.get_session(session.id))["h1_report_review"],
+            {"report_hold": True, "reason": "invalid_stored_review"},
+        )
 
 if __name__ == '__main__':
     unittest.main()

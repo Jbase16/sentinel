@@ -184,8 +184,8 @@ def test_workflow_scan_promotes_in_original_session_and_retains_redacted_source(
     assert session.findings.added == []
     assert response["finding"] is None
 
-    # R7 has no truthful workflow attestation yet. A promoted local finding
-    # must remain held by the report route instead of becoming a report.
+    # The promoted local finding can produce only a receipt-bound,
+    # non-replayable evidence attestation; report assembly sends no traffic.
     from core.epistemic import ledger as ledger_module
     from core.server.routers import scans
     from core.verify import workbench as workbench_module
@@ -198,9 +198,15 @@ def test_workflow_scan_promotes_in_original_session_and_retains_redacted_source(
     )
     monkeypatch.setattr(workbench_module, "CandidateWorkbenchStore", lambda: store)
     report = asyncio.run(scans.get_session_bounty_report(session.id))
-    assert report["count"] == 0
-    assert report["candidate_digests"] == []
-    assert report["triage"]["hold"] == 1
+    assert report["count"] == 1
+    assert len(report["candidate_digests"]) == 1
+    assert report["triage"]["hold"] == 0
+    assert report["reports"][0]["reproduction_kind"] == "evidence_attestation"
+    assert report["reports"][0]["attestation"]["evidence_root"] == (
+        response["workflow_effect_evidence"]["evidence_root"]
+    )
+    assert "non-replayable" in report["markdown"]
+    assert "No request endpoint or replay recipe" in report["markdown"]
     assert len(target.calls) == 3
 
 

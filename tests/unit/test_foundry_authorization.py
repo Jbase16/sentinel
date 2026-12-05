@@ -214,6 +214,59 @@ class TestTamperEvidence:
         assert env.signature_is_valid() is False
         assert env.is_approved() is False
 
+    def test_per_persona_recipe_binding_is_signed_and_round_trips(self):
+        origin = "https://staging.airtable.com"
+        alice = "a" * 32
+        bob = "b" * 32
+        first = "c" * 32
+        second = "d" * 32
+        env = _approved(
+            signup_persona_ids_by_origin={origin: [alice, bob]},
+            signup_recipe_ids_by_origin_and_persona={
+                origin: {alice: first, bob: second},
+            },
+        )
+        loaded = get_envelope(env.envelope_id)
+        assert loaded is not None and loaded.is_approved()
+        assert loaded.signup_recipe_ids_by_origin_and_persona == {
+            origin: {alice: first, bob: second},
+        }
+        assert loaded.authorization_proof()[
+            "signup_recipe_ids_by_origin_and_persona"
+        ] == {origin: {alice: first, bob: second}}
+        loaded.signup_recipe_ids_by_origin_and_persona[origin][bob] = first
+        assert not loaded.signature_is_valid()
+
+        legacy = _approved()
+        legacy.attestation_signature = legacy._legacy_expected_signature()
+        legacy.signup_recipe_ids_by_origin_and_persona = {
+            origin: {alice: first},
+        }
+        assert not legacy.signature_is_valid()
+
+    def test_h1_capture_urls_are_signed_and_round_trip(self):
+        origin = "https://staging.airtable.com"
+        alice = "a" * 32
+        bob = "b" * 32
+        urls = {
+            alice: origin + "/workplace/11111111111111111111/getting-started",
+            bob: origin + "/workplace/22222222222222222222/getting-started",
+        }
+        env = _approved(
+            signup_persona_ids_by_origin={origin: [alice, bob]},
+            h1_capture_urls_by_origin_and_persona={origin: urls},
+        )
+        loaded = get_envelope(env.envelope_id)
+        assert loaded is not None and loaded.is_approved()
+        assert loaded.h1_capture_urls_by_origin_and_persona == {origin: urls}
+        loaded.h1_capture_urls_by_origin_and_persona[origin][bob] = urls[alice]
+        assert not loaded.signature_is_valid()
+
+        legacy = _approved()
+        legacy.attestation_signature = legacy._legacy_expected_signature()
+        legacy.h1_capture_urls_by_origin_and_persona = {origin: urls}
+        assert not legacy.signature_is_valid()
+
 
 # ───────────────────────── store ─────────────────────────
 
@@ -245,6 +298,74 @@ class TestStore:
 
 
 class TestEndpoints:
+    def test_create_h1_capture_urls_bind_exact_signed_personas(self):
+        from pydantic import ValidationError
+        from core.server.routers.foundry import CreateEnvelopeRequest
+
+        origin = "https://staging.airtable.com"
+        alice = "a" * 32
+        bob = "b" * 32
+        fields = dict(
+            researcher_identity="phishnchips16", target_handle="airtable",
+            authorized_origins=[origin], authorization_basis="reviewed H1 scope",
+            allowed_workflows=["behavioral_object_authorization"],
+            disclosure_attestation=True, max_accounts_per_service=2,
+            signup_persona_ids_by_origin={origin: [alice, bob]},
+            h1_capture_urls_by_origin_and_persona={origin: {
+                alice: origin + "/workplace/11111111111111111111/getting-started",
+                bob: origin + "/workplace/22222222222222222222/getting-started",
+            }},
+        )
+        assert CreateEnvelopeRequest(**fields).h1_capture_urls_by_origin_and_persona
+        with pytest.raises(ValidationError, match="both signed personas"):
+            CreateEnvelopeRequest(**{**fields, "h1_capture_urls_by_origin_and_persona": {
+                origin: {alice: origin + "/workplace/11111111111111111111/getting-started"},
+            }})
+        with pytest.raises(ValidationError, match="both signed personas"):
+            CreateEnvelopeRequest(**{**fields, "h1_capture_urls_by_origin_and_persona": {
+                origin: {
+                    alice: origin + "/workplace/11111111111111111111/getting-started",
+                    bob: "https://other.test/workplace/22222222222222222222/getting-started",
+                },
+            }})
+
+    def test_create_per_persona_recipe_binding_and_reject_ambiguous_map(self):
+        from pydantic import ValidationError
+        from core.server.routers.foundry import (
+            CreateEnvelopeRequest, create_envelope_endpoint,
+        )
+
+        origin = "https://staging.airtable.com"
+        alice = "a" * 32
+        bob = "b" * 32
+        recipes = {alice: "c" * 32, bob: "d" * 32}
+        fields = dict(
+            researcher_identity="phishnchips16", target_handle="airtable",
+            authorized_origins=[origin], authorization_basis="reviewed H1 scope",
+            allowed_workflows=["behavioral_object_authorization"],
+            disclosure_attestation=True, max_accounts_per_service=2,
+            signup_persona_ids_by_origin={origin: [alice, bob]},
+            signup_recipe_ids_by_origin_and_persona={origin: recipes},
+        )
+        created = _run(create_envelope_endpoint(
+            CreateEnvelopeRequest(**fields), _=True,
+        ))
+        assert created["signup_recipe_ids_by_origin_and_persona"] == {
+            origin: recipes,
+        }
+        assert get_envelope(created["envelope_id"]).is_approved()
+
+        with pytest.raises(ValidationError, match="ambiguous"):
+            CreateEnvelopeRequest(
+                **fields, signup_recipe_ids_by_origin={origin: "c" * 32},
+            )
+        with pytest.raises(ValidationError, match="exact signed personas"):
+            CreateEnvelopeRequest(
+                **{**fields, "signup_recipe_ids_by_origin_and_persona": {
+                    origin: {alice: "c" * 32},
+                }},
+            )
+
     def test_create_and_list(self):
         from core.server.routers.foundry import (
             CreateEnvelopeRequest,

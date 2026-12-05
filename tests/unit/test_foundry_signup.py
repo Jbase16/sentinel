@@ -238,6 +238,45 @@ class TestStartFailFast:
 
 
 class TestBackgroundRun:
+    def test_envelope_account_cap_applies_without_injected_vault(self):
+        from core.foundry.authorization import create_envelope
+
+        recipe = _make_recipe()
+        persona = _make_persona(PersonaVault())
+        envelope = create_envelope(
+            researcher_identity="owned researcher",
+            target_handle="airtable",
+            authorized_origins=["https://staging.airtable.com"],
+            authorization_basis="owned staging account test",
+            allowed_workflows=["airtable"],
+            disclosure_attestation=True,
+            max_accounts_per_service=1,
+        )
+        drivers = []
+
+        async def factory():
+            driver = await _mock_driver_factory()()
+            drivers.append(driver)
+            return driver
+
+        orch = _reset_orchestrator_for_tests(driver_factory=factory)
+
+        async def scenario():
+            first = await orch.start(recipe.recipe_id, persona.persona_id,
+                                     envelope_id=envelope.envelope_id)
+            await orch.wait_for_job(first.job_id)
+            second = await orch.start(recipe.recipe_id, persona.persona_id,
+                                      envelope_id=envelope.envelope_id)
+            await orch.wait_for_job(second.job_id)
+            return first, second
+
+        first, second = _run(scenario())
+        assert first.state is SignupJobState.COMPLETED
+        assert second.state is SignupJobState.FAILED
+        assert "rate limit" in (second.error or "")
+        assert len(drivers) == 2
+        assert not any(call["op"] == "navigate" for call in drivers[1].calls)
+
     def test_autonomous_signup_fences_before_navigation(self):
         from tests.unit.test_foundry_replay import MockDriver
 

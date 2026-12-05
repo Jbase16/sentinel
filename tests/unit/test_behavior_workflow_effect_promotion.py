@@ -205,6 +205,80 @@ def test_inner_gate_on_promotes_exactly_once_and_repromotion_is_idempotent(
         monkeypatch.delenv(WORKFLOW_FINDING_PROMOTION_ENV, raising=False)
 
 
+def test_promoted_workflow_finding_builds_receipt_bound_report_draft(
+    tmp_path, monkeypatch
+):
+    from core.reporting.submission_candidate import (
+        render_submission_candidate,
+        resolve_submission_candidate,
+    )
+    from core.verify.workbench import CandidateWorkbenchStore
+
+    request, _, config = _setup(tmp_path, monkeypatch)
+    monkeypatch.setenv(WORKFLOW_FINDING_PROMOTION_ENV, "1")
+    response = asyncio.run(run_behavioral_authorization_endpoint(request, _=True))
+    status = response["workflow_effect_promotion"]
+    assert status["promotion_state"] == "promoted"
+    read_model = EvidenceLedger(config).session_read_model(
+        status["assessment_session_id"]
+    )
+    store = CandidateWorkbenchStore(
+        tmp_path / "workbench",
+        receipt_store=BehavioralReceiptStore(),
+        config=config,
+    )
+
+    candidate = resolve_submission_candidate(
+        read_model,
+        finding_id=status["canonical_finding_id"],
+        workbench_store=store,
+    )
+    rendered = render_submission_candidate(candidate)
+
+    assert candidate.reproduction_kind == "evidence_attestation"
+    assert candidate.steps == ()
+    assert candidate.active_proof[0].receipt_id == response["receipt"]["receipt_id"]
+    assert candidate.attestation["evidence_root"] == response[
+        "workflow_effect_evidence"
+    ]["evidence_root"]
+    assert candidate.attestation["cleanup"]["compensating_cleanup_verified"] is True
+    assert candidate.attestation["oracle"]["effect_observed"] is True
+    assert "non-replayable" in rendered.markdown
+    assert "No request endpoint or replay recipe" in rendered.markdown
+
+
+def test_workflow_report_draft_refuses_changed_canonical_claim(
+    tmp_path, monkeypatch
+):
+    from core.epistemic.ledger import _canonical_finding_commitment
+    from core.reporting.submission_candidate import resolve_submission_candidate
+    from core.verify.workbench import CandidateWorkbenchStore
+
+    request, _, config = _setup(tmp_path, monkeypatch)
+    monkeypatch.setenv(WORKFLOW_FINDING_PROMOTION_ENV, "1")
+    response = asyncio.run(run_behavioral_authorization_endpoint(request, _=True))
+    status = response["workflow_effect_promotion"]
+    assert status["promotion_state"] == "promoted"
+    read_model = EvidenceLedger(config).session_read_model(
+        status["assessment_session_id"]
+    )
+    finding = read_model.findings[0]
+    finding.description = "A broader claim than the retained workflow evidence"
+    finding.commitment = _canonical_finding_commitment(finding)
+    store = CandidateWorkbenchStore(
+        tmp_path / "workbench",
+        receipt_store=BehavioralReceiptStore(),
+        config=config,
+    )
+
+    with pytest.raises(ValueError, match="attestation claim differs"):
+        resolve_submission_candidate(
+            read_model,
+            finding_id=finding.id,
+            workbench_store=store,
+        )
+
+
 def test_inner_non_workflow_profile_has_no_workflow_promotion(
     tmp_path, monkeypatch
 ):

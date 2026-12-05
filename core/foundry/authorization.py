@@ -127,6 +127,17 @@ class AuthorizationEnvelope:
     provisioned_persona_ids_by_origin: Dict[str, List[str]] = field(default_factory=dict)
     signup_persona_ids_by_origin: Dict[str, List[str]] = field(default_factory=dict)
     signup_recipe_ids_by_origin: Dict[str, str] = field(default_factory=dict)
+    # A capture envelope may bind each already verified signup persona to the
+    # exact recipe used for that account. Original signup execution envelopes
+    # retain the single-recipe binding above.
+    signup_recipe_ids_by_origin_and_persona: Dict[str, Dict[str, str]] = field(
+        default_factory=dict
+    )
+    # Exact, persona-bound URLs for an H1 native capture with two distinct
+    # owned resource paths. Empty on historical and single-URL envelopes.
+    h1_capture_urls_by_origin_and_persona: Dict[str, Dict[str, str]] = field(
+        default_factory=dict
+    )
     # The constraints — these bound the mechanical work.
     max_accounts_per_service: int = 3
     rate_limit_window_days: int = 30
@@ -164,6 +175,8 @@ class AuthorizationEnvelope:
             "provisioned_persona_ids_by_origin",
             "signup_persona_ids_by_origin",
             "signup_recipe_ids_by_origin",
+            "signup_recipe_ids_by_origin_and_persona",
+            "h1_capture_urls_by_origin_and_persona",
         ):
             value = getattr(self, name)
             if value:
@@ -209,6 +222,8 @@ class AuthorizationEnvelope:
             and not self.provisioned_persona_ids_by_origin
             and not self.signup_persona_ids_by_origin
             and not self.signup_recipe_ids_by_origin
+            and not self.signup_recipe_ids_by_origin_and_persona
+            and not self.h1_capture_urls_by_origin_and_persona
             and hmac.compare_digest(
                 self.attestation_signature,
                 self._legacy_expected_signature(),
@@ -344,6 +359,14 @@ class AuthorizationEnvelope:
                 for origin, ids in self.signup_persona_ids_by_origin.items()
             },
             "signup_recipe_ids_by_origin": dict(self.signup_recipe_ids_by_origin),
+            "signup_recipe_ids_by_origin_and_persona": {
+                origin: dict(bindings)
+                for origin, bindings in self.signup_recipe_ids_by_origin_and_persona.items()
+            },
+            "h1_capture_urls_by_origin_and_persona": {
+                origin: dict(bindings)
+                for origin, bindings in self.h1_capture_urls_by_origin_and_persona.items()
+            },
             "max_accounts_per_service": self.max_accounts_per_service,
             "expires_at": self.expires_at,
             # auditability
@@ -372,6 +395,14 @@ class AuthorizationEnvelope:
                 for origin, ids in self.signup_persona_ids_by_origin.items()
             },
             "signup_recipe_ids_by_origin": dict(self.signup_recipe_ids_by_origin),
+            "signup_recipe_ids_by_origin_and_persona": {
+                origin: dict(bindings)
+                for origin, bindings in self.signup_recipe_ids_by_origin_and_persona.items()
+            },
+            "h1_capture_urls_by_origin_and_persona": {
+                origin: dict(bindings)
+                for origin, bindings in self.h1_capture_urls_by_origin_and_persona.items()
+            },
             "max_accounts_per_service": self.max_accounts_per_service,
             "rate_limit_window_days": self.rate_limit_window_days,
             "legal_posture": self.legal_posture,
@@ -400,6 +431,18 @@ class AuthorizationEnvelope:
                 for origin, ids in d.get("signup_persona_ids_by_origin", {}).items()
             },
             signup_recipe_ids_by_origin=dict(d.get("signup_recipe_ids_by_origin", {})),
+            signup_recipe_ids_by_origin_and_persona={
+                str(origin): dict(bindings)
+                for origin, bindings in d.get(
+                    "signup_recipe_ids_by_origin_and_persona", {}
+                ).items()
+            },
+            h1_capture_urls_by_origin_and_persona={
+                str(origin): dict(bindings)
+                for origin, bindings in d.get(
+                    "h1_capture_urls_by_origin_and_persona", {}
+                ).items()
+            },
             max_accounts_per_service=int(d.get("max_accounts_per_service", 3)),
             rate_limit_window_days=int(d.get("rate_limit_window_days", 30)),
             legal_posture=d.get("legal_posture", ""),
@@ -473,6 +516,12 @@ def create_envelope(
     provisioned_persona_ids_by_origin: Optional[Dict[str, List[str]]] = None,
     signup_persona_ids_by_origin: Optional[Dict[str, List[str]]] = None,
     signup_recipe_ids_by_origin: Optional[Dict[str, str]] = None,
+    signup_recipe_ids_by_origin_and_persona: Optional[
+        Dict[str, Dict[str, str]]
+    ] = None,
+    h1_capture_urls_by_origin_and_persona: Optional[
+        Dict[str, Dict[str, str]]
+    ] = None,
     disclosure_attestation: bool = False,
     max_accounts_per_service: int = 3,
     legal_posture: str = "",
@@ -498,6 +547,18 @@ def create_envelope(
             for origin, ids in (signup_persona_ids_by_origin or {}).items()
         },
         signup_recipe_ids_by_origin=dict(signup_recipe_ids_by_origin or {}),
+        signup_recipe_ids_by_origin_and_persona={
+            origin: dict(bindings)
+            for origin, bindings in (
+                signup_recipe_ids_by_origin_and_persona or {}
+            ).items()
+        },
+        h1_capture_urls_by_origin_and_persona={
+            origin: dict(bindings)
+            for origin, bindings in (
+                h1_capture_urls_by_origin_and_persona or {}
+            ).items()
+        },
         max_accounts_per_service=max_accounts_per_service,
         legal_posture=legal_posture,
         expires_at=time.time() + ttl_days * 24 * 3600,

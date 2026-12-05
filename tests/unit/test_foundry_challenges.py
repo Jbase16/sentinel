@@ -34,7 +34,7 @@ from core.foundry.recipe import (
     SignupRecipe,
     StepKind,
 )
-from core.foundry.replay import Challenge, ChallengeResolution, RecipeReplayer
+from core.foundry.replay import Challenge, RecipeReplayer
 from core.foundry.vault import ResearchPersona
 
 
@@ -131,6 +131,28 @@ class TestTimeout:
         assert "timed out" in resolution.note
         # And it's no longer pending.
         assert bus.pending_challenges() == []
+
+    def test_cancelled_wait_cleans_pending_without_fabricating_resolution(self):
+        bus = ChallengeBus(default_timeout_s=5.0)
+
+        async def scenario():
+            task = asyncio.create_task(bus.submit(_challenge(cid="cancelled")))
+            for _ in range(100):
+                if bus.get_pending("cancelled") is not None:
+                    break
+                await asyncio.sleep(0.001)
+            assert bus.get_pending("cancelled") is not None
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        _run(scenario())
+        assert bus.pending_challenges() == []
+        resolution = bus.resolution_for("cancelled")
+        assert resolution is not None
+        assert resolution.resolved is False
+        assert "interrupted" in resolution.note
+        assert bus.resolve("cancelled", resolved=True) is False
 
 
 # ───────────────────────── notifier ─────────────────────────

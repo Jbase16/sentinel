@@ -718,6 +718,8 @@ class EvidenceLedger:
                 )
                 self._validate_capability_replay_finding(entity, cited)
                 self._validate_workflow_invariant_finding(entity, cited)
+                self._validate_derived_artifact_finding(entity, cited)
+                self._validate_one_use_artifact_finding(entity, cited)
                 self._findings[entity.id] = entity
             else:
                 raise ValueError("unsupported persisted epistemic entity")
@@ -1022,6 +1024,22 @@ class EvidenceLedger:
             raise ValueError(
                 "workflow effect evidence requires typed workflow-invariant admission"
             )
+        if any(
+            item.tool.name == "derived_artifact_canonical_evidence"
+            for item in observations
+            if isinstance(item, ObservationEnvelope)
+        ) or (metadata or {}).get("finding_class") == "derived_artifact_stale_effect_v1":
+            raise ValueError(
+                "derived artifact evidence requires typed admission"
+            )
+        if any(
+            item.tool.name == "derived_artifact_one_use_canonical_evidence"
+            for item in observations
+            if isinstance(item, ObservationEnvelope)
+        ) or (metadata or {}).get("finding_class") == "derived_artifact_one_use_replay_v1":
+            raise ValueError(
+                "one-use artifact evidence requires typed admission"
+            )
         normalized_active_proof = sorted(
             active_proof or [],
             key=lambda item: json.dumps(asdict(item), sort_keys=True),
@@ -1285,6 +1303,117 @@ class EvidenceLedger:
                     logger.exception("capability promotion listener failed")
         return observation, finding
 
+    def admit_one_use_artifact_finding(
+        self,
+        *,
+        evidence: Any,
+        plan: Any,
+        recorder: Any,
+        reviewed_profile_ref: str,
+    ) -> tuple[ObservationEnvelope, Finding]:
+        """Admit only an exact private one-use witness and completed receipt."""
+
+        from core.behavior.compiler import OperationSafety
+        from core.behavior.derived_artifact_one_use_canonical_evidence import (
+            OneUseCanonicalEvidence,
+            build_one_use_canonical_evidence,
+            one_use_finding_material,
+        )
+
+        if type(evidence) is not OneUseCanonicalEvidence:
+            raise TypeError("one-use admission requires typed evidence")
+        identity = AssessmentIdentityContext.from_dict(evidence.identity_binding)
+        receipt = self._receipt_store.load(
+            evidence.source_receipt_id.removeprefix("behavioral-")
+        )
+        if receipt is None:
+            raise ValueError("one-use source receipt is unavailable")
+        evidence.verify_receipt(receipt)
+        rebuilt = build_one_use_canonical_evidence(
+            plan=plan, receipt=receipt, recorder=recorder, identity=identity,
+            reviewed_profile_ref=reviewed_profile_ref,
+        )
+        if rebuilt != evidence:
+            raise ValueError("one-use private witness differs from evidence")
+        source_ref = stable_hash("source_ref", evidence.source_receipt_id)
+        family = OperationFamily.build(
+            action_id=stable_hash("action", {
+                "kind": "derived_artifact_one_use_canonical_admission",
+            }),
+            label="one-use artifact evidence admission",
+            method="LOCAL",
+            requires=(),
+            safety=OperationSafety.READ_ONLY,
+            source_refs=(source_ref,),
+        )
+        instance = OperationInstance.build(
+            family_id=family.family_id,
+            source_ref=source_ref,
+            world_ref=stable_hash("world", identity.world_id),
+            state_ref=stable_hash("state", {
+                "source_receipt_id": evidence.source_receipt_id,
+                "source_receipt_digest": evidence.source_receipt_digest,
+            }),
+            response_status=200,
+            outputs=(),
+        )
+        observation = self.record_canonical_observation(
+            tool_name="derived_artifact_one_use_canonical_evidence",
+            tool_args=[evidence.source_receipt_id],
+            target=evidence.target_origin,
+            raw_output=evidence.to_json_bytes(),
+            identity=identity,
+            operation_family=family,
+            operation_instance=instance,
+            tool_version="1",
+            timestamp_override=evidence.observed_at_epoch,
+        )
+        claim = one_use_finding_material(evidence)
+        citation = Citation(observation_id=observation.id)
+        proof = ActiveProofCitation(
+            observation_id=observation.id,
+            receipt_id=evidence.source_receipt_id,
+            provenance_root=evidence.evidence_root,
+        )
+        finding = Finding(
+            id="",
+            title=claim["title"],
+            severity=claim["severity"],
+            citations=[citation],
+            description=claim["description"],
+            remediation=claim["remediation"],
+            metadata=claim["metadata"],
+            confirmation_level=claim["confirmation_level"],
+            session_id=identity.session_id,
+            active_proof=[proof],
+        )
+        finding.commitment = _canonical_finding_commitment(finding)
+        finding.id = f"find-{finding.commitment.rsplit(':', 1)[-1]}"
+        self._validate_active_proof(
+            evidence_citations=[citation], observations=[observation],
+            active_proof=[proof],
+        )
+        self._validate_one_use_artifact_finding(finding, [observation])
+        existing = self._findings.get(finding.id)
+        if existing is not None:
+            if existing != finding:
+                raise ValueError("one-use finding commitment collision")
+            return observation, existing
+        self._findings[finding.id] = finding
+        try:
+            self._emit_event(
+                event_type=EventType.PROMOTED,
+                entity_id=finding.id,
+                payload=finding.to_dict(),
+                timestamp_override=evidence.observed_at_epoch,
+                canonical_session_id=identity.session_id,
+                durable_entity=("finding", finding.to_dict()),
+            )
+        except Exception:
+            self._findings.pop(finding.id, None)
+            raise
+        return observation, finding
+
     def admit_workflow_invariant_finding(
         self,
         *,
@@ -1494,6 +1623,124 @@ class EvidenceLedger:
                     logger.exception("workflow promotion listener failed")
         return observation, finding
 
+    def admit_derived_artifact_finding(
+        self,
+        *,
+        evidence: Any,
+        plan: Any,
+        recorder: Any,
+        reviewed_profile_ref: Optional[str] = None,
+        reproduction_template: Any = None,
+    ) -> tuple[ObservationEnvelope, Finding]:
+        """Admit one preverified, receipt-bound artifact claim without target I/O.
+
+        The caller must still hold the private phase witness. An interrupted
+        write may leave an inert observation; a retry deterministically creates
+        the same observation and finding after revalidating the source receipt.
+        """
+
+        from core.behavior.compiler import OperationSafety
+        from core.behavior.derived_artifact_canonical_evidence import (
+            DerivedArtifactCanonicalEvidence,
+            build_derived_artifact_canonical_evidence,
+            derived_artifact_finding_material,
+        )
+
+        if type(evidence) is not DerivedArtifactCanonicalEvidence:
+            raise TypeError("derived artifact admission requires typed evidence")
+        identity = AssessmentIdentityContext.from_dict(evidence.identity_binding)
+        receipt = self._receipt_store.load(
+            evidence.source_receipt_id.removeprefix("behavioral-")
+        )
+        if receipt is None:
+            raise ValueError("derived artifact source receipt is unavailable")
+        evidence.verify_receipt(receipt)
+        rebuilt = build_derived_artifact_canonical_evidence(
+            plan=plan, receipt=receipt, recorder=recorder, identity=identity,
+            reviewed_profile_ref=reviewed_profile_ref,
+            reproduction_template=reproduction_template,
+        )
+        if rebuilt != evidence:
+            raise ValueError("derived artifact private witness does not match evidence")
+        source_ref = stable_hash("source_ref", evidence.source_receipt_id)
+        family = OperationFamily.build(
+            action_id=stable_hash("action", {
+                "kind": "derived_artifact_canonical_evidence_admission",
+            }),
+            label="derived artifact evidence admission",
+            method="LOCAL",
+            requires=(),
+            safety=OperationSafety.READ_ONLY,
+            source_refs=(source_ref,),
+        )
+        instance = OperationInstance.build(
+            family_id=family.family_id,
+            source_ref=source_ref,
+            world_ref=stable_hash("world", identity.world_id),
+            state_ref=stable_hash("state", {
+                "source_receipt_id": evidence.source_receipt_id,
+                "source_receipt_digest": evidence.source_receipt_digest,
+            }),
+            response_status=200,
+            outputs=(),
+        )
+        observation = self.record_canonical_observation(
+            tool_name="derived_artifact_canonical_evidence",
+            tool_args=[evidence.source_receipt_id],
+            target=evidence.target_origin,
+            raw_output=evidence.to_json_bytes(),
+            identity=identity,
+            operation_family=family,
+            operation_instance=instance,
+            tool_version="1",
+            timestamp_override=evidence.observed_at_epoch,
+        )
+        claim = derived_artifact_finding_material(evidence)
+        citation = Citation(observation_id=observation.id)
+        proof = ActiveProofCitation(
+            observation_id=observation.id,
+            receipt_id=evidence.source_receipt_id,
+            provenance_root=evidence.evidence_root,
+        )
+        finding = Finding(
+            id="",
+            title=claim["title"],
+            severity=claim["severity"],
+            citations=[citation],
+            description=claim["description"],
+            remediation=claim["remediation"],
+            metadata=claim["metadata"],
+            confirmation_level=claim["confirmation_level"],
+            session_id=identity.session_id,
+            active_proof=[proof],
+        )
+        finding.commitment = _canonical_finding_commitment(finding)
+        finding.id = f"find-{finding.commitment.rsplit(':', 1)[-1]}"
+        self._validate_active_proof(
+            evidence_citations=[citation], observations=[observation],
+            active_proof=[proof],
+        )
+        self._validate_derived_artifact_finding(finding, [observation])
+        existing = self._findings.get(finding.id)
+        if existing is not None:
+            if existing != finding:
+                raise ValueError("derived artifact finding commitment collision")
+            return observation, existing
+        self._findings[finding.id] = finding
+        try:
+            self._emit_event(
+                event_type=EventType.PROMOTED,
+                entity_id=finding.id,
+                payload=finding.to_dict(),
+                timestamp_override=evidence.observed_at_epoch,
+                canonical_session_id=identity.session_id,
+                durable_entity=("finding", finding.to_dict()),
+            )
+        except Exception:
+            self._findings.pop(finding.id, None)
+            raise
+        return observation, finding
+
     @staticmethod
     def _contains_provenance_root(value: Any, expected: str) -> bool:
         if value == expected:
@@ -1649,6 +1896,48 @@ class EvidenceLedger:
                 ):
                     raise ValueError("workflow active proof evidence does not match")
                 continue
+            if observation.tool.name == "derived_artifact_canonical_evidence":
+                from core.behavior.derived_artifact_canonical_evidence import (
+                    DerivedArtifactCanonicalEvidence,
+                    DerivedArtifactCanonicalEvidenceError,
+                )
+
+                blob = self.cas.load(observation.blob_hash)
+                try:
+                    evidence = DerivedArtifactCanonicalEvidence.from_json_bytes(blob)
+                    evidence.verify_receipt(receipt)
+                except (TypeError, ValueError, DerivedArtifactCanonicalEvidenceError) as exc:
+                    raise ValueError("derived artifact active proof is invalid") from exc
+                if (
+                    evidence.source_receipt_id != receipt.receipt_id
+                    or evidence.assessment_session_id != observation.session_id
+                    or evidence.identity_binding != observation.identity.to_dict()
+                    or evidence.evidence_root != proof.provenance_root
+                ):
+                    raise ValueError("derived artifact active proof does not match")
+                continue
+            if observation.tool.name == "derived_artifact_one_use_canonical_evidence":
+                from core.behavior.derived_artifact_one_use_canonical_evidence import (
+                    OneUseCanonicalEvidence,
+                    OneUseCanonicalEvidenceError,
+                )
+
+                blob = self.cas.load(observation.blob_hash)
+                try:
+                    evidence = OneUseCanonicalEvidence.from_json_bytes(blob)
+                    evidence.verify_receipt(receipt)
+                except (
+                    TypeError, ValueError, OneUseCanonicalEvidenceError,
+                ) as exc:
+                    raise ValueError("one-use active proof is invalid") from exc
+                if (
+                    evidence.source_receipt_id != receipt.receipt_id
+                    or evidence.assessment_session_id != observation.session_id
+                    or evidence.identity_binding != observation.identity.to_dict()
+                    or evidence.evidence_root != proof.provenance_root
+                ):
+                    raise ValueError("one-use active proof does not match")
+                continue
             if not self._contains_provenance_root(
                 receipt.outcome, proof.provenance_root
             ):
@@ -1799,6 +2088,105 @@ class EvidenceLedger:
                 or journal["finding_id"] != finding.id
             ):
                 raise ValueError("workflow invariant promotion journal mismatch")
+
+    def _validate_derived_artifact_finding(
+        self,
+        finding: Finding,
+        observations: List[Optional[Observation]],
+    ) -> None:
+        """Reconstruct the only allowed artifact claim on admission and restore."""
+
+        observed = [
+            item for item in observations
+            if isinstance(item, ObservationEnvelope)
+            and item.tool.name == "derived_artifact_canonical_evidence"
+        ]
+        declared = finding.metadata.get("finding_class") == "derived_artifact_stale_effect_v1"
+        if not declared and not observed:
+            return
+        if (
+            not declared
+            or len(observations) != 1
+            or len(observed) != 1
+            or len(finding.active_proof) != 1
+        ):
+            raise ValueError("derived artifact finding shape is invalid")
+        observation = observed[0]
+        from core.behavior.derived_artifact_canonical_evidence import (
+            DerivedArtifactCanonicalEvidence,
+            derived_artifact_finding_material,
+        )
+
+        blob = self.cas.load(observation.blob_hash)
+        try:
+            evidence = DerivedArtifactCanonicalEvidence.from_json_bytes(blob)
+            material = derived_artifact_finding_material(evidence)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("derived artifact finding evidence is invalid") from exc
+        if (
+            finding.title != material["title"]
+            or finding.severity != material["severity"]
+            or finding.description != material["description"]
+            or finding.remediation != material["remediation"]
+            or finding.confirmation_level != material["confirmation_level"]
+            or finding.metadata != material["metadata"]
+            or finding.citations != [Citation(observation_id=observation.id)]
+            or finding.active_proof[0].observation_id != observation.id
+            or finding.active_proof[0].receipt_id != evidence.source_receipt_id
+            or finding.active_proof[0].provenance_root != evidence.evidence_root
+        ):
+            raise ValueError("derived artifact finding template mismatch")
+
+    def _validate_one_use_artifact_finding(
+        self,
+        finding: Finding,
+        observations: List[Optional[Observation]],
+    ) -> None:
+        """Reconstruct the one-use claim on admission and every restore."""
+
+        observed = [
+            item for item in observations
+            if isinstance(item, ObservationEnvelope)
+            and item.tool.name == "derived_artifact_one_use_canonical_evidence"
+        ]
+        declared = (
+            finding.metadata.get("finding_class")
+            == "derived_artifact_one_use_replay_v1"
+        )
+        if not declared and not observed:
+            return
+        if (
+            not declared
+            or len(observations) != 1
+            or len(observed) != 1
+            or len(finding.active_proof) != 1
+        ):
+            raise ValueError("one-use finding shape is invalid")
+        observation = observed[0]
+        from core.behavior.derived_artifact_one_use_canonical_evidence import (
+            OneUseCanonicalEvidence,
+            one_use_finding_material,
+        )
+
+        blob = self.cas.load(observation.blob_hash)
+        try:
+            evidence = OneUseCanonicalEvidence.from_json_bytes(blob)
+            material = one_use_finding_material(evidence)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("one-use finding evidence is invalid") from exc
+        if (
+            finding.title != material["title"]
+            or finding.severity != material["severity"]
+            or finding.description != material["description"]
+            or finding.remediation != material["remediation"]
+            or finding.confirmation_level != material["confirmation_level"]
+            or finding.metadata != material["metadata"]
+            or finding.citations != [Citation(observation_id=observation.id)]
+            or finding.active_proof[0].observation_id != observation.id
+            or finding.active_proof[0].receipt_id != evidence.source_receipt_id
+            or finding.active_proof[0].provenance_root != evidence.evidence_root
+        ):
+            raise ValueError("one-use finding template mismatch")
 
     def evaluate_and_promote(self, proposal: FindingProposal) -> Optional[Finding]:
         """

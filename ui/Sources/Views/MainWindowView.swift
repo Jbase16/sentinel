@@ -140,6 +140,11 @@ struct MainWindowView: View {
                 appState.refreshStatus()
             }
         }
+        .onChange(of: appState.foundryNavigationRequested) { _, requested in
+            guard requested else { return }
+            selection = .foundry
+            appState.foundryNavigationRequested = false
+        }
     }
 }
 

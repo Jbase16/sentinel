@@ -196,6 +196,87 @@ async def test_controlled_execution_uses_policy_for_three_legs_and_legacy_verdic
 
 
 @pytest.mark.asyncio
+async def test_controlled_execution_can_require_fourth_independent_witness():
+    source, peer, source_persona, peer_persona, batch = _fixture()
+    target = _Target()
+    budget = ProofBudget(
+        max_total_requests=4,
+        max_requests_per_endpoint=4,
+        max_cross_object_reads=1,
+        allow_delete=False,
+        allow_real_user_data_access=False,
+    )
+    executors, sink = _executor_pair(target, budget=budget)
+    gate = ControlledAuthorizationExecutor(
+        target_origin=ORIGIN,
+        authorization=_envelope(),
+        source_persona=source_persona,
+        peer_persona=peer_persona,
+        executors=executors,
+    )
+
+    result = await gate.execute(
+        batch.proposals[0], source, peer, require_independent_witness=True
+    )
+
+    assert result.status == "completed"
+    assert result.finding is not None
+    assert result.independent_witness_attempted is True
+    assert result.independent_witness_sent is True
+    assert result.independent_witness_valid is True
+    assert result.requests_attempted == result.requests_sent == 4
+    assert len(target.calls) == len(sink.action_blocks) == 4
+    assert target.calls[0] == target.calls[3]
+    assert sink.verify()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("witness_denied_by_policy", [False, True])
+async def test_failed_independent_witness_suppresses_confirmed_finding(
+    witness_denied_by_policy,
+):
+    source, peer, source_persona, peer_persona, batch = _fixture()
+
+    class LostWitnessTarget(_Target):
+        async def send(self, persona, method, url, body=None, **kwargs):
+            result = await super().send(persona, method, url, body, **kwargs)
+            if len(self.calls) == 4:
+                return 403, {"error": "session unavailable"}
+            return result
+
+    target = LostWitnessTarget()
+    budget = ProofBudget(
+        max_total_requests=3 if witness_denied_by_policy else 4,
+        max_requests_per_endpoint=4,
+        max_cross_object_reads=1,
+        allow_delete=False,
+        allow_real_user_data_access=False,
+    )
+    executors, _ = _executor_pair(target, budget=budget)
+    gate = ControlledAuthorizationExecutor(
+        target_origin=ORIGIN,
+        authorization=_envelope(),
+        source_persona=source_persona,
+        peer_persona=peer_persona,
+        executors=executors,
+    )
+
+    result = await gate.execute(
+        batch.proposals[0], source, peer, require_independent_witness=True
+    )
+
+    assert result.status == "aborted"
+    assert result.legacy_verdict.verdict == "BOLA_CONFIRMED"
+    assert result.finding is None
+    assert result.to_dict()["finding_confirmed"] is False
+    assert result.independent_witness_attempted is True
+    assert result.independent_witness_valid is False
+    assert result.requests_attempted == 4
+    assert result.requests_sent == (3 if witness_denied_by_policy else 4)
+    assert len(target.calls) == (3 if witness_denied_by_policy else 4)
+
+
+@pytest.mark.asyncio
 async def test_controlled_execution_supports_generic_rest_resource_urls():
     source = [{"method": "GET", "url": f"{ORIGIN}/v1/documents/{SOURCE_ID}"}]
     peer = [{"method": "GET", "url": f"{ORIGIN}/v1/documents/{PEER_ID}"}]

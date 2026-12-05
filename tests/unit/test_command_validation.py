@@ -1011,8 +1011,8 @@ class TestAPIVersioning:
     """API /v1 versioning.
 
     The named *_v1 module functions (ping_v1/get_status_v1/...) were refactored
-    into routers and no longer exist, so these tests verify the /v1 surface by
-    inspecting the mounted router/app routes instead of importing internals.
+    into routers and no longer exist, so these tests verify the mounted /v1
+    surface through the app's resolved OpenAPI paths.
     """
 
     def test_v1_router_exists_with_prefix(self):
@@ -1034,8 +1034,7 @@ class TestAPIVersioning:
         from core.server.api import app
 
         v1_paths = {
-            r.path for r in app.routes
-            if hasattr(r, "path") and r.path.startswith("/v1/")
+            path for path in app.openapi()["paths"] if path.startswith("/v1/")
         }
         assert v1_paths, "App should mount /v1 routes"
 
@@ -1044,8 +1043,7 @@ class TestAPIVersioning:
         from core.server.api import app
 
         v1_paths = {
-            r.path for r in app.routes
-            if hasattr(r, "path") and r.path.startswith("/v1/")
+            path for path in app.openapi()["paths"] if path.startswith("/v1/")
         }
         for expected in ("/v1/ping", "/v1/status", "/v1/health"):
             assert expected in v1_paths, (

@@ -379,6 +379,25 @@ def _first_token(result: Mapping[str, Any], field_name: str) -> Optional[str]:
 def _cleanup_report(result: Mapping[str, Any]) -> Optional[CleanupReport]:
     cleanup_values: list[Mapping[str, Any]] = []
     native_values = _nested_mappings(result)
+    val_cleanup = result.get("val_owned_cleanup")
+    if (
+        isinstance(val_cleanup, Mapping)
+        and type(val_cleanup.get("verified")) is bool
+        and type(val_cleanup.get("account_binding_verified")) is bool
+        and type(val_cleanup.get("orphaned_owned_state_possible")) is bool
+    ):
+        cleanup_values.append({
+            "status": (
+                "verified"
+                if val_cleanup["verified"]
+                and val_cleanup["account_binding_verified"]
+                and not val_cleanup["orphaned_owned_state_possible"]
+                else "uncertain"
+            ),
+            "orphaned_owned_state_possible": val_cleanup[
+                "orphaned_owned_state_possible"
+            ],
+        })
     for value in native_values:
         cleanup = value.get("cleanup")
         if isinstance(cleanup, Mapping):
@@ -472,6 +491,12 @@ def _classify_native_result(
     status_values = {
         token
         for value in _nested_mappings(result)
+        if not (
+            value is not result
+            and value.get("dispatched") is False
+            and isinstance(result.get("execution"), Mapping)
+            and result["execution"].get("status") == "completed"
+        )
         if (token := _token(value.get("status"))) is not None
     }
     promotion = _effect_promotion(result)
@@ -548,6 +573,7 @@ def _request_for_family(
         common["concurrency_effect"] = request.concurrency_effect
     family_request = RunBehavioralAuthorizationFromURLRequest(**common)
     family_request._assessment_session_id = assessment_session_id
+    family_request._scan_scope_filter = request._scan_scope_filter
     return family_request
 
 

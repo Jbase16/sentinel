@@ -11,6 +11,7 @@ import re
 from dataclasses import dataclass, field
 from itertools import islice
 from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
 
 from core.cortex.execution_policy import PolicyExecutor
 from core.foundry.authorization import AuthorizationEnvelope
@@ -23,6 +24,7 @@ from .closure import (
     SecurityClosureCertificate,
     SecurityClosureEvaluator,
 )
+from .compiler import OperationCatalogLimits
 from .factory import (
     OwnedExperimentFactory,
     OwnedExperimentFactoryDenied,
@@ -35,6 +37,7 @@ from .interaction_admission import (
 )
 from .interactions import InteractionIntentCatalog, InteractionIntentMiner
 from .lifecycle import LifecycleContractMiner, LifecycleMiningResult
+from .lineage import ArtifactLineageCandidate, ValueLineageLedger
 from .normalize import stable_hash
 from .omission import (
     MinimizedOmissionCompiler,
@@ -106,6 +109,23 @@ def _frontier_signal(value: str) -> bool:
     )
 
 
+def _same_origin_record(record: Mapping[str, Any], target_origin: str) -> bool:
+    try:
+        target = urlsplit(target_origin)
+        observed = urlsplit(str(record.get("url") or ""))
+        target_port = target.port or (443 if target.scheme == "https" else 80)
+        observed_port = observed.port or (443 if observed.scheme == "https" else 80)
+        return (
+            observed.scheme.lower() == target.scheme.lower()
+            and observed.hostname is not None
+            and target.hostname is not None
+            and observed.hostname.lower() == target.hostname.lower()
+            and observed_port == target_port
+        )
+    except ValueError:
+        return False
+
+
 def _run_identity_payload(
     *,
     lifecycle: LifecycleMiningResult,
@@ -120,6 +140,8 @@ def _run_identity_payload(
     interaction_admission: InteractionAdmissionResult,
     experiment_stage: "OwnedExperimentShadowStage",
     semantic_catalog: TargetSemanticCatalog,
+    artifact_lineage_candidates: Sequence[ArtifactLineageCandidate],
+    artifact_lineage_skipped_world_refs: Sequence[str],
     payout_goal_plan: PayoutGoalPlan,
     graph: SecurityObligationGraph,
     closure: SecurityClosureCertificate,
@@ -144,6 +166,12 @@ def _run_identity_payload(
         "interaction_admission_result_id": interaction_admission.result_id,
         "experiment_stage": experiment_stage.to_dict(),
         "semantic_catalog_id": semantic_catalog.catalog_id,
+        "artifact_lineage_candidates": [
+            item.candidate_id for item in artifact_lineage_candidates
+        ],
+        "artifact_lineage_skipped_world_refs": list(
+            artifact_lineage_skipped_world_refs
+        ),
         "payout_goal_plan_id": payout_goal_plan.plan_id,
         "graph_digest": graph.graph_digest,
         "closure_certificate_id": closure.certificate_id,
@@ -335,6 +363,8 @@ class BehavioralShadowRun:
     )
     experiment_stage: OwnedExperimentShadowStage = field(repr=False, compare=False)
     semantic_catalog: TargetSemanticCatalog = field(repr=False, compare=False)
+    artifact_lineage_candidates: Tuple[ArtifactLineageCandidate, ...]
+    artifact_lineage_skipped_world_refs: Tuple[str, ...]
     payout_goal_plan: PayoutGoalPlan = field(repr=False, compare=False)
     graph: SecurityObligationGraph = field(repr=False, compare=False)
     closure: SecurityClosureCertificate = field(repr=False, compare=False)
@@ -365,6 +395,18 @@ class BehavioralShadowRun:
             or self.graph.target_ref != self.closure.target_ref
             or self.semantic_catalog.target_ref != self.graph.target_ref
             or self.semantic_catalog.executable
+            or tuple(sorted({item.candidate_id for item in self.artifact_lineage_candidates}))
+            != tuple(item.candidate_id for item in self.artifact_lineage_candidates)
+            or any(
+                item.executable or item.finding_authority
+                for item in self.artifact_lineage_candidates
+            )
+            or tuple(sorted(set(self.artifact_lineage_skipped_world_refs)))
+            != self.artifact_lineage_skipped_world_refs
+            or any(
+                not _hash_ref(item, "world")
+                for item in self.artifact_lineage_skipped_world_refs
+            )
             or self.payout_goal_plan.target_ref != self.graph.target_ref
             or self.payout_goal_plan.graph_digest != self.graph.graph_digest
             or self.payout_goal_plan.executable
@@ -461,6 +503,8 @@ class BehavioralShadowRun:
             interaction_admission=self.interaction_admission,
             experiment_stage=self.experiment_stage,
             semantic_catalog=self.semantic_catalog,
+            artifact_lineage_candidates=self.artifact_lineage_candidates,
+            artifact_lineage_skipped_world_refs=self.artifact_lineage_skipped_world_refs,
             payout_goal_plan=self.payout_goal_plan,
             graph=self.graph,
             closure=self.closure,
@@ -490,6 +534,15 @@ class BehavioralShadowRun:
             "interaction_admission": self.interaction_admission.to_dict(),
             "experiment_stage": self.experiment_stage.to_dict(),
             "semantic_catalog": self.semantic_catalog.to_dict(),
+            "artifact_lineage": {
+                "mode": "analysis_only",
+                "executable": False,
+                "finding_authority": False,
+                "candidates": [
+                    item.to_dict() for item in self.artifact_lineage_candidates
+                ],
+                "skipped_world_refs": list(self.artifact_lineage_skipped_world_refs),
+            },
             "payout_goal_plan": self.payout_goal_plan.to_dict(),
             "obligation_graph": self.graph.to_dict(),
             "closure": self.closure.to_dict(),
@@ -980,6 +1033,36 @@ class BehavioralShadowOrchestrator:
             interactions=interactions,
             lifecycle=lifecycle,
         )
+        artifact_lineage_by_id: Dict[str, ArtifactLineageCandidate] = {}
+        artifact_lineage_skipped: set[str] = set()
+        for capture_world_id, capture_records in (
+            (world_id, primary_records),
+            (peer_world_id, secondary_records),
+        ):
+            if not capture_records:
+                continue
+            in_origin_records = tuple(
+                record
+                for record in capture_records
+                if _same_origin_record(record, target_origin)
+            )
+            if len(in_origin_records) > OperationCatalogLimits().max_records:
+                artifact_lineage_skipped.add(stable_hash("world", capture_world_id))
+                continue
+            try:
+                artifact_ledger = ValueLineageLedger(
+                    in_origin_records,
+                    world_id=capture_world_id,
+                )
+            except (TypeError, ValueError):
+                artifact_lineage_skipped.add(stable_hash("world", capture_world_id))
+                continue
+            for candidate in artifact_ledger.artifact_candidates:
+                artifact_lineage_by_id[candidate.candidate_id] = candidate
+        artifact_lineage_candidates = tuple(
+            artifact_lineage_by_id[key] for key in sorted(artifact_lineage_by_id)
+        )
+        artifact_lineage_skipped_world_refs = tuple(sorted(artifact_lineage_skipped))
         if isinstance(dispositions, (str, bytes)):
             raise TypeError("dispositions must contain ObligationDisposition values")
         disposition_values = tuple(islice(dispositions, len(graph.obligations) + 1))
@@ -1119,6 +1202,8 @@ class BehavioralShadowOrchestrator:
                     interaction_admission=interaction_admission,
                     experiment_stage=experiment_stage,
                     semantic_catalog=semantic_catalog,
+                    artifact_lineage_candidates=artifact_lineage_candidates,
+                    artifact_lineage_skipped_world_refs=artifact_lineage_skipped_world_refs,
                     payout_goal_plan=payout_goal_plan,
                     graph=graph,
                     closure=closure,
@@ -1139,6 +1224,8 @@ class BehavioralShadowOrchestrator:
             interaction_admission=interaction_admission,
             experiment_stage=experiment_stage,
             semantic_catalog=semantic_catalog,
+            artifact_lineage_candidates=artifact_lineage_candidates,
+            artifact_lineage_skipped_world_refs=artifact_lineage_skipped_world_refs,
             payout_goal_plan=payout_goal_plan,
             graph=graph,
             closure=closure,

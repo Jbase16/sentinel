@@ -51,3 +51,33 @@ def test_registry_accepts_registered_family_slice_ids() -> None:
         "R5D8",
         "R5D9",
     } <= registry.canonical_ids
+
+
+def test_registry_reserves_derived_document_export_scenario() -> None:
+    registry = IdentifierRegistry.load(default_registry_path(REPOSITORY_ROOT))
+
+    assert "OCB-S24" in registry.canonical_ids
+    registry.validate_source(
+        "docs/architecture/new-plan.md",
+        "OCB-S24 exercises derived document export revocation twins",
+    )
+
+
+def test_registry_reserves_one_use_derived_export_scenario() -> None:
+    registry = IdentifierRegistry.load(default_registry_path(REPOSITORY_ROOT))
+
+    assert "OCB-S25" in registry.canonical_ids
+    registry.validate_source(
+        "docs/architecture/new-plan.md",
+        "OCB-S25 exercises one-use derived export twins",
+    )
+
+
+def test_registry_reserves_anonymous_one_use_scenario() -> None:
+    registry = IdentifierRegistry.load(default_registry_path(REPOSITORY_ROOT))
+
+    assert "OCB-S26" in registry.canonical_ids
+    registry.validate_source(
+        "docs/architecture/new-plan.md",
+        "OCB-S26 exercises anonymous one-use bearer artifact twins",
+    )

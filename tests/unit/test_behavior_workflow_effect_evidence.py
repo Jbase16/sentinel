@@ -482,7 +482,7 @@ def test_receipt_redactor_refuses_mismatch_missing_and_invalid_evidence(
         redacted_outcome(tampered)
 
 
-def test_only_receipts_ledger_promotion_and_inner_foundry_consume_evidence():
+def test_only_receipts_ledger_promotion_foundry_and_reporting_consume_evidence():
     repository = Path(__file__).resolve().parents[2]
     module_path = repository / "core/behavior/workflow_effect_evidence.py"
     consumers = find_module_consumers(
@@ -490,13 +490,14 @@ def test_only_receipts_ledger_promotion_and_inner_foundry_consume_evidence():
         "core.behavior.workflow_effect_evidence",
         repository_root=repository,
     )
-    # R5E9f-c adds only the local promotion service and inner Foundry capture.
-    # The outer route and unrelated consumers remain outside this list.
+    # Reporting may recheck a completed receipt and canonical claim to build a
+    # non-replayable draft; it cannot reserve or promote evidence.
     relative = tuple(path.relative_to(repository).as_posix() for path in consumers)
     assert relative == (
         "core/behavior/receipts.py",
         "core/behavior/workflow_effect_promotion.py",
         "core/epistemic/ledger.py",
+        "core/reporting/submission_candidate.py",
         "core/server/routers/foundry.py",
     )
     imports = []

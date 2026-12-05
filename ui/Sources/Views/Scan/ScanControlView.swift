@@ -31,6 +31,117 @@ enum ToolSelectionMode: String, CaseIterable, Identifiable {
     }
 }
 
+enum CrossPrincipalScanEnvelopeSelection {
+    static let electionWorkflow = "behavioral_object_authorization"
+
+    static func targetOrigin(_ target: String) -> String? {
+        guard let url = URLComponents(string: target),
+              let rawScheme = url.scheme,
+              let rawHost = url.host,
+              url.user == nil, url.password == nil else { return nil }
+        let scheme = rawScheme.lowercased()
+        guard scheme == "http" || scheme == "https" else { return nil }
+        let host = rawHost.lowercased()
+        guard !host.isEmpty else { return nil }
+        let renderedHost = host.contains(":") ? "[\(host)]" : host
+        let defaultPort = scheme == "https" ? 443 : 80
+        let port = url.port.flatMap { $0 == defaultPort ? nil : ":\($0)" } ?? ""
+        return "\(scheme)://\(renderedHost)\(port)"
+    }
+
+    static func selectedSignupPersonaIds(
+        election: FoundryAuthorizationEnvelope, target: String
+    ) -> [String]? {
+        guard let origin = targetOrigin(target) else { return nil }
+        let provisioned = election.provisionedPersonaIdsByOrigin?[origin] ?? []
+        let signup = election.signupPersonaIdsByOrigin?[origin] ?? []
+        let all = provisioned + signup
+        guard all.count >= 2, Set(all).count == all.count,
+              all.allSatisfy({
+                  $0.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil
+              }) else { return nil }
+        return Array(signup.prefix(max(0, 2 - provisioned.count)))
+    }
+
+    static func admitsElection(
+        _ envelope: FoundryAuthorizationEnvelope, target: String, handle: String
+    ) -> Bool {
+        guard let origin = targetOrigin(target),
+              envelope.isApproved, !envelope.isExpired,
+              envelope.targetHandle == handle,
+              envelope.authorizes(urlOrOrigin: target),
+              envelope.permits(workflow: electionWorkflow),
+              envelope.maxAccountsPerService >= 2,
+              let selectedSignup = selectedSignupPersonaIds(
+                election: envelope, target: target
+              ) else { return false }
+        return selectedSignup.isEmpty
+            || envelope.signupRecipeIdsByOrigin?[origin]?.range(
+                of: "^[0-9a-f]{32}$", options: .regularExpression
+            ) != nil
+    }
+
+    static func admitsSignupExecution(
+        _ execution: FoundryAuthorizationEnvelope,
+        election: FoundryAuthorizationEnvelope,
+        recipe: FoundryRecipeSummary?,
+        target: String,
+        handle: String
+    ) -> Bool {
+        guard let origin = targetOrigin(target),
+              admitsElection(election, target: target, handle: handle),
+              let selected = selectedSignupPersonaIds(
+                election: election, target: target
+              ), !selected.isEmpty,
+              let recipe,
+              recipe.origin == origin,
+              election.signupRecipeIdsByOrigin?[origin] == recipe.recipeId,
+              election.permits(workflow: recipe.serviceHandle),
+              execution.envelopeId != election.envelopeId,
+              execution.isApproved, !execution.isExpired,
+              execution.targetHandle == handle,
+              execution.researcherIdentity == election.researcherIdentity,
+              execution.authorizes(urlOrOrigin: target),
+              execution.signupRecipeIdsByOrigin?[origin] == recipe.recipeId,
+              execution.allowedWorkflows == [recipe.serviceHandle],
+              execution.maxAccountsPerService <= election.maxAccountsPerService,
+              let electionWindow = election.rateLimitWindowDays,
+              let executionWindow = execution.rateLimitWindowDays,
+              executionWindow >= electionWindow else { return false }
+        let authorized = Set(execution.signupPersonaIdsByOrigin?[origin] ?? [])
+        return Set(selected).isSubset(of: authorized)
+    }
+}
+
+enum H1CaptureScanSelection {
+    static func admits(
+        envelope: FoundryAuthorizationEnvelope,
+        envelopeId: String,
+        target: String,
+        handle: String,
+        sourcePersonaId: String,
+        peerPersonaId: String,
+        peerTargetURL: String
+    ) -> Bool {
+        guard !handle.isEmpty,
+              sourcePersonaId != peerPersonaId,
+              envelope.envelopeId == envelopeId,
+              envelope.isApproved, !envelope.isExpired,
+              envelope.targetHandle == handle,
+              envelope.authorizes(urlOrOrigin: target),
+              envelope.permits(workflow: "behavioral_object_authorization"),
+              envelope.bindsH1CapturePersona(sourcePersonaId, at: target),
+              envelope.bindsH1CapturePersona(peerPersonaId, at: target)
+        else { return false }
+        let signed = envelope.h1CaptureURLsByOriginAndPersona ?? [:]
+        if signed.isEmpty { return peerTargetURL.isEmpty }
+        return !peerTargetURL.isEmpty && envelope.bindsH1CaptureURLPair(
+            sourcePersonaId: sourcePersonaId, sourceURL: target,
+            peerPersonaId: peerPersonaId, peerURL: peerTargetURL
+        )
+    }
+}
+
 /// Struct ScanControlView.
 struct ScanControlView: View {
     @EnvironmentObject var appState: HelixAppState
@@ -48,14 +159,20 @@ struct ScanControlView: View {
     @State private var oobJSON: String = ""
     @State private var behavioralEnabled = false
     @State private var behavioralProfileMode: BehavioralOneClickMode = .pairedPersona
+    @State private var behavioralPhaseOnly = false
     @State private var behavioralEnvelopeId = ""
+    @State private var selectedBehavioralEnvelope: FoundryAuthorizationEnvelope?
+    @State private var h1ScopeReviewEnvelopeId = ""
+    @State private var crossPrincipalElectionEnvelopeId = ""
+    @State private var signupExecutionEnvelopeId = ""
     @State private var behavioralSourcePersonaId = ""
     @State private var behavioralPeerPersonaId = ""
+    @State private var behavioralPeerTargetURL = ""
     @State private var behavioralRoleMonotonicityJSON = ""
-    /// Persisted HackerOne research handle → sent as the X-HackerOne-Research
-    /// attribution header on bounty scans. Shares the @AppStorage key with the
-    /// field in AdvancedScanConfigView so the two stay in sync.
+    @State private var selectedH1Lead: H1ArtifactLeadHandoff?
+    /// Researcher attribution choices stay in sync with AdvancedScanConfigView.
     @AppStorage("h1_research_handle") private var researchHandle: String = ""
+    @AppStorage("h1_research_header_name") private var researchHeaderName = "X-HackerOne-Research"
 
     private var isScanning: Bool {
         // Prioritize event-driven state (isScanRunning) over backend status
@@ -75,6 +192,28 @@ struct ScanControlView: View {
         return appState.apiResults?.behavioralOneClick
     }
 
+    private var behavioralPhaseTarget: String? {
+        if appState.engineStatus?.scanState?.behavioralOneClick != nil {
+            return appState.engineStatus?.scanState?.target
+        }
+        guard !appState.isScanRunning else { return nil }
+        return appState.apiResults?.scan?.target
+    }
+
+    private var pendingSignupJobId: String? {
+        if let current = appState.engineStatus?.scanState?.crossPrincipalElection {
+            return current.pendingSignupJobId
+        }
+        return appState.apiResults?.crossPrincipalElection?.pendingSignupJobId
+    }
+
+    private var pendingRecoveryAttemptId: String? {
+        if let current = appState.engineStatus?.scanState?.crossPrincipalElection {
+            return current.pendingRecoveryAttemptId
+        }
+        return appState.apiResults?.crossPrincipalElection?.pendingRecoveryAttemptId
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             // Connection status
@@ -89,6 +228,14 @@ struct ScanControlView: View {
             // Permission Requests
             ActionRequestView()
 
+            if let scanStartError = appState.scanStartError {
+                Text(scanStartError)
+                    .font(.caption)
+                    .foregroundColor(.orange)
+                    .textSelection(.enabled)
+                    .padding(.horizontal)
+            }
+
             if let p0 = appState.activeP0Alert {
                 P0AlertBanner(alert: p0) { appState.activeP0Alert = nil }
             }
@@ -97,7 +244,62 @@ struct ScanControlView: View {
             }
 
             if let behavioral = behavioralPhaseSummary {
-                BehavioralOneClickStatusBanner(summary: behavioral)
+                BehavioralOneClickStatusBanner(
+                    summary: behavioral, sourceScanTarget: behavioralPhaseTarget
+                ) { lead in
+                    selectedH1Lead = lead
+                }
+            }
+
+            if let jobId = pendingSignupJobId {
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: "person.crop.circle.badge.questionmark")
+                        .foregroundColor(.orange)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Scan paused for signup verification")
+                            .font(.caption.weight(.semibold))
+                        Text("Signup job \(jobId)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .textSelection(.enabled)
+                        Text("Open Persona Foundry → Signup Jobs, find this job, then review and verify the account identity. Resume scanning after the account and native window are verified.")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Button("Open Persona Foundry") {
+                        appState.foundryNavigationRequested = true
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(10)
+                .background(Color.orange.opacity(0.1))
+                .padding(.horizontal)
+            }
+
+            if let attemptId = pendingRecoveryAttemptId {
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: "person.crop.circle.badge.exclamationmark")
+                        .foregroundColor(.orange)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Earlier signup attempt needs recovery")
+                            .font(.caption.weight(.semibold))
+                        Text("Counted attempt \(attemptId)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .textSelection(.enabled)
+                        Text("Keep this attempt ID for the reviewed account recovery flow. Sentinel will not resubmit signup or reset its count during this scan.")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Button("Copy attempt ID") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(attemptId, forType: .string)
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(10)
+                .background(Color.orange.opacity(0.1))
+                .padding(.horizontal)
             }
 
             // Scan Progress Header
@@ -194,9 +396,16 @@ struct ScanControlView: View {
                         scanMode: selectedMode,
                         behavioralEnabled: $behavioralEnabled,
                         behavioralProfileMode: $behavioralProfileMode,
+                        behavioralPhaseOnly: $behavioralPhaseOnly,
                         behavioralEnvelopeId: $behavioralEnvelopeId,
+                        selectedBehavioralEnvelope: $selectedBehavioralEnvelope,
+                        h1ScopeReviewEnvelopeId: $h1ScopeReviewEnvelopeId,
+                        crossPrincipalElectionEnvelopeId:
+                            $crossPrincipalElectionEnvelopeId,
+                        signupExecutionEnvelopeId: $signupExecutionEnvelopeId,
                         behavioralSourcePersonaId: $behavioralSourcePersonaId,
                         behavioralPeerPersonaId: $behavioralPeerPersonaId,
+                        behavioralPeerTargetURL: $behavioralPeerTargetURL,
                         behavioralRoleMonotonicityJSON:
                             $behavioralRoleMonotonicityJSON
                     )
@@ -250,6 +459,9 @@ struct ScanControlView: View {
                         .frame(minWidth: 300)
                 }
             }
+        }
+        .sheet(item: $selectedH1Lead) { lead in
+            H1GuidedCaptureSheet(lead: lead)
         }
     }
 
@@ -319,6 +531,9 @@ struct ScanControlView: View {
                 parsedBountyJSON = parseJSONDict(appState.bountyJSONConfig)
                 if parsedBountyJSON == nil {
                     print("[ScanControlView] Aborting startScan: invalid HackerOne JSON")
+                    appState.scanStartError =
+                        "Normalized HackerOne scope must be a JSON object with handle, in_scope, and out_of_scope."
+                    showAdvancedConfig = true
                     return
                 }
             }
@@ -328,15 +543,32 @@ struct ScanControlView: View {
             // strict toggle from a prior bounty run can't wrongly deny the target
             // (e.g. a local lab like localhost:3002 resolving out-of-scope).
             let isBounty = (selectedMode == .bugBounty)
-            // Researcher attribution header (X-HackerOne-Research: <handle>). Programs
-            // like Whatnot REQUIRE it on unauthenticated probes. Bounty scans only.
+            if isBounty && !bountyHandle.isEmpty && parsedBountyJSON != nil {
+                appState.scanStartError =
+                    "Choose a HackerOne program handle or normalized scope JSON, not both."
+                showAdvancedConfig = true
+                return
+            }
+            // Use the exact attribution header named by the reviewed program.
+            // The picker is limited to supported names; storage cannot inject
+            // arbitrary request headers into a scan.
             let researchHandleTrimmed = researchHandle.trimmingCharacters(in: .whitespacesAndNewlines)
+            let attributionHeader = researchHeaderName == "X-Bug-Bounty"
+                ? "X-Bug-Bounty" : "X-HackerOne-Research"
             let identityHeaders: [String: String]? =
                 (isBounty && !researchHandleTrimmed.isEmpty)
-                ? ["X-HackerOne-Research": researchHandleTrimmed]
+                ? [attributionHeader: researchHandleTrimmed]
                 : nil
             if behavioralEnabled && behavioralProfile == nil {
                 print("[ScanControlView] Aborting startScan: behavioral profile is incomplete")
+                showAdvancedConfig = true
+                return
+            }
+            let electionEnvelopeId = (isBounty && !behavioralEnabled)
+                ? crossPrincipalElectionEnvelopeId : ""
+            if !electionEnvelopeId.isEmpty && parsedPersonas?.isEmpty == false {
+                appState.scanStartError =
+                    "Cross-principal election uses the signed Foundry account sources. Clear explicit Personas JSON."
                 showAdvancedConfig = true
                 return
             }
@@ -350,6 +582,14 @@ struct ScanControlView: View {
                 scopeStrict: isBounty ? appState.scopeStrict : false,
                 bountyHandle: (isBounty && !bountyHandle.isEmpty) ? bountyHandle : nil,
                 bountyJSON: isBounty ? parsedBountyJSON : nil,
+                h1ScopeReviewEnvelopeId: (isBounty && !behavioralEnabled
+                    && electionEnvelopeId.isEmpty && !h1ScopeReviewEnvelopeId.isEmpty)
+                    ? h1ScopeReviewEnvelopeId : nil,
+                authorizationEnvelopeId: electionEnvelopeId.isEmpty
+                    ? nil : electionEnvelopeId,
+                signupExecutionEnvelopeId: (electionEnvelopeId.isEmpty
+                    || signupExecutionEnvelopeId.isEmpty)
+                    ? nil : signupExecutionEnvelopeId,
                 identityHeaders: identityHeaders,
                 behavioralOneClick: isBounty ? behavioralProfile : nil
             )
@@ -379,6 +619,32 @@ struct ScanControlView: View {
         else {
             return nil
         }
+        if behavioralProfileMode == .h1DerivedArtifactCapture {
+            let handle = appState.bountyHandle.trimmingCharacters(
+                in: .whitespacesAndNewlines
+            )
+            let peerURL = behavioralPeerTargetURL.trimmingCharacters(
+                in: .whitespacesAndNewlines
+            )
+            guard let selectedBehavioralEnvelope,
+                  H1CaptureScanSelection.admits(
+                    envelope: selectedBehavioralEnvelope,
+                    envelopeId: behavioralEnvelopeId,
+                    target: scanTarget,
+                    handle: handle,
+                    sourcePersonaId: behavioralSourcePersonaId,
+                    peerPersonaId: behavioralPeerPersonaId,
+                    peerTargetURL: peerURL
+                  ) else { return nil }
+            return BehavioralOneClickProfile(
+                mode: .h1DerivedArtifactCapture,
+                completion: .behavioralPhaseOnly,
+                envelopeId: behavioralEnvelopeId,
+                sourcePersonaId: behavioralSourcePersonaId,
+                peerPersonaId: behavioralPeerPersonaId,
+                peerTargetURL: peerURL.isEmpty ? nil : peerURL
+            )
+        }
         if behavioralProfileMode == .roleMonotonicity {
             let roleJSON = behavioralRoleMonotonicityJSON.trimmingCharacters(
                 in: .whitespacesAndNewlines
@@ -398,6 +664,7 @@ struct ScanControlView: View {
         }
         return BehavioralOneClickProfile(
             mode: .pairedPersona,
+            completion: behavioralPhaseOnly ? .behavioralPhaseOnly : .continueScan,
             envelopeId: behavioralEnvelopeId,
             sourcePersonaId: behavioralSourcePersonaId,
             peerPersonaId: behavioralPeerPersonaId
@@ -441,6 +708,8 @@ struct ScanControlView: View {
 
 private struct BehavioralOneClickStatusBanner: View {
     let summary: BehavioralOneClickPhaseSummary
+    let sourceScanTarget: String?
+    let onReviewLead: (H1ArtifactLeadHandoff) -> Void
 
     private var presentation: (title: String, icon: String, color: Color) {
         switch summary.status {
@@ -453,6 +722,13 @@ private struct BehavioralOneClickStatusBanner: View {
                 .green
             )
         case "completed_no_finding":
+            if let lineage = summary.nativeArtifactLineage,
+               lineage.status == "analyzed", lineage.candidateCount > 0 {
+                return ("H1 artifact leads captured", "link.circle", .blue)
+            }
+            if summary.nativeArtifactLineage != nil {
+                return ("H1 artifact capture found no leads", "link.circle", .blue)
+            }
             return (
                 "Behavioral phase completed without a confirmed finding",
                 "checkmark.circle",
@@ -490,6 +766,12 @@ private struct BehavioralOneClickStatusBanner: View {
         if let findingType = summary.findingType {
             return findingType
         }
+        if let lineage = summary.nativeArtifactLineage {
+            if lineage.status == "analyzed" {
+                return "Captured \(lineage.candidateCount) artifact lead(s) for review. No active proof or finding was run."
+            }
+            return "No qualifying cross-account artifact was captured. No active proof or finding was run."
+        }
         if summary.status == "passive_visibility_observed" {
             let count = summary.observationCount ?? 0
             return "Observed \(count) public same-origin page(s). Adaptive execution and independent proof were skipped."
@@ -518,6 +800,24 @@ private struct BehavioralOneClickStatusBanner: View {
                 }
             }
             Spacer()
+            if let lineage = summary.nativeArtifactLineage,
+               let sourceScanTarget,
+               lineage.status == "analyzed",
+               !lineage.candidates.isEmpty {
+                Menu("Guided recapture") {
+                    ForEach(lineage.candidates, id: \.candidateId) { candidate in
+                        if let lead = H1ArtifactLeadHandoff(
+                            lineage: lineage, lead: candidate,
+                            sourceScanTarget: sourceScanTarget
+                        ) {
+                            Button(String(candidate.candidateId.prefix(30))) {
+                                onReviewLead(lead)
+                            }
+                        }
+                    }
+                }
+                .help("Review an H1 lead and start a separate operator-guided capture")
+            }
             if summary.receiptReused == true {
                 Text("RECEIPT REUSED")
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
@@ -542,6 +842,1051 @@ private struct BehavioralOneClickStatusBanner: View {
     }
 }
 
+private struct H1GuidedCaptureSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let lead: H1ArtifactLeadHandoff
+    @State private var programHandle = ""
+    @State private var envelopeId = ""
+    @State private var executionEnvelopeId = ""
+    @State private var reviewedEnvelopeId = ""
+    @State private var ownerPersonaId = ""
+    @State private var memberPersonaId = ""
+    @State private var identityURL = ""
+    @State private var dwellSeconds = 20
+    @State private var progress: H1GuidedCaptureProgress?
+    @State private var secureFinishAttempted = false
+    @State private var result: H1GuidedCaptureResult?
+    @State private var exemplarProgress: H1DerivedExemplarProgress?
+    @State private var exemplarCanceled = false
+    @State private var freshProgress: H1GuidedCaptureProgress?
+    @State private var freshFinishAttempted = false
+    @State private var freshResult: H1GuidedCaptureResult?
+    @State private var freshCanceled = false
+    @State private var selectionJSON = H1ExemplarSelection.template
+    @State private var locatorSuggestions: H1DerivedLocatorSuggestions?
+    @State private var locatorSuggestionError: String?
+    @State private var proposal: H1DerivedExemplarProposal?
+    @State private var proposalAttempted = false
+    @State private var reviewedProfile: H1DerivedReviewedProfile?
+    @State private var experimentBinding: H1ReviewedExperimentBinding?
+    @State private var experimentAttempted = false
+    @State private var experimentResult: DerivedArtifactExperimentResult?
+    @State private var experimentReport: BountyReportResponse?
+    @State private var reportLookupError: String?
+    @State private var abandonedProposal: H1DerivedProposalAbandon?
+    @State private var cancellationResult: H1GuidedCaptureCancel?
+    @State private var isBusy = false
+    @State private var errorText: String?
+    @State private var cancelFailed = false
+    @State private var exemplarCancelFailed = false
+    @State private var freshCancelFailed = false
+    @State private var abandonFailed = false
+    @State private var showAbandonAlert = false
+
+    private var canStart: Bool {
+        guard lead.acceptsIdentityURL(identityURL.trimmingCharacters(
+            in: .whitespacesAndNewlines
+        )) else { return false }
+        let values = [programHandle, envelopeId, ownerPersonaId, memberPersonaId]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return values.allSatisfy { !$0.isEmpty }
+            && values[2] != values[3]
+    }
+
+    private var phaseInstruction: String {
+        guard let progress else { return "" }
+        switch progress.nextPhase {
+        case "create_synthetic_resource":
+            return "Create one synthetic owned resource in the owner window."
+        case "produce_derived_handle":
+            return "Produce its derived handle in the owner window."
+        case "member_baseline_read":
+            return "Read that handle with the member's own account window."
+        default:
+            return "Review the next phase before capturing."
+        }
+    }
+
+    private var exemplarPhaseInstruction: String {
+        switch exemplarProgress?.nextPhase {
+        case "direct_before":
+            return "Read the owned resource directly with the member account before revocation."
+        case "revoke":
+            return "Revoke this member's access in the owner account."
+        case "stale_read":
+            return "Read the existing derived handle with the member account after revocation."
+        case "direct_after":
+            return "Read the resource directly with the member account after revocation."
+        case "cleanup":
+            return "Retire the synthetic resource with the owner account."
+        case "post_cleanup":
+            return "Read the old derived handle with the member account after cleanup."
+        default:
+            return "Review the next lifecycle phase before capturing."
+        }
+    }
+
+    private var reviewedProfileJSON: String? {
+        guard let profile = reviewedProfile?.privateProfile,
+              let data = try? JSONSerialization.data(
+                  withJSONObject: profile, options: [.prettyPrinted, .sortedKeys]
+              )
+        else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Secure exemplar capture")
+                .font(.title2.weight(.semibold))
+            Text("This URL scan lead is analysis only. This guided capture records a new, separate owner creation → handle → member read sequence. It does not reuse or promote the lead candidate.")
+                .font(.callout)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    GroupBox("Original URL lead · read only") {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("Scanned URL: \(lead.sourceScanTarget)")
+                            Text("Capture: \(lead.sourceCaptureRef)")
+                            Text("Candidate: \(lead.sourceCandidateId)")
+                            ForEach(lead.requiredSourceRefs, id: \.self) { ref in
+                                Text("Source: \(ref)")
+                            }
+                        }
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    if let result {
+                        GroupBox("New guided capture") {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Capture: \(result.captureRef)")
+                                Text("Candidate: \(result.candidateId)")
+                                Text("These refs identify the new secure exemplar, separate from the URL lead. Continue below with a distinct signed execution envelope while this private capture is live.")
+                                    .font(.callout)
+                                if result.ownedCleanupRequiredIfAbandoned {
+                                    Text("Retire the synthetic owned resource if you abandon the review.")
+                                        .foregroundColor(.orange)
+                                }
+                            }
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    } else if let cancellationResult {
+                        GroupBox("Capture session canceled") {
+                            Text(cancellationResult.ownedCleanupRequiredIfAbandoned
+                                ? "The capture session was canceled. Target cleanup was not performed; retire any synthetic owned resource you created."
+                                : "The capture session was canceled.")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    } else if let progress {
+                        GroupBox(progress.phaseIndex < 3
+                            ? "Operator observation · phase \(progress.phaseIndex + 1) of 3"
+                            : "Capture ready to retain") {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("Session time remaining at last update: \(progress.expiresInSeconds) seconds")
+                                    .font(.caption)
+                                if progress.phaseIndex < 3 {
+                                    Text(phaseInstruction)
+                                    Text("Press Observe, then perform exactly one action in the existing \(progress.nextActor ?? "selected") native persona window within \(dwellSeconds) seconds.")
+                                        .font(.callout)
+                                    Stepper("Capture window: \(dwellSeconds) seconds", value: $dwellSeconds, in: 5...30, step: 5)
+                                } else {
+                                    Text("Three operations were observed. Retain the new private capture to get its exact refs.")
+                                }
+                                if progress.ownedCleanupRequiredIfAbandoned {
+                                    Text("If you abandon the synthetic resource, perform owned cleanup in the target.")
+                                        .font(.caption)
+                                        .foregroundColor(.orange)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    } else {
+                        GroupBox("New capture setup") {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("Enter this capture's H1 program, provisioned signed-in native accounts, and a signed controlled-only envelope. Values from the editable scan form are not reused. The identity URL must share the scanned URL's origin; the backend rechecks current H1 scope and both accounts.")
+                                    .font(.callout)
+                                TextField("HackerOne program handle", text: $programHandle)
+                                TextField("Controlled-only envelope ID", text: $envelopeId)
+                                TextField("Owner persona ID", text: $ownerPersonaId)
+                                TextField("Member persona ID", text: $memberPersonaId)
+                                TextField("JSON identity URL returning each account's email", text: $identityURL)
+                                Text("The capture begins only after you press Start. Sentinel observes each action when you press Observe; it does not perform those actions for you.")
+                                    .font(.caption)
+                            }
+                            .textFieldStyle(.roundedBorder)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    continuationContent
+                }
+                .padding(.vertical, 2)
+            }
+
+            if let errorText {
+                Text(errorText)
+                    .font(.callout)
+                    .foregroundColor(.orange)
+                    .textSelection(.enabled)
+            }
+            HStack {
+                if isBusy { ProgressView().controlSize(.small) }
+                Spacer()
+                actionButtons
+            }
+        }
+        .padding(18)
+        .frame(width: 700, height: 580)
+        .interactiveDismissDisabled(
+            progress != nil || freshProgress != nil || exemplarProgress != nil
+                || (proposal != nil && reviewedProfile == nil && abandonedProposal == nil)
+        )
+        .alert("Leave with cancellation unverified?", isPresented: $showAbandonAlert) {
+            Button("Keep this view", role: .cancel) {}
+            Button("Abandon UI session", role: .destructive) {
+                progress = nil
+                freshProgress = nil
+                exemplarProgress = nil
+                dismiss()
+            }
+        } message: {
+            Text("The server may still hold a capture or proposal. Cancellation, profile revocation, and target cleanup were not verified. Inspect the target, retire synthetic owned resources, and independently verify retirement.")
+        }
+    }
+
+    @ViewBuilder
+    private var actionButtons: some View {
+        if let progress {
+            Button("Cancel capture") { cancelCapture() }.disabled(isBusy)
+            if cancelFailed { localAbandonButton }
+            if progress.phaseIndex < 3 {
+                Button("Observe next phase") { observePhase() }.disabled(isBusy)
+            } else {
+                Button("Retain secure capture") { finishCapture() }
+                    .disabled(isBusy || secureFinishAttempted)
+            }
+        } else if let freshProgress {
+            Button("Cancel fresh capture") { cancelFreshCapture() }.disabled(isBusy)
+            if freshCancelFailed { localAbandonButton }
+            if freshProgress.phaseIndex < 3 {
+                Button("Observe next phase") { observeFreshPhase() }.disabled(isBusy)
+            } else {
+                Button("Retain fresh capture") { finishFreshCapture() }
+                    .disabled(isBusy || freshFinishAttempted)
+            }
+        } else if proposal != nil {
+            if abandonedProposal == nil {
+                Button("Abandon proposal") { abandonProposal() }.disabled(isBusy)
+                if abandonFailed { localAbandonButton }
+                if reviewedProfile == nil {
+                    Button("Release reviewed profile") { releaseReviewedProfile() }
+                        .disabled(isBusy || reviewedEnvelopeId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                } else if experimentBinding != nil && !experimentAttempted {
+                    Button("Run bounded H1 experiment") { runH1Experiment() }
+                        .disabled(isBusy)
+                }
+            }
+            if let sessionId = experimentResult?.canonicalPromotion.assessmentSessionId,
+               experimentReport == nil, reportLookupError != nil {
+                Button("Retry report lookup") { retryH1Report(sessionId: sessionId) }
+                    .disabled(isBusy)
+            }
+            if reviewedProfile != nil || abandonedProposal != nil {
+                Button("Done") { dismiss() }.disabled(isBusy)
+            }
+        } else if let exemplarProgress {
+            Button("Cancel exemplar") { cancelExemplar() }.disabled(isBusy)
+            if exemplarCancelFailed || freshCancelFailed { localAbandonButton }
+            if exemplarProgress.phaseIndex < 6 {
+                Button("Observe lifecycle phase") { observeExemplarPhase() }.disabled(isBusy)
+            } else if freshResult != nil && !proposalAttempted {
+                Button("Propose profile") { finishExemplar() }.disabled(isBusy)
+            } else if freshResult == nil && !freshCanceled {
+                Button("Start fresh capture") { startFreshCapture() }.disabled(isBusy)
+            }
+        } else if result != nil && !exemplarCanceled {
+            Button("Done") { dismiss() }.disabled(isBusy)
+            Button("Start six-phase exemplar") { startExemplar() }
+                .disabled(isBusy || executionEnvelopeId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        } else if result == nil && cancellationResult == nil {
+            Button("Close") { dismiss() }.disabled(isBusy)
+            Button("Start independent capture") { startCapture() }
+                .disabled(isBusy || !canStart)
+        } else {
+            Button("Done") { dismiss() }.disabled(isBusy)
+        }
+    }
+
+    private var localAbandonButton: some View {
+        Button("Abandon locally") { showAbandonAlert = true }
+            .disabled(isBusy)
+            .help("Server closure and target cleanup remain unverified")
+    }
+
+    @ViewBuilder
+    private var continuationContent: some View {
+        if result != nil && exemplarProgress == nil && !exemplarCanceled
+            && proposal == nil && abandonedProposal == nil {
+            GroupBox("Six-phase exemplar setup") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Enter a distinct signed envelope for the same H1 program, accounts, and origin. This envelope must allow both controlled observation and the derived-artifact workflow. The backend rechecks the live H1 review and both native sessions.")
+                    TextField("Controlled + derived-artifact envelope ID", text: $executionEnvelopeId)
+                        .textFieldStyle(.roundedBorder)
+                    Text("Starting binds the secure capture to six operator-observed lifecycle actions. It does not run the active experiment.")
+                }
+                .font(.callout)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+
+        if let exemplarProgress {
+            GroupBox(exemplarProgress.phaseIndex < 6
+                ? "Secure lifecycle · phase \(exemplarProgress.phaseIndex + 1) of 6"
+                : "Secure lifecycle complete") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Session time remaining at last update: \(exemplarProgress.expiresInSeconds) seconds")
+                        .font(.caption)
+                    if exemplarProgress.phaseIndex < 6 {
+                        Text(exemplarPhaseInstruction)
+                        Text("Press Observe, then perform exactly one action in the existing \(exemplarProgress.nextActor ?? "selected") native persona window within \(dwellSeconds) seconds.")
+                        Stepper("Capture window: \(dwellSeconds) seconds", value: $dwellSeconds, in: 5...30, step: 5)
+                    } else {
+                        Text("The six secure observations are retained. Start a distinct fresh capture with the execution envelope below.")
+                    }
+                    if exemplarProgress.ownedCleanupRequiredIfAbandoned {
+                        Text("If this sequence stops before verified owner cleanup, retire the synthetic resource yourself.")
+                            .foregroundColor(.orange)
+                    }
+                }
+                .font(.callout)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+
+        if exemplarProgress?.phaseIndex == 6 && freshResult == nil && !freshCanceled {
+            if let freshProgress {
+                GroupBox(freshProgress.phaseIndex < 3
+                    ? "Fresh experiment capture · phase \(freshProgress.phaseIndex + 1) of 3"
+                    : "Fresh capture ready to retain") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Session time remaining at last update: \(freshProgress.expiresInSeconds) seconds")
+                            .font(.caption)
+                        if freshProgress.phaseIndex < 3 {
+                            Text(freshPhaseInstruction)
+                            Text("Press Observe, then perform one action in the \(freshProgress.nextActor ?? "selected") native persona window within \(dwellSeconds) seconds.")
+                            Stepper("Capture window: \(dwellSeconds) seconds", value: $dwellSeconds, in: 5...30, step: 5)
+                        } else {
+                            Text("Three new operations were observed. Retain the private capture before selecting locators.")
+                        }
+                        Text("Fresh owned state requires owner cleanup if this review is abandoned.")
+                            .foregroundColor(.orange)
+                    }
+                    .font(.callout)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else {
+                GroupBox("Distinct fresh capture") {
+                    Text("Use the same signed execution envelope and provisioned native accounts. Create a second synthetic resource, produce its derived handle, and read it with the member account. This capture is separate from the secure exemplar and URL lead.")
+                        .font(.callout)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+
+        if let freshResult {
+            GroupBox("Fresh capture · private refs") {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Capture: \(freshResult.captureRef)")
+                    Text("Candidate: \(freshResult.candidateId)")
+                    Text("This fresh synthetic resource needs owner cleanup if no experiment retires it.")
+                        .foregroundColor(.orange)
+                }
+                .font(.system(.caption, design: .monospaced))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+
+        if freshResult != nil && proposal == nil && exemplarProgress != nil {
+            GroupBox("Select observed fields") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Review suggested value-free paths or fill the 14 fields from the exact captured requests and responses. Use a JSON pointer beginning with / and one locator kind: request_json, request_form, request_path, request_query, or response_json. Sentinel resolves every selection against its private records; no raw capture is accepted from this form.")
+                    Button("Suggest field paths") { loadLocatorSuggestions() }
+                        .disabled(isBusy || proposalAttempted)
+                    Text("Suggestions contain paths and hashed source refs, not observed values. A unique path is still a suggestion. Choose Apply for each field you accept, inspect the JSON, then explicitly propose the profile.")
+                        .font(.caption)
+                    if let locatorSuggestionError {
+                        Text(locatorSuggestionError)
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                    }
+                    suggestedFieldsContent
+                    DisclosureGroup("Field guide") {
+                        Text("creation_marker: owner creation request marker; creation_resource: owner creation response ID; producer_resource: owner handle request resource; baseline_resource: member baseline response resource; producer_member: handle response member ID; producer_recipient: handle request recipient; revoke_resource/member: owner revocation request; direct_resource: member direct request; cleanup_resource: owner cleanup request. effect, revoke, cleanup, and denial pointers select values from the corresponding response JSON bodies.")
+                            .font(.caption)
+                    }
+                    TextEditor(text: $selectionJSON)
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(height: 290)
+                        .border(.secondary)
+                    Text("The profile proposal remains nonexecuting and requires a separate signed review. Do not submit a placeholder pointer.")
+                        .foregroundColor(.orange)
+                }
+                .font(.callout)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+
+        if let proposal, abandonedProposal == nil {
+            GroupBox("Nonexecuting profile proposal") {
+                VStack(alignment: .leading, spacing: 7) {
+                    Text("Proposal: \(proposal.proposal.proposalRef)")
+                    Text("Profile: \(proposal.profileRef)")
+                    Text("Review expires: \(proposal.reviewExpiresAt)")
+                    Text("Enter a separate signed envelope bound to this exact profile and fresh capture. Releasing the private profile still grants no finding or promotion authority.")
+                        .font(.callout)
+                    if reviewedProfile == nil {
+                        TextField("Separate reviewed-profile envelope ID", text: $reviewedEnvelopeId)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    if proposal.freshCleanupRequiredIfAbandoned {
+                        Text("Abandoning closes only this private proposal. Owner cleanup and independent retirement verification remain your responsibility.")
+                            .font(.callout)
+                            .foregroundColor(.orange)
+                    }
+                    if proposal.durableCleanupObligationBound == true {
+                        Text("Fresh owned state is recorded in the durable cleanup obligation journal.")
+                            .font(.callout)
+                    } else {
+                        Text("Durable cleanup tracking was not confirmed. Treat the fresh resource as an untracked manual cleanup obligation until independent retirement is verified.")
+                            .font(.callout)
+                            .foregroundColor(.orange)
+                    }
+                }
+                .font(.system(.caption, design: .monospaced))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+
+        if let reviewedProfile {
+            GroupBox("Reviewed private profile") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Profile: \(reviewedProfile.profileRef)")
+                    Text("Fresh capture: \(reviewedProfile.captureRef)")
+                    Text("Fresh candidate: \(reviewedProfile.candidateId)")
+                    Text("The private JSON below is the exact reviewed profile. Run the bounded H1 experiment explicitly to obtain a receipt and cleanup result. A report draft is requested only if the result promotes a confirmed effect.")
+                        .font(.callout)
+                    if let reviewedProfileJSON {
+                        Text(reviewedProfileJSON)
+                            .font(.system(.caption2, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                    Text("Keep the profile private. Retire the fresh owned resource if you do not complete a verified experiment cleanup.")
+                        .foregroundColor(.orange)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+
+        if let experimentResult {
+            GroupBox("H1 experiment result") {
+                VStack(alignment: .leading, spacing: 7) {
+                    Text("Receipt: \(experimentResult.receiptId ?? "unavailable")")
+                    Text("Verdict: \(experimentResult.verdict)")
+                    Text("Receipt state: \(experimentResult.receiptState ?? "unavailable")")
+                    Text("Owner cleanup verified: \(experimentResult.cleanupVerified ? "yes" : "no")")
+                    if !experimentResult.cleanupVerified {
+                        Text("The fresh owned resource still needs owner cleanup and independent retirement verification.")
+                            .foregroundColor(.orange)
+                    }
+                    if experimentResult.cleanupVerified
+                        && experimentResult.durableCleanupObligationVerified == true {
+                        Text("Durable cleanup obligation closed with this receipt.")
+                    } else if experimentResult.cleanupObligationReconciliationRequired == true {
+                        Text("Cleanup receipt \(experimentResult.receiptId ?? "unavailable") is present, but durable obligation closure needs reconciliation. Do not treat the obligation as closed.")
+                            .foregroundColor(.orange)
+                        if let reason = experimentResult.cleanupObligationReconciliationReason {
+                            Text("Reconciliation reason: \(reason)")
+                                .foregroundColor(.orange)
+                        }
+                        if let route = experimentResult.cleanupObligationReconciliationRoute {
+                            Text("Reconciliation route: \(route)")
+                                .foregroundColor(.orange)
+                        }
+                    } else {
+                        Text("Durable cleanup obligation closure is unverified. Check the pending obligation journal and independently verify retirement.")
+                            .foregroundColor(.orange)
+                    }
+                    Text("Canonical promotion: \(experimentResult.canonicalPromotion.state)")
+                    if let reason = experimentResult.canonicalPromotion.reason {
+                        Text("Promotion reason: \(reason)")
+                    }
+                    if let sessionId = experimentResult.canonicalPromotion.assessmentSessionId {
+                        Text("Assessment session: \(sessionId)")
+                    }
+                    if let reportLookupError {
+                        Text(reportLookupError).foregroundColor(.orange)
+                    }
+                    if let experimentReport {
+                        Text(experimentReport.count > 0
+                            ? "H1 report draft entries: \(experimentReport.count)"
+                            : "No eligible H1 report draft. The returned report explains any hold or empty result.")
+                        Text(experimentReport.markdown)
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                }
+                .font(.callout)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        } else if experimentAttempted {
+            GroupBox("Experiment outcome uncertain") {
+                Text("The experiment request was sent, but no completed receipt was returned here. Do not retry automatically. Check the fresh owned resource with the owner account and verify retirement.")
+                    .font(.callout)
+                    .foregroundColor(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+
+        if let abandonedProposal {
+            GroupBox("Proposal abandoned") {
+                Text(abandonedProposal.manualOwnerCleanupRequired
+                    ? "The private proposal was closed. Target cleanup was not verified. Retire the fresh owned resource with the owner account and independently verify retirement. A previously released profile cannot be revoked by this action."
+                    : "The private proposal was closed; review the returned cleanup obligation.")
+                    .font(.callout)
+                    .foregroundColor(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+
+        if exemplarCanceled || freshCanceled {
+            GroupBox("Session canceled") {
+                Text("Cancellation closed a local observation session only. It did not retire any synthetic target resource. Perform owner cleanup and verify retirement independently.")
+                    .font(.callout)
+                    .foregroundColor(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var suggestedFieldsContent: some View {
+        if let locatorSuggestions {
+            ForEach(
+                H1ExemplarSelection.locatorFields + H1ExemplarSelection.assertionFields,
+                id: \.self
+            ) { name in
+                if let field = locatorSuggestions.fields[name] {
+                    DisclosureGroup("\(name) · \(field.status) · \(field.candidateCount) candidate(s)") {
+                        if field.candidates.isEmpty {
+                            Text("No path was found in the retained observations. Inspect the captured operation and enter this field manually; Sentinel will verify it before a proposal.")
+                                .font(.caption)
+                                .foregroundColor(.orange)
+                        }
+                        ForEach(Array(field.candidates.enumerated()), id: \.offset) { index, candidate in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("\(candidate.kind ?? "response JSON pointer") · \(candidate.pointer)")
+                                    .font(.system(.caption, design: .monospaced))
+                                Text("Evidence: \(candidate.evidenceSourceRefs.joined(separator: ", "))")
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .textSelection(.enabled)
+                                Button("Apply path \(index + 1) to \(name)") {
+                                    applySuggestedCandidate(name: name, index: index)
+                                }
+                                .disabled(isBusy || proposalAttempted)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if field.candidates.count < field.candidateCount {
+                            Text("Showing \(field.candidates.count) of \(field.candidateCount) candidate paths. Resolve the remaining ambiguity from your own observations.")
+                                .font(.caption)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var freshPhaseInstruction: String {
+        switch freshProgress?.nextPhase {
+        case "create_synthetic_resource":
+            return "Create a distinct synthetic resource in the owner account."
+        case "produce_derived_handle":
+            return "Produce the new resource's derived handle in the owner account."
+        case "member_baseline_read":
+            return "Read the new handle with the member account."
+        default:
+            return "Review the next fresh-capture phase."
+        }
+    }
+
+    private func loadLocatorSuggestions() {
+        guard let exemplarProgress, exemplarProgress.phaseIndex == 6,
+              let freshResult, !isBusy, !proposalAttempted
+        else { return }
+        isBusy = true
+        locatorSuggestionError = nil
+        Task { @MainActor in
+            defer { isBusy = false }
+            do {
+                let suggested = try await FoundryAPIClient.shared.suggestH1DerivedExemplarLocators(
+                    sessionRef: exemplarProgress.sessionRef,
+                    freshCaptureRef: freshResult.captureRef,
+                    freshCandidateId: freshResult.candidateId
+                )
+                guard suggested.isBound(
+                    to: exemplarProgress.sessionRef,
+                    freshCaptureRef: freshResult.captureRef,
+                    freshCandidateId: freshResult.candidateId
+                ) else {
+                    throw FoundryAPIError.decodingFailed("locator suggestions changed capture or claimed authority")
+                }
+                locatorSuggestions = suggested
+            } catch {
+                locatorSuggestions = nil
+                locatorSuggestionError = "No suggestions available: \(error.localizedDescription). Keep the exact capture and cleanup obligations in view; enter observed paths manually if appropriate."
+            }
+        }
+    }
+
+    private func applySuggestedCandidate(name: String, index: Int) {
+        guard let suggestions = locatorSuggestions,
+              let exemplarProgress, let freshResult,
+              suggestions.isBound(
+                  to: exemplarProgress.sessionRef,
+                  freshCaptureRef: freshResult.captureRef,
+                  freshCandidateId: freshResult.candidateId
+              ),
+              let field = suggestions.fields[name],
+              field.candidates.indices.contains(index), !isBusy, !proposalAttempted
+        else { return }
+        do {
+            selectionJSON = try H1ExemplarSelection.applying(
+                field.candidates[index], to: name, in: selectionJSON
+            )
+            locatorSuggestionError = nil
+        } catch {
+            locatorSuggestionError = "Could not apply \(name): \(error.localizedDescription)"
+        }
+    }
+
+    private func startCapture() {
+        guard canStart, !isBusy else { return }
+        isBusy = true
+        errorText = nil
+        Task { @MainActor in
+            defer { isBusy = false }
+            do {
+                progress = try await FoundryAPIClient.shared.startH1GuidedCapture(
+                    envelopeId: envelopeId.trimmingCharacters(in: .whitespacesAndNewlines),
+                    programHandle: programHandle.trimmingCharacters(in: .whitespacesAndNewlines),
+                    identityURL: identityURL.trimmingCharacters(in: .whitespacesAndNewlines),
+                    ownerPersonaId: ownerPersonaId.trimmingCharacters(in: .whitespacesAndNewlines),
+                    memberPersonaId: memberPersonaId.trimmingCharacters(in: .whitespacesAndNewlines)
+                )
+                cancelFailed = false
+            } catch {
+                errorText = "Guided capture start failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func observePhase() {
+        guard let progress, progress.phaseIndex < 3, !isBusy else { return }
+        isBusy = true
+        errorText = nil
+        Task { @MainActor in
+            defer { isBusy = false }
+            do {
+                self.progress = try await FoundryAPIClient.shared.observeH1GuidedCapturePhase(
+                    sessionRef: progress.sessionRef,
+                    phaseIndex: progress.phaseIndex,
+                    dwellSeconds: Double(dwellSeconds)
+                )
+                cancelFailed = false
+            } catch {
+                errorText = "Observation failed: \(error.localizedDescription). Cancel this session if possible. A new capture with the same envelope and accounts may remain reserved for 15 minutes; use a fresh signed envelope or wait for expiry."
+            }
+        }
+    }
+
+    private func finishCapture() {
+        guard let progress, progress.phaseIndex == 3,
+              !secureFinishAttempted, !isBusy else { return }
+        secureFinishAttempted = true
+        isBusy = true
+        errorText = nil
+        Task { @MainActor in
+            defer { isBusy = false }
+            do {
+                let retained = try await FoundryAPIClient.shared.finishH1GuidedCapture(
+                    sessionRef: progress.sessionRef
+                )
+                guard retained.captureRole == H1GuidedCaptureRole.secureExemplar.rawValue else {
+                    throw FoundryAPIError.decodingFailed("secure exemplar capture role changed")
+                }
+                result = retained
+                self.progress = nil
+            } catch {
+                errorText = H1GuidedFinishFailure.message(for: error, capture: "Secure capture")
+            }
+        }
+    }
+
+    private func cancelCapture() {
+        guard let progress, !isBusy else { return }
+        isBusy = true
+        errorText = nil
+        Task { @MainActor in
+            defer { isBusy = false }
+            do {
+                cancellationResult = try await FoundryAPIClient.shared.cancelH1GuidedCapture(
+                    sessionRef: progress.sessionRef
+                )
+                self.progress = nil
+                cancelFailed = false
+            } catch {
+                cancelFailed = true
+                errorText = "Capture cancel failed: \(error.localizedDescription). Server cancellation and owned cleanup are unverified. You may abandon this UI session locally after reviewing that obligation."
+            }
+        }
+    }
+
+    private func startExemplar() {
+        guard let result, exemplarProgress == nil, !isBusy,
+              !executionEnvelopeId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return }
+        isBusy = true
+        errorText = nil
+        Task { @MainActor in
+            defer { isBusy = false }
+            do {
+                exemplarProgress = try await FoundryAPIClient.shared.startH1DerivedExemplar(
+                    envelopeId: executionEnvelopeId.trimmingCharacters(in: .whitespacesAndNewlines),
+                    exemplarCaptureEnvelopeId: envelopeId.trimmingCharacters(in: .whitespacesAndNewlines),
+                    programHandle: programHandle.trimmingCharacters(in: .whitespacesAndNewlines),
+                    identityURL: identityURL.trimmingCharacters(in: .whitespacesAndNewlines),
+                    captureRef: result.captureRef,
+                    candidateId: result.candidateId,
+                    ownerPersonaId: ownerPersonaId.trimmingCharacters(in: .whitespacesAndNewlines),
+                    memberPersonaId: memberPersonaId.trimmingCharacters(in: .whitespacesAndNewlines)
+                )
+                exemplarCancelFailed = false
+            } catch {
+                errorText = "Exemplar start failed: \(error.localizedDescription). The secure synthetic resource still requires owner cleanup if this review stops."
+            }
+        }
+    }
+
+    private func observeExemplarPhase() {
+        guard let exemplarProgress, exemplarProgress.phaseIndex < 6, !isBusy else { return }
+        isBusy = true
+        errorText = nil
+        Task { @MainActor in
+            defer { isBusy = false }
+            do {
+                self.exemplarProgress = try await FoundryAPIClient.shared.observeH1DerivedExemplarPhase(
+                    sessionRef: exemplarProgress.sessionRef,
+                    phaseIndex: exemplarProgress.phaseIndex,
+                    dwellSeconds: Double(dwellSeconds)
+                )
+                exemplarCancelFailed = false
+            } catch {
+                errorText = "Lifecycle observation failed: \(error.localizedDescription). This phase may be consumed. Cancel the exemplar if possible and verify owner cleanup; do not repeat the action in this session."
+            }
+        }
+    }
+
+    private func cancelExemplar() {
+        guard let exemplarProgress, !isBusy else { return }
+        isBusy = true
+        errorText = nil
+        Task { @MainActor in
+            defer { isBusy = false }
+            do {
+                _ = try await FoundryAPIClient.shared.cancelH1DerivedExemplar(
+                    sessionRef: exemplarProgress.sessionRef
+                )
+                self.exemplarProgress = nil
+                exemplarCanceled = true
+                exemplarCancelFailed = false
+            } catch {
+                exemplarCancelFailed = true
+                errorText = "Exemplar cancellation failed: \(error.localizedDescription). Server closure and owned-resource retirement are unverified."
+            }
+        }
+    }
+
+    private func startFreshCapture() {
+        guard exemplarProgress?.phaseIndex == 6,
+              freshProgress == nil, freshResult == nil, !freshCanceled, !isBusy
+        else { return }
+        isBusy = true
+        errorText = nil
+        Task { @MainActor in
+            defer { isBusy = false }
+            do {
+                freshProgress = try await FoundryAPIClient.shared.startH1GuidedCapture(
+                    envelopeId: executionEnvelopeId.trimmingCharacters(in: .whitespacesAndNewlines),
+                    programHandle: programHandle.trimmingCharacters(in: .whitespacesAndNewlines),
+                    identityURL: identityURL.trimmingCharacters(in: .whitespacesAndNewlines),
+                    ownerPersonaId: ownerPersonaId.trimmingCharacters(in: .whitespacesAndNewlines),
+                    memberPersonaId: memberPersonaId.trimmingCharacters(in: .whitespacesAndNewlines),
+                    captureRole: .freshForExperiment
+                )
+                freshCancelFailed = false
+            } catch {
+                errorText = "Fresh capture start failed: \(error.localizedDescription). The existing exemplar remains subject to its session deadline and owner cleanup obligation."
+            }
+        }
+    }
+
+    private func observeFreshPhase() {
+        guard let freshProgress, freshProgress.phaseIndex < 3, !isBusy else { return }
+        isBusy = true
+        errorText = nil
+        Task { @MainActor in
+            defer { isBusy = false }
+            do {
+                self.freshProgress = try await FoundryAPIClient.shared.observeH1GuidedCapturePhase(
+                    sessionRef: freshProgress.sessionRef,
+                    phaseIndex: freshProgress.phaseIndex,
+                    dwellSeconds: Double(dwellSeconds)
+                )
+                freshCancelFailed = false
+            } catch {
+                errorText = "Fresh observation failed: \(error.localizedDescription). The phase may be consumed. Cancel this fresh session if possible and verify owner cleanup."
+            }
+        }
+    }
+
+    private func finishFreshCapture() {
+        guard let freshProgress, freshProgress.phaseIndex == 3,
+              !freshFinishAttempted, !isBusy else { return }
+        freshFinishAttempted = true
+        isBusy = true
+        errorText = nil
+        Task { @MainActor in
+            defer { isBusy = false }
+            do {
+                let retained = try await FoundryAPIClient.shared.finishH1GuidedCapture(
+                    sessionRef: freshProgress.sessionRef
+                )
+                guard retained.captureRole == H1GuidedCaptureRole.freshForExperiment.rawValue,
+                      retained.captureRef != result?.captureRef else {
+                    throw FoundryAPIError.decodingFailed("fresh capture role or identity changed")
+                }
+                freshResult = retained
+                self.freshProgress = nil
+            } catch {
+                errorText = H1GuidedFinishFailure.message(for: error, capture: "Fresh capture")
+            }
+        }
+    }
+
+    private func cancelFreshCapture() {
+        guard let freshProgress, !isBusy else { return }
+        isBusy = true
+        errorText = nil
+        Task { @MainActor in
+            defer { isBusy = false }
+            do {
+                _ = try await FoundryAPIClient.shared.cancelH1GuidedCapture(
+                    sessionRef: freshProgress.sessionRef
+                )
+                self.freshProgress = nil
+                freshCanceled = true
+                freshCancelFailed = false
+            } catch {
+                freshCancelFailed = true
+                errorText = "Fresh cancellation failed: \(error.localizedDescription). Server closure and target cleanup remain unverified."
+            }
+        }
+    }
+
+    private func finishExemplar() {
+        guard let exemplarProgress, exemplarProgress.phaseIndex == 6,
+              let freshResult, !proposalAttempted, !isBusy
+        else { return }
+        let selection: [String: Any]
+        do {
+            selection = try H1ExemplarSelection.validatedObject(from: selectionJSON)
+        } catch {
+            errorText = "Selection is incomplete: \(error.localizedDescription)"
+            return
+        }
+        proposalAttempted = true
+        isBusy = true
+        errorText = nil
+        Task { @MainActor in
+            defer { isBusy = false }
+            do {
+                proposal = try await FoundryAPIClient.shared.finishH1DerivedExemplar(
+                    sessionRef: exemplarProgress.sessionRef,
+                    freshCaptureRef: freshResult.captureRef,
+                    freshCandidateId: freshResult.candidateId,
+                    selection: selection
+                )
+                self.exemplarProgress = nil
+            } catch {
+                if case FoundryAPIError.httpError(let code, let body) = error,
+                   code == 409,
+                   let data = body.data(using: .utf8),
+                   let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let detail = payload["detail"] as? String,
+                   detail.hasPrefix("exemplar_") {
+                    // The compiler declined this selection before its one-shot
+                    // identity check. A corrected operator submission is possible.
+                    proposalAttempted = false
+                }
+                errorText = terminalFinishMessage(error)
+            }
+        }
+    }
+
+    private func terminalFinishMessage(_ error: Error) -> String {
+        if case FoundryAPIError.httpError(_, let body) = error,
+           let data = body.data(using: .utf8),
+           let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let detail = payload["detail"] as? [String: Any],
+           detail["status"] as? String == "terminal_finish_refused" {
+            let reason = detail["reason"] as? String ?? "unknown"
+            let owner = detail["owner_persona_id"] as? String ?? "the owner account"
+            let capture = detail["fresh_capture_ref"] as? String ?? "the fresh capture"
+            return "Proposal failed after its one-shot finish began (\(reason)). Do not retry this session. Fresh capture \(capture) may still represent an owned resource. Use \(owner) to retire it and independently verify retirement; no proposal or cleanup was verified."
+        }
+        return "Proposal finish failed: \(error.localizedDescription). The request outcome may be uncertain. Do not retry automatically. Verify the fresh owned resource with the owner account and cancel this session if possible."
+    }
+
+    private func releaseReviewedProfile() {
+        guard let proposal, reviewedProfile == nil, !isBusy else { return }
+        let reviewedId = reviewedEnvelopeId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !reviewedId.isEmpty else { return }
+        isBusy = true
+        errorText = nil
+        Task { @MainActor in
+            defer { isBusy = false }
+            do {
+                let released = try await FoundryAPIClient.shared.releaseH1DerivedReviewedProfile(
+                    proposalRef: proposal.proposal.proposalRef,
+                    reviewedProfileEnvelopeId: reviewedId
+                )
+                guard released.proposalRef == proposal.proposal.proposalRef,
+                      released.profileRef == proposal.profileRef,
+                      released.captureRef == proposal.captureRef,
+                      released.candidateId == proposal.candidateId,
+                      released.reviewedProfileEnvelopeId == reviewedId,
+                      released.privateProfile != nil,
+                      let freshResult,
+                      let binding = H1ReviewedExperimentBinding(
+                          lead: lead,
+                          programHandle: programHandle,
+                          identityURL: identityURL,
+                          captureEnvelopeId: executionEnvelopeId,
+                          ownerPersonaId: ownerPersonaId,
+                          memberPersonaId: memberPersonaId,
+                          freshCapture: freshResult,
+                          reviewedProfile: released
+                      ) else {
+                    throw FoundryAPIError.decodingFailed("reviewed profile binding changed")
+                }
+                experimentBinding = binding
+                reviewedProfile = released
+            } catch {
+                errorText = "Reviewed profile release failed: \(error.localizedDescription). No experiment was started. The fresh owned resource still needs cleanup if abandoned."
+            }
+        }
+    }
+
+    private func runH1Experiment() {
+        guard let binding = experimentBinding,
+              let reviewedProfile,
+              binding.requestBody(for: reviewedProfile) != nil,
+              !experimentAttempted, !isBusy else { return }
+        experimentAttempted = true
+        isBusy = true
+        errorText = nil
+        reportLookupError = nil
+        Task { @MainActor in
+            defer { isBusy = false }
+            do {
+                let result = try await FoundryAPIClient.shared
+                    .runH1ReviewedDerivedArtifactExperiment(
+                        binding: binding, reviewedProfile: reviewedProfile
+                    )
+                experimentResult = result
+                if result.receiptId?.isEmpty != false {
+                    reportLookupError = "The experiment response did not include a receipt ID. Inspect the server receipt and owned resource before treating this run as complete."
+                    return
+                }
+                if result.canonicalPromotion.state == "promoted" {
+                    guard let sessionId = result.canonicalPromotion.assessmentSessionId,
+                          !sessionId.isEmpty else {
+                        reportLookupError = "Promotion returned no assessment session ID, so the report cannot be retrieved from this result."
+                        return
+                    }
+                    await fetchH1Report(sessionId: sessionId)
+                }
+            } catch {
+                errorText = "H1 experiment request failed: \(error.localizedDescription). The target action outcome may be uncertain. Do not retry automatically; inspect the fresh owned resource and verify owner cleanup."
+            }
+        }
+    }
+
+    private func retryH1Report(sessionId: String) {
+        guard experimentResult?.canonicalPromotion.state == "promoted",
+              experimentResult?.canonicalPromotion.assessmentSessionId == sessionId,
+              experimentReport == nil, !isBusy else { return }
+        isBusy = true
+        reportLookupError = nil
+        Task { @MainActor in
+            defer { isBusy = false }
+            await fetchH1Report(sessionId: sessionId)
+        }
+    }
+
+    private func fetchH1Report(sessionId: String) async {
+        do {
+            let report = try await SentinelAPIClient().fetchBountyReport(
+                sessionId: sessionId, minSeverity: "LOW",
+                format: "markdown", platform: "hackerone"
+            )
+            guard report.sessionId == sessionId else {
+                throw FoundryAPIError.decodingFailed("H1 report session changed")
+            }
+            experimentReport = report
+        } catch {
+            reportLookupError = "Report retrieval failed for assessment \(sessionId): \(error.localizedDescription). The experiment receipt remains available."
+        }
+    }
+
+    private func abandonProposal() {
+        guard let proposal, abandonedProposal == nil, !isBusy else { return }
+        isBusy = true
+        errorText = nil
+        Task { @MainActor in
+            defer { isBusy = false }
+            do {
+                abandonedProposal = try await FoundryAPIClient.shared.abandonH1DerivedProposal(
+                    proposalRef: proposal.proposal.proposalRef,
+                    profileRef: proposal.profileRef,
+                    captureRef: proposal.captureRef,
+                    candidateId: proposal.candidateId
+                )
+                abandonFailed = false
+            } catch {
+                abandonFailed = true
+                errorText = "Proposal abandonment failed: \(error.localizedDescription). Server closure, profile revocation, and fresh-object retirement remain unverified."
+            }
+        }
+    }
+}
+
 private struct AdvancedScanConfigView: View {
     @EnvironmentObject var appState: HelixAppState
     @Binding var personasJSON: String
@@ -550,9 +1895,15 @@ private struct AdvancedScanConfigView: View {
     let scanMode: ScanMode
     @Binding var behavioralEnabled: Bool
     @Binding var behavioralProfileMode: BehavioralOneClickMode
+    @Binding var behavioralPhaseOnly: Bool
     @Binding var behavioralEnvelopeId: String
+    @Binding var selectedBehavioralEnvelope: FoundryAuthorizationEnvelope?
+    @Binding var h1ScopeReviewEnvelopeId: String
+    @Binding var crossPrincipalElectionEnvelopeId: String
+    @Binding var signupExecutionEnvelopeId: String
     @Binding var behavioralSourcePersonaId: String
     @Binding var behavioralPeerPersonaId: String
+    @Binding var behavioralPeerTargetURL: String
     @Binding var behavioralRoleMonotonicityJSON: String
 
     /// Which tab is visible inside the popover
@@ -563,13 +1914,16 @@ private struct AdvancedScanConfigView: View {
     // Foundry integration
     @State private var availablePersonas: [FoundryPersona] = []
     @State private var availableEnvelopes: [FoundryAuthorizationEnvelope] = []
+    @State private var availableRecipes: [FoundryRecipeSummary] = []
     @State private var isFetchingPersonas = false
     @State private var isFetchingBehavioralOptions = false
+    @State private var isFetchingH1Envelopes = false
+    @State private var h1EnvelopesError: String?
     @State private var behavioralOptionsError: String?
     @State private var showAddPersona = false
-    /// Persisted HackerOne research handle (X-HackerOne-Research). Same @AppStorage
-    /// key as ScanControlView so what you type here is what the scan sends.
+    /// Same storage keys as ScanControlView so the chosen header is sent.
     @AppStorage("h1_research_handle") private var researchHandle: String = ""
+    @AppStorage("h1_research_header_name") private var researchHeaderName = "X-HackerOne-Research"
 
     private let personasPlaceholder =
         """
@@ -622,9 +1976,15 @@ private struct AdvancedScanConfigView: View {
                     personasJSON = ""
                     oobJSON = ""
                     behavioralEnabled = false
+                    behavioralPhaseOnly = false
                     behavioralEnvelopeId = ""
+                    selectedBehavioralEnvelope = nil
+                    h1ScopeReviewEnvelopeId = ""
+                    crossPrincipalElectionEnvelopeId = ""
+                    signupExecutionEnvelopeId = ""
                     behavioralSourcePersonaId = ""
                     behavioralPeerPersonaId = ""
+                    behavioralPeerTargetURL = ""
                     behavioralRoleMonotonicityJSON = ""
                 }
                 .buttonStyle(.link)
@@ -661,6 +2021,7 @@ private struct AdvancedScanConfigView: View {
         "behavioral_passive_visibility"
     private static let roleMonotonicityWorkflow =
         "behavioral_role_membership_monotonicity"
+    private static let valOwnedCleanupWorkflow = "val_owned_capture_cleanup"
 
     private var requiredBehavioralWorkflows: [String] {
         switch behavioralProfileMode {
@@ -671,6 +2032,8 @@ private struct AdvancedScanConfigView: View {
                 Self.controlledBehavioralWorkflow,
                 Self.roleMonotonicityWorkflow,
             ]
+        case .h1DerivedArtifactCapture:
+            return [Self.controlledBehavioralWorkflow]
         case .pairedPersona:
             return [Self.controlledBehavioralWorkflow]
         }
@@ -681,9 +2044,116 @@ private struct AdvancedScanConfigView: View {
             envelope.isApproved
                 && !envelope.isExpired
                 && envelope.authorizes(urlOrOrigin: scanTarget)
+                && (behavioralProfileMode != .h1DerivedArtifactCapture
+                    || envelope.targetHandle == appState.bountyHandle.trimmingCharacters(in: .whitespacesAndNewlines))
                 && requiredBehavioralWorkflows.allSatisfy {
                     envelope.permits(workflow: $0)
                 }
+        }
+    }
+
+    private var h1ProgramHandle: String? {
+        let entered = appState.bountyHandle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !entered.isEmpty { return entered }
+        guard let data = appState.bountyJSONConfig.data(using: .utf8),
+              let scope = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let handle = scope["handle"] as? String else {
+            return nil
+        }
+        let normalized = handle.trimmingCharacters(in: .whitespacesAndNewlines)
+        return normalized.isEmpty ? nil : normalized
+    }
+
+    private var eligibleH1ReviewEnvelopes: [FoundryAuthorizationEnvelope] {
+        guard let handle = h1ProgramHandle else { return [] }
+        return availableEnvelopes.filter { envelope in
+            envelope.isApproved && !envelope.isExpired
+                && envelope.targetHandle == handle
+                && envelope.authorizes(urlOrOrigin: scanTarget)
+        }
+    }
+
+    private var eligibleCrossPrincipalEnvelopes: [FoundryAuthorizationEnvelope] {
+        guard let handle = h1ProgramHandle else { return [] }
+        return availableEnvelopes.filter {
+            CrossPrincipalScanEnvelopeSelection.admitsElection(
+                $0, target: scanTarget, handle: handle
+            )
+        }
+    }
+
+    private var selectedCrossPrincipalEnvelope: FoundryAuthorizationEnvelope? {
+        eligibleCrossPrincipalEnvelopes.first {
+            $0.envelopeId == crossPrincipalElectionEnvelopeId
+        }
+    }
+
+    private var selectedSignupRecipe: FoundryRecipeSummary? {
+        guard let election = selectedCrossPrincipalEnvelope,
+              let origin = CrossPrincipalScanEnvelopeSelection.targetOrigin(scanTarget),
+              let recipeId = election.signupRecipeIdsByOrigin?[origin] else {
+            return nil
+        }
+        return availableRecipes.first { $0.recipeId == recipeId }
+    }
+
+    private var selectedElectionNeedsSignup: Bool {
+        guard let election = selectedCrossPrincipalEnvelope,
+              let selected = CrossPrincipalScanEnvelopeSelection.selectedSignupPersonaIds(
+                election: election, target: scanTarget
+              ) else { return false }
+        return !selected.isEmpty
+    }
+
+    private var eligibleSignupExecutionEnvelopes: [FoundryAuthorizationEnvelope] {
+        guard let election = selectedCrossPrincipalEnvelope,
+              let handle = h1ProgramHandle else { return [] }
+        return availableEnvelopes.filter {
+            CrossPrincipalScanEnvelopeSelection.admitsSignupExecution(
+                $0, election: election, recipe: selectedSignupRecipe,
+                target: scanTarget, handle: handle
+            )
+        }
+    }
+
+    private func revalidateH1ReviewSelection() {
+        if !h1ScopeReviewEnvelopeId.isEmpty
+            && !eligibleH1ReviewEnvelopes.contains(where: {
+                $0.envelopeId == h1ScopeReviewEnvelopeId
+            }) {
+            h1ScopeReviewEnvelopeId = ""
+        }
+        if !crossPrincipalElectionEnvelopeId.isEmpty
+            && selectedCrossPrincipalEnvelope == nil {
+            crossPrincipalElectionEnvelopeId = ""
+        }
+        if !signupExecutionEnvelopeId.isEmpty
+            && !eligibleSignupExecutionEnvelopes.contains(where: {
+                $0.envelopeId == signupExecutionEnvelopeId
+            }) {
+            signupExecutionEnvelopeId = ""
+        }
+    }
+
+    private func fetchH1ReviewEnvelopes() {
+        isFetchingH1Envelopes = true
+        h1EnvelopesError = nil
+        Task {
+            do {
+                let envelopes = try await FoundryAPIClient.shared.listAuthorizationEnvelopes()
+                let recipes = (try? await FoundryAPIClient.shared.listRecipes()) ?? []
+                await MainActor.run {
+                    availableEnvelopes = envelopes
+                    availableRecipes = recipes
+                    isFetchingH1Envelopes = false
+                    revalidateH1ReviewSelection()
+                }
+            } catch {
+                await MainActor.run {
+                    h1EnvelopesError = error.localizedDescription
+                    isFetchingH1Envelopes = false
+                }
+            }
         }
     }
 
@@ -712,11 +2182,54 @@ private struct AdvancedScanConfigView: View {
         if behavioralProfileMode == .anonymousPassive {
             return nil
         }
+        if behavioralProfileMode == .h1DerivedArtifactCapture,
+           appState.bountyHandle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "Enter a current HackerOne program handle for artifact discovery."
+        }
         if behavioralSourcePersonaId.isEmpty || behavioralPeerPersonaId.isEmpty {
             return "Select both the source and peer research personas."
         }
         if behavioralSourcePersonaId == behavioralPeerPersonaId {
             return "Source and peer must be distinct research personas."
+        }
+        if behavioralProfileMode == .h1DerivedArtifactCapture,
+           let envelope = eligibleBehavioralEnvelopes.first(where: {
+               $0.envelopeId == behavioralEnvelopeId
+           }),
+           (!envelope.bindsH1CapturePersona(behavioralSourcePersonaId, at: scanTarget)
+            || !envelope.bindsH1CapturePersona(behavioralPeerPersonaId, at: scanTarget)) {
+            return "The H1 capture envelope must bind both accounts and their exact signup recipes, if used, to this origin."
+        }
+        if behavioralProfileMode == .h1DerivedArtifactCapture,
+           let envelope = eligibleBehavioralEnvelopes.first(where: {
+               $0.envelopeId == behavioralEnvelopeId
+           }) {
+            let peerURL = behavioralPeerTargetURL.trimmingCharacters(
+                in: .whitespacesAndNewlines
+            )
+            let handle = appState.bountyHandle.trimmingCharacters(
+                in: .whitespacesAndNewlines
+            )
+            if !H1CaptureScanSelection.admits(
+                envelope: envelope, envelopeId: behavioralEnvelopeId,
+                target: scanTarget, handle: handle,
+                sourcePersonaId: behavioralSourcePersonaId,
+                peerPersonaId: behavioralPeerPersonaId, peerTargetURL: peerURL
+            ) {
+                return "The source target and peer URL must match the exact account URLs signed in this H1 envelope."
+            }
+        }
+        if behavioralProfileMode == .pairedPersona,
+           let envelope = eligibleBehavioralEnvelopes.first(where: {
+               $0.envelopeId == behavioralEnvelopeId
+           }),
+           envelope.permits(workflow: Self.valOwnedCleanupWorkflow),
+           (!envelope.bindsProvisionedPersona(
+               behavioralSourcePersonaId, at: scanTarget
+           ) || !envelope.bindsProvisionedPersona(
+               behavioralPeerPersonaId, at: scanTarget
+           )) {
+            return "The VAL cleanup envelope must bind both personas to this exact origin."
         }
         if behavioralProfileMode == .roleMonotonicity,
            !roleSpecificationIsJSONObject {
@@ -787,6 +2300,17 @@ private struct AdvancedScanConfigView: View {
                 }
                 .pickerStyle(.menu)
                 .disabled(!behavioralEnabled)
+                if behavioralProfileMode == .h1DerivedArtifactCapture {
+                    TextField(
+                        "Peer owned page URL (leave blank for a shared target URL)",
+                        text: $behavioralPeerTargetURL
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(!behavioralEnabled)
+                    Text("For different owned pages, enter the exact peer URL signed with these two personas in the Foundry envelope. The main Target field is the source URL.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
             } else {
                 Label(
                     "No persona or authenticated session will be used. The backend permits only bounded same-origin GET requests.",
@@ -794,6 +2318,17 @@ private struct AdvancedScanConfigView: View {
                 )
                 .font(.caption2)
                 .foregroundColor(.secondary)
+            }
+
+            if behavioralProfileMode == .pairedPersona {
+                Toggle(
+                    "Stop after the paired proof and render any verified finding",
+                    isOn: $behavioralPhaseOnly
+                )
+                .disabled(!behavioralEnabled)
+                Text("Runs the authorized paired proof without starting ordinary scan tools. The report is available in Reports after the scan completes.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
             }
 
             if behavioralProfileMode == .roleMonotonicity {
@@ -854,6 +2389,9 @@ private struct AdvancedScanConfigView: View {
             behavioralEnvelopeId = ""
             revalidateBehavioralSelection()
         }
+        .onChange(of: behavioralEnvelopeId) { _, _ in
+            revalidateBehavioralSelection()
+        }
     }
 
     private var behavioralProfileDescription: String {
@@ -862,6 +2400,8 @@ private struct AdvancedScanConfigView: View {
             return "Observes already-public same-origin pages without authentication, adaptive execution, or ordinary scan tools."
         case .roleMonotonicity:
             return "Runs the bounded role and membership lifecycle through exact retained native sessions, then stops before ordinary scan tools."
+        case .h1DerivedArtifactCapture:
+            return "Captures two H1 account views and returns private artifact lineage leads. Signup accounts require exact verified recipe and native session bindings. It stops before an active proof or report."
         case .pairedPersona:
             return "Runs the authorized paired-persona behavioral phase before ordinary scan tools."
         }
@@ -873,6 +2413,8 @@ private struct AdvancedScanConfigView: View {
             return "Ready. The backend will revalidate the origin, passive workflow, scope, and 15-request zero-mutation budget before traffic."
         case .roleMonotonicity:
             return "Ready. The backend will revalidate both workflows, exact sessions, role actions, receipts, budgets, and cleanup before traffic."
+        case .h1DerivedArtifactCapture:
+            return "Ready. The backend will recheck H1 scope, both account bindings, native capture, and the one-use witness receipt before traffic."
         case .pairedPersona:
             return "Ready. The backend will still revalidate origin, workflows, personas, policy, and budgets before traffic."
         }
@@ -884,6 +2426,8 @@ private struct AdvancedScanConfigView: View {
             return "This selection does not create authority. It passes only the existing signed envelope; passive observations cannot become adaptive findings or receipts."
         case .roleMonotonicity:
             return "This selection does not create authority or sessions. It binds an existing signed envelope, exact vault identities, and retained native session IDs to the strict backend contract."
+        case .h1DerivedArtifactCapture:
+            return "This selection uses the signed H1 review and bound accounts for observation only. Leads cannot execute or become findings without a separate reviewed experiment."
         case .pairedPersona:
             return "This selection does not create authority. It passes the existing signed envelope and exact vault identities to the backend."
         }
@@ -933,6 +2477,9 @@ private struct AdvancedScanConfigView: View {
             )
         {
             behavioralPeerPersonaId = ""
+        }
+        selectedBehavioralEnvelope = eligibleBehavioralEnvelopes.first {
+            $0.envelopeId == behavioralEnvelopeId
         }
     }
 
@@ -1038,11 +2585,12 @@ private struct AdvancedScanConfigView: View {
     // MARK: - HackerOne Tab
 
     private var hackerOneTab: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
             Text("HackerOne Integration")
                 .font(.subheadline).bold()
             Text(
-                "Provide a program handle (using HACKERONE_API_USERNAME and HACKERONE_API_TOKEN) or paste the JSON payload from the HackerOne API."
+                "Enter a program handle to load current HackerOne scope, or paste normalized scope JSON with handle, in_scope, and out_of_scope. Choose one source."
             )
             .font(.caption2)
             .foregroundColor(.secondary)
@@ -1064,12 +2612,88 @@ private struct AdvancedScanConfigView: View {
                 TextField("your H1 username (e.g. phishnchips16)", text: $researchHandle)
                     .textFieldStyle(.roundedBorder)
             }
-            Text("Sent as X-HackerOne-Research to identify your traffic. Required by some programs (e.g. Whatnot) on unauthenticated requests. Persisted across scans.")
+            Picker("Attribution header", selection: $researchHeaderName) {
+                Text("X-HackerOne-Research").tag("X-HackerOne-Research")
+                Text("X-Bug-Bounty").tag("X-Bug-Bounty")
+            }
+            .pickerStyle(.menu)
+            Text("Choose the header required by the program's reviewed instructions. The research handle is sent on bounty requests and saved for later scans.")
                 .font(.caption2)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            Text("Or paste JSON Configuration:")
+            HStack {
+                Picker("Scope review", selection: $h1ScopeReviewEnvelopeId) {
+                    Text("No review envelope").tag("")
+                    ForEach(eligibleH1ReviewEnvelopes) { envelope in
+                        Text("\(envelope.targetHandle) · \(envelope.envelopeId.prefix(8))")
+                            .tag(envelope.envelopeId)
+                    }
+                }
+                .pickerStyle(.menu)
+                .disabled(behavioralEnabled || !crossPrincipalElectionEnvelopeId.isEmpty)
+                Button(action: { fetchH1ReviewEnvelopes() }) {
+                    if isFetchingH1Envelopes {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                    }
+                }
+                .buttonStyle(.plain)
+                .help("Refresh approved authorization envelopes")
+            }
+            Text("Review the current program policy and scope in Foundry. Include the exact h1_review_sha256 marker shown by the backend for a program handle, or h1_scope_sha256 for normalized JSON, in the approved envelope's authorization basis. Behavioral scans and cross-principal election use their selected envelopes.")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let h1EnvelopesError {
+                Text(h1EnvelopesError).font(.caption2).foregroundColor(.orange)
+            }
+
+            Divider()
+            Text("Cross-principal account election")
+                .font(.subheadline).bold()
+            Picker("Election envelope", selection: $crossPrincipalElectionEnvelopeId) {
+                Text("No cross-principal election").tag("")
+                ForEach(eligibleCrossPrincipalEnvelopes) { envelope in
+                    Text("\(envelope.targetHandle) · \(envelope.envelopeId.prefix(8))")
+                        .tag(envelope.envelopeId)
+                }
+            }
+            .pickerStyle(.menu)
+            .disabled(scanMode != .bugBounty || behavioralEnabled)
+            .onChange(of: crossPrincipalElectionEnvelopeId) { _, selected in
+                if !selected.isEmpty { h1ScopeReviewEnvelopeId = "" }
+                signupExecutionEnvelopeId = ""
+            }
+
+            if selectedElectionNeedsSignup {
+                Picker("Signup execution", selection: $signupExecutionEnvelopeId) {
+                    Text("Select a separate envelope").tag("")
+                    ForEach(eligibleSignupExecutionEnvelopes) { envelope in
+                        Text("\(envelope.targetHandle) · \(envelope.envelopeId.prefix(8))")
+                            .tag(envelope.envelopeId)
+                    }
+                }
+                .pickerStyle(.menu)
+                .disabled(behavioralEnabled)
+                if signupExecutionEnvelopeId.isEmpty {
+                    Label(
+                        selectedSignupRecipe == nil
+                            ? "The signed signup recipe is unavailable in Foundry. Refresh the envelope list."
+                            : "Select a distinct approved signup execution envelope for the elected accounts.",
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .font(.caption2)
+                    .foregroundColor(.orange)
+                }
+            }
+            Text("The election envelope selects owned accounts for a native witness. When signup is selected, its separate execution envelope must bind the same recipe and account IDs. The backend rechecks both approvals and current HackerOne scope before traffic.")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("Or paste normalized scope JSON:")
                 .font(.caption)
                 .padding(.top, 4)
 
@@ -1091,9 +2715,22 @@ private struct AdvancedScanConfigView: View {
                 }
             }
 
-            Spacer()
+            }
+            .padding()
         }
-        .padding()
+        .onAppear {
+            if availableEnvelopes.isEmpty { fetchH1ReviewEnvelopes() }
+            else { revalidateH1ReviewSelection() }
+        }
+        .onChange(of: scanTarget) { _, _ in revalidateH1ReviewSelection() }
+        .onChange(of: appState.bountyHandle) { _, _ in revalidateH1ReviewSelection() }
+        .onChange(of: appState.bountyJSONConfig) { _, _ in revalidateH1ReviewSelection() }
+        .onChange(of: h1ScopeReviewEnvelopeId) { _, selected in
+            if !selected.isEmpty {
+                crossPrincipalElectionEnvelopeId = ""
+                signupExecutionEnvelopeId = ""
+            }
+        }
     }
 
     // MARK: - Personas Tab

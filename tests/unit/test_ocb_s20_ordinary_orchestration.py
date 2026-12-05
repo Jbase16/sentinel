@@ -17,6 +17,7 @@ from core.server.ordinary_orchestration import (
     FamilyCoverageProjection,
     OrdinaryClickFamily,
     OrdinaryClickOrchestrationConfig,
+    _classify_native_result,
     _terminal_state,
     resolve_submission_candidate_handoff,
     run_ordinary_click_orchestration,
@@ -158,6 +159,63 @@ def test_ocb_s20_bounded_state_contract_and_default_off(monkeypatch):
         "incomplete",
     }
     assert OrdinaryClickOrchestrationConfig.from_environment().enabled is False
+
+
+def test_ocb_s20_reports_val_owned_cleanup_before_candidate_handoff():
+    base = {
+        "status": "completed",
+        "finding": {"type": "BOLA"},
+        "val_owned_cleanup": {
+            "verified": True,
+            "account_binding_verified": True,
+            "orphaned_owned_state_possible": False,
+        },
+    }
+    verified = _classify_native_result(OrdinaryClickFamily.A, base)
+    assert verified.cleanup is not None
+    assert verified.cleanup.status == "verified"
+    assert verified.cleanup.attention_required is False
+
+    uncertain = _classify_native_result(
+        OrdinaryClickFamily.A,
+        {
+            **base,
+            "val_owned_cleanup": {
+                "verified": False,
+                "account_binding_verified": True,
+                "orphaned_owned_state_possible": True,
+            },
+        },
+    )
+    assert uncertain.cleanup is not None
+    assert uncertain.cleanup.status == "uncertain"
+    assert uncertain.cleanup.attention_required is True
+    assert uncertain.incomplete is True
+
+
+def test_ocb_s20_completed_denial_ignores_inactive_sidecar_status():
+    result = _classify_native_result(
+        OrdinaryClickFamily.A,
+        {
+            "status": "completed",
+            "execution": {"status": "completed", "legacy_verdict": "DENIED"},
+            "finding": None,
+            "generalized_authorization_one_click": {
+                "status": "selected_execution_disabled",
+                "dispatched": False,
+            },
+            "val_owned_cleanup": {
+                "verified": True,
+                "account_binding_verified": True,
+                "orphaned_owned_state_possible": False,
+            },
+        },
+    )
+    assert result.blocked is False
+    assert result.incomplete is False
+    assert result.terminal is True
+    assert result.cleanup is not None
+    assert result.cleanup.status == "verified"
 
 
 @pytest.mark.asyncio

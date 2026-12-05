@@ -78,7 +78,7 @@ class ControlledExecutionResult:
     @property
     def finding(self) -> Any:
         """The legacy BOLA finding, if the established oracle confirmed one."""
-        return self.legacy_verdict.finding
+        return self.legacy_verdict.finding if self.status == "completed" else None
 
     def to_dict(self) -> Dict[str, Any]:
         """Return a redacted scheduler summary; semantic evidence stays on finding."""
@@ -626,14 +626,18 @@ class ControlledAuthorizationExecutor:
         proposal: AuthorizationExperimentProposal,
         source_records: Sequence[Mapping[str, Any]],
         peer_records: Sequence[Mapping[str, Any]],
+        *,
+        require_independent_witness: bool = False,
     ) -> ControlledExecutionResult:
+        if not isinstance(require_independent_witness, bool):
+            raise ControlledExecutionDenied("independent_witness_requirement_is_invalid")
         return await self._execute(
             proposal,
             source_records,
             peer_records,
             expected_actions=None,
             budget_reservation_id=None,
-            require_independent_witness=False,
+            require_independent_witness=require_independent_witness,
         )
 
     async def execute_admitted(

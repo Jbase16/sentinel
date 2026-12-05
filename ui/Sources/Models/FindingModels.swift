@@ -104,12 +104,41 @@ public struct SentinelResults: Decodable {
     public let phaseResults: [String: [JSONDict]]?
     public let evidence: [EvidenceSummary]?
     public let behavioralOneClick: BehavioralOneClickPhaseSummary?
+    public let crossPrincipalElection: CrossPrincipalElectionStatus?
     public let logs: [String]?
 
     enum CodingKeys: String, CodingKey {
         case scan, summary, findings, issues, killchain, logs, evidence
         case phaseResults = "phase_results"
         case behavioralOneClick = "behavioral_one_click"
+        case crossPrincipalElection = "cross_principal_election"
+    }
+}
+
+public struct CrossPrincipalElectionStatus: Decodable {
+    public let status: String
+    public let reason: String?
+    public let signupJobId: String?
+    public let signupAttemptId: String?
+
+    public var pendingSignupJobId: String? {
+        guard status == "blocked",
+              reason == "signup_account_verification_pending",
+              let signupJobId, !signupJobId.isEmpty else { return nil }
+        return signupJobId
+    }
+
+    public var pendingRecoveryAttemptId: String? {
+        guard status == "blocked",
+              reason == "h1_signup_attempt_recovery_required",
+              let signupAttemptId, !signupAttemptId.isEmpty else { return nil }
+        return signupAttemptId
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case status, reason
+        case signupJobId = "signup_job_id"
+        case signupAttemptId = "signup_attempt_id"
     }
 }
 
@@ -128,6 +157,7 @@ public struct BehavioralOneClickPhaseSummary: Decodable, Equatable {
     public let observationCount: Int?
     public let adaptiveExecutionStatus: String?
     public let independentProofStatus: String?
+    public let nativeArtifactLineage: NativeArtifactLineageSummary?
     public let reason: String?
 
     enum CodingKeys: String, CodingKey {
@@ -145,6 +175,313 @@ public struct BehavioralOneClickPhaseSummary: Decodable, Equatable {
         case observationCount = "observation_count"
         case adaptiveExecutionStatus = "adaptive_execution_status"
         case independentProofStatus = "independent_proof_status"
+        case nativeArtifactLineage = "native_artifact_lineage"
+    }
+}
+
+public struct NativeArtifactLineageSummary: Decodable, Equatable {
+    public let status: String
+    public let captureRef: String?
+    public let candidateCount: Int
+    public let candidates: [NativeArtifactLeadSummary]
+    public let executable: Bool
+    public let findingAuthority: Bool
+    public let promotionAuthority: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case status, executable, candidates
+        case captureRef = "capture_ref"
+        case candidateCount = "candidate_count"
+        case findingAuthority = "finding_authority"
+        case promotionAuthority = "promotion_authority"
+    }
+}
+
+public struct NativeArtifactLeadSummary: Decodable, Equatable {
+    public let candidateId: String
+    public let requiredSourceRefs: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case candidateId = "candidate_id"
+        case requiredSourceRefs = "required_source_refs"
+    }
+}
+
+/// Preserves the exact read-only URL lead while a separate guided capture runs.
+struct H1ArtifactLeadHandoff: Identifiable, Equatable {
+    let sourceScanTarget: String
+    let sourceCaptureRef: String
+    let sourceCandidateId: String
+    let requiredSourceRefs: [String]
+
+    var id: String { "\(sourceCaptureRef):\(sourceCandidateId)" }
+
+    init?(
+        lineage: NativeArtifactLineageSummary,
+        lead: NativeArtifactLeadSummary,
+        sourceScanTarget: String
+    ) {
+        let source = URLComponents(string: sourceScanTarget)
+        guard lineage.status == "analyzed",
+              let source,
+              let scheme = source.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              source.host != nil,
+              let captureRef = lineage.captureRef,
+              !captureRef.isEmpty,
+              !lineage.executable,
+              !lineage.findingAuthority,
+              !lineage.promotionAuthority,
+              lineage.candidates.contains(lead)
+        else { return nil }
+        self.sourceScanTarget = sourceScanTarget
+        self.sourceCaptureRef = captureRef
+        self.sourceCandidateId = lead.candidateId
+        self.requiredSourceRefs = lead.requiredSourceRefs ?? []
+    }
+
+    func acceptsIdentityURL(_ value: String) -> Bool {
+        guard let source = URLComponents(string: sourceScanTarget),
+              let identity = URLComponents(string: value),
+              let sourceScheme = source.scheme?.lowercased(),
+              let identityScheme = identity.scheme?.lowercased(),
+              let sourceHost = source.host?.lowercased(),
+              let identityHost = identity.host?.lowercased(),
+              sourceScheme == identityScheme,
+              sourceHost == identityHost,
+              source.port == identity.port,
+              identity.user == nil,
+              identity.password == nil
+        else { return false }
+        return true
+    }
+
+    var sourceOrigin: String? {
+        guard let source = URLComponents(string: sourceScanTarget),
+              let scheme = source.scheme?.lowercased(),
+              let host = source.host?.lowercased()
+        else { return nil }
+        var origin = URLComponents()
+        origin.scheme = scheme
+        origin.host = host
+        origin.port = source.port
+        return origin.string
+    }
+}
+
+/// Freezes nonsecret H1 request bindings after a separately reviewed profile
+/// is released. The private profile stays in the sheet's memory and is placed
+/// into the request body only when the operator starts the experiment.
+public struct H1ReviewedExperimentBinding {
+    let programHandle: String
+    let targetOrigin: String
+    let identityURL: String
+    let captureEnvelopeId: String
+    let reviewedEnvelopeId: String
+    let ownerPersonaId: String
+    let memberPersonaId: String
+    let captureRef: String
+    let candidateId: String
+    let profileRef: String
+
+    init?(
+        lead: H1ArtifactLeadHandoff,
+        programHandle: String,
+        identityURL: String,
+        captureEnvelopeId: String,
+        ownerPersonaId: String,
+        memberPersonaId: String,
+        freshCapture: H1GuidedCaptureResult,
+        reviewedProfile: H1DerivedReviewedProfile
+    ) {
+        let program = programHandle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let identity = identityURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let envelope = captureEnvelopeId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let owner = ownerPersonaId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let member = memberPersonaId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let origin = lead.sourceOrigin,
+              lead.acceptsIdentityURL(identity),
+              !program.isEmpty, !envelope.isEmpty,
+              !owner.isEmpty, !member.isEmpty, owner != member,
+              freshCapture.captureRole == H1GuidedCaptureRole.freshForExperiment.rawValue,
+              freshCapture.captureRef == reviewedProfile.captureRef,
+              freshCapture.candidateId == reviewedProfile.candidateId,
+              reviewedProfile.status == "reviewed_profile_available",
+              !reviewedProfile.reviewedProfileEnvelopeId.isEmpty,
+              !reviewedProfile.profileRef.isEmpty,
+              reviewedProfile.privateProfile != nil
+        else { return nil }
+        self.programHandle = program
+        self.targetOrigin = origin
+        self.identityURL = identity
+        self.captureEnvelopeId = envelope
+        self.reviewedEnvelopeId = reviewedProfile.reviewedProfileEnvelopeId
+        self.ownerPersonaId = owner
+        self.memberPersonaId = member
+        self.captureRef = reviewedProfile.captureRef
+        self.candidateId = reviewedProfile.candidateId
+        self.profileRef = reviewedProfile.profileRef
+    }
+
+    func requestBody(for reviewedProfile: H1DerivedReviewedProfile) -> [String: Any]? {
+        guard reviewedProfile.status == "reviewed_profile_available",
+              reviewedProfile.captureRef == captureRef,
+              reviewedProfile.candidateId == candidateId,
+              reviewedProfile.profileRef == profileRef,
+              reviewedProfile.reviewedProfileEnvelopeId == reviewedEnvelopeId,
+              let profile = reviewedProfile.privateProfile
+        else { return nil }
+        return [
+            "envelope_id": captureEnvelopeId,
+            "reviewed_profile_envelope_id": reviewedEnvelopeId,
+            "h1_program_handle": programHandle,
+            "target_origin": targetOrigin,
+            "capture_ref": captureRef,
+            "candidate_id": candidateId,
+            "owner_persona_id": ownerPersonaId,
+            "member_persona_id": memberPersonaId,
+            "identity_url": identityURL,
+            "credential_mode": "native_cookie",
+            "reviewed_profile_ref": profileRef,
+            "profile": profile,
+            "promote_confirmed_effect": true,
+        ]
+    }
+}
+
+/// The operator selects paths in the captured exchanges. The server resolves
+/// and checks every value against its private native records before proposing
+/// a profile; this JSON never grants execution authority on its own.
+enum H1ExemplarSelection {
+    static let locatorFields = [
+        "creation_marker_locator", "creation_resource_locator",
+        "producer_resource_locator", "baseline_resource_locator",
+        "producer_member_locator", "producer_recipient_locator",
+        "revoke_resource_locator", "revoke_member_locator",
+        "direct_resource_locator", "cleanup_resource_locator",
+    ]
+    static let assertionFields = [
+        "effect_pointer", "revoke_pointer", "cleanup_pointer", "denial_pointer",
+    ]
+    private static let locatorKinds: Set<String> = [
+        "request_json", "request_form", "request_path", "request_query", "response_json",
+    ]
+
+    static let template = """
+    {
+      "creation_marker_locator": {"kind":"request_json","pointer":"/replace-me"},
+      "creation_resource_locator": {"kind":"response_json","pointer":"/replace-me"},
+      "producer_resource_locator": {"kind":"request_path","pointer":"/replace-me"},
+      "baseline_resource_locator": {"kind":"response_json","pointer":"/replace-me"},
+      "producer_member_locator": {"kind":"response_json","pointer":"/replace-me"},
+      "producer_recipient_locator": {"kind":"request_json","pointer":"/replace-me"},
+      "revoke_resource_locator": {"kind":"request_path","pointer":"/replace-me"},
+      "revoke_member_locator": {"kind":"request_path","pointer":"/replace-me"},
+      "direct_resource_locator": {"kind":"request_path","pointer":"/replace-me"},
+      "cleanup_resource_locator": {"kind":"request_path","pointer":"/replace-me"},
+      "effect_pointer": "/replace-me",
+      "revoke_pointer": "/replace-me",
+      "cleanup_pointer": "/replace-me",
+      "denial_pointer": "/replace-me"
+    }
+    """
+
+    static func validatedObject(from raw: String) throws -> [String: Any] {
+        let value = try selectionObject(from: raw)
+        for field in locatorFields {
+            guard let locator = value[field] as? [String: String],
+                  Set(locator.keys) == Set(["kind", "pointer"]),
+                  let kind = locator["kind"], locatorKinds.contains(kind),
+                  let pointer = locator["pointer"], validPointer(pointer, maxLength: 1024)
+            else { throw SelectionError("\(field) needs a supported kind and an absolute pointer.") }
+        }
+        for field in assertionFields {
+            guard let pointer = value[field] as? String,
+                  validPointer(pointer, maxLength: 256)
+            else { throw SelectionError("\(field) needs an absolute response JSON pointer.") }
+        }
+        return value
+    }
+
+    static func applying(
+        _ candidate: H1DerivedLocatorSuggestionCandidate,
+        to field: String,
+        in raw: String
+    ) throws -> String {
+        var selection = try selectionObject(from: raw)
+        guard !candidate.evidenceSourceRefs.isEmpty,
+              candidate.evidenceSourceRefs.allSatisfy({ $0.hasPrefix("source_ref:") })
+        else { throw SelectionError("Suggested path has no bound source evidence.") }
+        if locatorFields.contains(field) {
+            guard let kind = candidate.kind, locatorKinds.contains(kind),
+                  validPointer(candidate.pointer, maxLength: 1024)
+            else { throw SelectionError("Suggested locator is invalid for \(field).") }
+            selection[field] = ["kind": kind, "pointer": candidate.pointer]
+        } else if assertionFields.contains(field) {
+            guard candidate.kind == nil,
+                  validPointer(candidate.pointer, maxLength: 256)
+            else { throw SelectionError("Suggested response pointer is invalid for \(field).") }
+            selection[field] = candidate.pointer
+        } else {
+            throw SelectionError("Suggestion field is not part of this selection.")
+        }
+        let data = try JSONSerialization.data(
+            withJSONObject: selection, options: [.prettyPrinted, .sortedKeys]
+        )
+        guard let updated = String(data: data, encoding: .utf8) else {
+            throw SelectionError("Could not render the updated selection.")
+        }
+        return updated
+    }
+
+    private static func selectionObject(from raw: String) throws -> [String: Any] {
+        guard let data = raw.data(using: .utf8),
+              let value = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { throw SelectionError("Enter a JSON object with the 14 selection fields.") }
+        guard Set(value.keys) == Set(locatorFields + assertionFields) else {
+            throw SelectionError("Selection must contain exactly the 10 locator and 4 assertion fields shown in the template.")
+        }
+        return value
+    }
+
+    private static func validPointer(_ pointer: String, maxLength: Int) -> Bool {
+        pointer.hasPrefix("/") && pointer.count <= maxLength
+            && !pointer.contains("replace-me")
+            && !pointer.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 })
+    }
+
+    private struct SelectionError: LocalizedError {
+        let message: String
+        init(_ message: String) { self.message = message }
+        var errorDescription: String? { message }
+    }
+}
+
+extension H1DerivedLocatorSuggestions {
+    func isBound(to sessionRef: String, freshCaptureRef: String, freshCandidateId: String) -> Bool {
+        guard schemaVersion == 1, status == "review_required",
+              self.sessionRef == sessionRef,
+              self.freshCaptureRef == freshCaptureRef,
+              self.freshCandidateId == freshCandidateId,
+              !targetTrafficSent, !executable, !findingAuthority, !promotionAuthority,
+              Set(fields.keys) == Set(H1ExemplarSelection.locatorFields + H1ExemplarSelection.assertionFields)
+        else { return false }
+        return fields.allSatisfy { entry in
+            let name = entry.key
+            let field = entry.value
+            let expectedStatus = field.candidateCount == 0 ? "missing"
+                : field.candidateCount == 1 ? "unique" : "ambiguous"
+            guard field.status == expectedStatus,
+                  field.candidateCount >= field.candidates.count,
+                  (field.candidateCount == 0) == field.candidates.isEmpty
+            else { return false }
+            return field.candidates.allSatisfy { candidate in
+                let locator = H1ExemplarSelection.locatorFields.contains(name)
+                return candidate.pointer.hasPrefix("/")
+                    && (locator ? candidate.kind != nil : candidate.kind == nil)
+                    && !candidate.evidenceSourceRefs.isEmpty
+            }
+        }
     }
 }
 
@@ -347,6 +684,7 @@ public struct ScanStateDTO: Decodable {
     public let error: String?
     public let sessionId: String?
     public let behavioralOneClick: BehavioralOneClickPhaseSummary?
+    public let crossPrincipalElection: CrossPrincipalElectionStatus?
 
     enum CodingKeys: String, CodingKey {
         case target, modules, status, error
@@ -355,6 +693,7 @@ public struct ScanStateDTO: Decodable {
         case durationMs = "duration_ms"
         case sessionId = "session_id"
         case behavioralOneClick = "behavioral_one_click"
+        case crossPrincipalElection = "cross_principal_election"
     }
 }
 

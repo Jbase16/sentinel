@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
+import os
 import stat
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +17,275 @@ from core.server.routers import driver
 
 SOURCE_PERSONA_ID = "a" * 32
 PEER_PERSONA_ID = "b" * 32
+
+
+def test_h1_owned_peer_url_accepts_one_signed_workspace_id_difference():
+    owner = "https://owned.example.test/workplace/11111111111111111111/getting-started"
+    peer = "https://owned.example.test/workplace/22222222222222222222/getting-started"
+    assert driver.validate_h1_owned_peer_url(owner, peer) == peer
+    with pytest.raises(ValueError, match="object identifier"):
+        driver.validate_retained_peer_url(owner, peer)
+
+
+@pytest.mark.parametrize("peer", [
+    "https://other.example.test/workplace/22222222222222222222/getting-started",
+    "https://owned.example.test/workplace/22222222222222222222/getting-started?x=1",
+    "https://owned.example.test/workplace/22222222222222222222/settings",
+    "https://owned.example.test/other/22222222222222222222/getting-started",
+    "https://owned.example.test/workplace/11111111111111111111/getting-started",
+])
+def test_h1_owned_peer_url_rejects_unmatched_route(peer):
+    owner = "https://owned.example.test/workplace/11111111111111111111/getting-started"
+    with pytest.raises(ValueError, match="H1 owned peer URL"):
+        driver.validate_h1_owned_peer_url(owner, peer)
+
+
+@pytest.mark.asyncio
+async def test_expected_native_sessions_precheck_both_before_navigation(monkeypatch):
+    calls = []
+
+    async def windows(_personas):
+        return None
+
+    async def binding(persona_id):
+        calls.append(("binding", persona_id))
+        session_id = "source-session" if persona_id == SOURCE_PERSONA_ID else "moved-peer"
+        return driver.PersonaSessionBinding(
+            persona_id, session_id, "https://owned.example.test/app",
+        )
+
+    async def forbidden_begin(**_kwargs):
+        pytest.fail("moved peer session must not navigate either window")
+
+    monkeypatch.setattr(driver, "validate_persona_windows", windows)
+    monkeypatch.setattr(driver, "persona_session_binding", binding)
+    monkeypatch.setattr(driver, "_begin_owned_capture", forbidden_begin)
+    with pytest.raises(driver.PersonaWindowUnavailable, match="before capture"):
+        await driver.capture_persona_pair(
+            target_url="https://owned.example.test/app",
+            source_persona_id=SOURCE_PERSONA_ID,
+            peer_persona_id=PEER_PERSONA_ID,
+            prefer_target_url=True,
+            bind_native_sessions=True,
+            allow_websockets=False,
+            expected_native_session_ids={
+                SOURCE_PERSONA_ID: "source-session",
+                PEER_PERSONA_ID: "peer-session",
+            },
+        )
+    assert calls == [
+        ("binding", SOURCE_PERSONA_ID), ("binding", PEER_PERSONA_ID),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_expected_peer_session_rechecked_after_source_capture(monkeypatch):
+    owner_url = "https://owned.example.test/workplace/11111111111111111111/getting-started"
+    peer_url = "https://owned.example.test/workplace/22222222222222222222/getting-started"
+    sessions = {SOURCE_PERSONA_ID: "source-session", PEER_PERSONA_ID: "peer-session"}
+    begin_calls = []
+
+    async def windows(_personas):
+        return None
+
+    async def binding(persona_id):
+        return driver.PersonaSessionBinding(
+            persona_id, sessions[persona_id],
+            owner_url if persona_id == SOURCE_PERSONA_ID else peer_url,
+        )
+
+    async def current_url(persona_id):
+        return owner_url if persona_id == SOURCE_PERSONA_ID else peer_url
+
+    async def begin(*, persona_id, **_kwargs):
+        begin_calls.append(persona_id)
+        return "/tmp/synthetic-capture.jsonl"
+
+    async def finish(**_kwargs):
+        sessions[PEER_PERSONA_ID] = "moved-peer"
+        return {"bytes": 0, "limit_reached": False}
+
+    async def no_wait():
+        return None
+
+    async def no_controls(_persona_id):
+        return ()
+
+    monkeypatch.setattr(driver, "validate_persona_windows", windows)
+    monkeypatch.setattr(driver, "persona_session_binding", binding)
+    monkeypatch.setattr(driver, "_persona_current_url", current_url)
+    monkeypatch.setattr(driver, "_begin_owned_capture", begin)
+    monkeypatch.setattr(driver, "_finish_owned_capture", finish)
+    monkeypatch.setattr(driver, "_wait_for_capture_quiescence", no_wait)
+    monkeypatch.setattr(driver, "_load_capture_records", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(driver, "_persona_interaction_controls", no_controls)
+    with pytest.raises(driver.PersonaWindowUnavailable, match="before capture"):
+        await driver.capture_persona_pair(
+            target_url=owner_url,
+            source_persona_id=SOURCE_PERSONA_ID,
+            peer_persona_id=PEER_PERSONA_ID,
+            prefer_target_url=True,
+            retained_peer_url=peer_url,
+            h1_owned_peer_url=True,
+            bind_native_sessions=True,
+            allow_websockets=False,
+            expected_native_session_ids={
+                SOURCE_PERSONA_ID: "source-session",
+                PEER_PERSONA_ID: "peer-session",
+            },
+        )
+    assert begin_calls == [SOURCE_PERSONA_ID]
+
+
+@pytest.mark.asyncio
+async def test_persona_session_binding_reads_exact_registered_native_window(monkeypatch):
+    calls = []
+
+    async def validate(personas):
+        calls.append(("validate", tuple(personas)))
+
+    async def send_command(payload, *, timeout):
+        calls.append((payload["command"], payload["args"], timeout))
+        return {
+            "persona_id": SOURCE_PERSONA_ID,
+            "session_id": "native-session-1",
+            "current_url": "https://owned.example.test/app?private=1",
+        }
+
+    monkeypatch.setattr(driver, "validate_persona_windows", validate)
+    monkeypatch.setattr(driver.node_manager, "send_command", send_command)
+
+    binding = await driver.persona_session_binding(SOURCE_PERSONA_ID)
+
+    assert binding.persona_id == SOURCE_PERSONA_ID
+    assert binding.session_id == "native-session-1"
+    assert binding.current_url == "https://owned.example.test/app?private=1"
+    assert calls == [
+        ("validate", (SOURCE_PERSONA_ID,)),
+        ("persona_session_binding", {"persona": SOURCE_PERSONA_ID}, 5.0),
+    ]
+    assert "native-session-1" not in repr(binding)
+    assert "private=1" not in repr(binding)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result", [
+    None,
+    {},
+    {"persona_id": PEER_PERSONA_ID, "session_id": "native-session-1",
+     "current_url": "https://owned.example.test/app"},
+    {"persona_id": SOURCE_PERSONA_ID, "session_id": "",
+     "current_url": "https://owned.example.test/app"},
+    {"persona_id": SOURCE_PERSONA_ID, "session_id": "native-session-1",
+     "current_url": "file:///tmp/private"},
+    {"persona_id": SOURCE_PERSONA_ID, "session_id": "native-session-1",
+     "current_url": "https://owned.example.test/app", "extra": "unexpected"},
+])
+async def test_persona_session_binding_rejects_invalid_native_attestation(
+    monkeypatch, result
+):
+    async def validate(_personas):
+        return None
+
+    async def send_command(_payload, *, timeout):
+        assert timeout == 5.0
+        return result
+
+    monkeypatch.setattr(driver, "validate_persona_windows", validate)
+    monkeypatch.setattr(driver.node_manager, "send_command", send_command)
+
+    with pytest.raises(driver.PersonaWindowUnavailable, match="binding invalid"):
+        await driver.persona_session_binding(SOURCE_PERSONA_ID)
+
+
+@pytest.mark.asyncio
+async def test_persona_session_binding_invalid_persona_precedes_native_command(monkeypatch):
+    async def forbidden(_payload, *, timeout):
+        pytest.fail("invalid persona must not send a native command")
+
+    monkeypatch.setattr(driver.node_manager, "send_command", forbidden)
+
+    with pytest.raises(ValueError, match="persona_id"):
+        await driver.persona_session_binding("not-a-persona")
+
+
+@pytest.mark.asyncio
+async def test_close_pending_persona_window_requires_exact_native_attestation(monkeypatch):
+    calls = []
+
+    async def ready():
+        calls.append("ready")
+
+    async def send_command(payload, *, timeout):
+        calls.append((payload, timeout))
+        return {
+            "pending_window_id": SOURCE_PERSONA_ID,
+            "session_id": "native-session-1", "closed": True,
+        }
+
+    monkeypatch.setattr(driver, "_wait_for_node", ready)
+    monkeypatch.setattr(driver.node_manager, "send_command", send_command)
+    await driver.close_pending_persona_window(
+        SOURCE_PERSONA_ID, "native-session-1",
+    )
+    assert calls[0] == "ready"
+    payload, timeout = calls[1]
+    assert payload["command"] == "close_pending_window"
+    assert payload["session_id"] == "native-session-1"
+    assert payload["args"] == {
+        "pending_window_id": SOURCE_PERSONA_ID,
+        "session_id": "native-session-1",
+    }
+    assert timeout == 5.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result", [
+    None,
+    {"pending_window_id": PEER_PERSONA_ID,
+     "session_id": "native-session-1", "closed": True},
+    {"pending_window_id": SOURCE_PERSONA_ID,
+     "session_id": "other-session", "closed": True},
+    {"pending_window_id": SOURCE_PERSONA_ID,
+     "session_id": "native-session-1", "closed": False},
+    {"pending_window_id": SOURCE_PERSONA_ID,
+     "session_id": "native-session-1", "closed": 1},
+    {"pending_window_id": SOURCE_PERSONA_ID,
+     "session_id": "native-session-1", "closed": True, "extra": 1},
+])
+async def test_close_pending_persona_window_rejects_wrong_attestation(
+    monkeypatch, result,
+):
+    async def ready():
+        return None
+
+    async def send_command(_payload, *, timeout):
+        assert timeout == 5.0
+        return result
+
+    monkeypatch.setattr(driver, "_wait_for_node", ready)
+    monkeypatch.setattr(driver.node_manager, "send_command", send_command)
+    with pytest.raises(driver.PersonaWindowUnavailable, match="attestation invalid"):
+        await driver.close_pending_persona_window(
+            SOURCE_PERSONA_ID, "native-session-1",
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending_id,session_id", [
+    ("not-a-pending-id", "native-session-1"),
+    (SOURCE_PERSONA_ID, ""),
+    (SOURCE_PERSONA_ID, "native\nsession"),
+])
+async def test_close_pending_persona_window_rejects_invalid_binding_before_bridge(
+    monkeypatch, pending_id, session_id,
+):
+    async def forbidden():
+        pytest.fail("invalid binding must not contact the native bridge")
+
+    monkeypatch.setattr(driver, "_wait_for_node", forbidden)
+    with pytest.raises(ValueError):
+        await driver.close_pending_persona_window(pending_id, session_id)
 
 
 @pytest.mark.asyncio
@@ -628,6 +899,69 @@ async def test_persona_capture_routes_commands_without_launching_generic_window(
     assert driver.ACTIVE_CAPTURE_PATH is None
     assert driver.ACTIVE_CAPTURE_PERSONA_ID is None
     assert driver.ACTIVE_CAPTURE_SESSION_ID is None
+    assert path.exists()  # Manual captures remain available to the operator.
+
+
+@pytest.mark.asyncio
+async def test_startup_removes_only_orphaned_automated_raw_captures(
+    monkeypatch, tmp_path,
+):
+    capture_store = tmp_path / "captures"
+    capture_store.mkdir(mode=0o700)
+    monkeypatch.setenv("SENTINELFORGE_CAPTURE_STORE", str(capture_store))
+    dead_pid = 987654321
+    live_pid = os.getpid()
+    monkeypatch.setattr(driver, "_process_is_alive", lambda pid: pid == live_pid)
+    automated = [
+        capture_store / f"capture-{kind}-{dead_pid}-{'a' * 16}-{'b' * 32}.jsonl"
+        for kind in ("pair", "single")
+    ]
+    live = capture_store / f"capture-pair-{live_pid}-{'a' * 16}-{'d' * 32}.jsonl"
+    manual = capture_store / f"capture-{'a' * 16}-{'c' * 32}.jsonl"
+    unrelated = capture_store / "notes.jsonl"
+    for path in (*automated, live, manual, unrelated):
+        path.write_text("private response")
+        path.chmod(0o600)
+
+    async with driver._driver_lifespan(driver.router):
+        pass
+
+    assert all(not path.exists() for path in automated)
+    assert live.read_text() == "private response"
+    assert manual.read_text() == "private response"
+    assert unrelated.read_text() == "private response"
+
+
+def test_orphan_sweep_refuses_symlink_without_touching_its_target(
+    monkeypatch, tmp_path,
+):
+    capture_store = tmp_path / "captures"
+    capture_store.mkdir(mode=0o700)
+    monkeypatch.setenv("SENTINELFORGE_CAPTURE_STORE", str(capture_store))
+    monkeypatch.setattr(driver, "_process_is_alive", lambda _pid: False)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("preserve")
+    linked = capture_store / f"capture-pair-987654321-{'a' * 16}-{'b' * 32}.jsonl"
+    linked.symlink_to(outside)
+
+    with pytest.raises(RuntimeError, match="automated capture cleanup failed"):
+        driver._sweep_orphaned_automated_captures()
+
+    assert linked.is_symlink()
+    assert outside.read_text() == "preserve"
+
+
+def test_cleanup_preserves_capture_failure_when_unlink_also_fails(monkeypatch):
+    def fail_cleanup(_paths):
+        raise RuntimeError("unlink failed")
+
+    monkeypatch.setattr(driver, "_remove_automated_capture_files", fail_cleanup)
+    with pytest.raises(ValueError, match="capture failed") as error:
+        try:
+            raise ValueError("capture failed")
+        finally:
+            driver._cleanup_automated_capture_files(("capture.jsonl",))
+    assert "automated raw capture cleanup also failed" in error.value.__notes__
 
 
 @pytest.mark.asyncio
@@ -679,6 +1013,31 @@ async def test_failed_navigation_stops_installed_capture_hook(monkeypatch, tmp_p
     assert commands == ["start_network_capture", "navigate", "stop_network_capture"]
     assert driver.ACTIVE_CAPTURE_PATH is None
     assert driver.ACTIVE_CAPTURE_PERSONA_ID is None
+    assert not list(capture_store.glob("*.jsonl"))
+
+
+@pytest.mark.asyncio
+async def test_cancelled_automated_capture_start_removes_raw_file(monkeypatch, tmp_path):
+    commands = []
+
+    async def send_command(payload, timeout=30.0):
+        commands.append(payload["command"])
+        if payload["command"] == "navigate":
+            raise asyncio.CancelledError()
+        return "ok"
+
+    monkeypatch.setattr(driver.node_manager, "send_command", send_command)
+    capture_store = tmp_path / "captures"
+    monkeypatch.setenv("SENTINELFORGE_CAPTURE_STORE", str(capture_store))
+
+    with pytest.raises(asyncio.CancelledError):
+        await driver.capture_persona_once(
+            target_url="https://api.example.test/app",
+            persona_id=SOURCE_PERSONA_ID,
+        )
+
+    assert "stop_network_capture" in commands
+    assert driver.ACTIVE_CAPTURE_OWNER_ID is None
     assert not list(capture_store.glob("*.jsonl"))
 
 
@@ -747,13 +1106,27 @@ def test_capture_url_rejects_ambiguous_or_credentialed_authorities(url):
 
 @pytest.mark.asyncio
 async def test_paired_capture_is_sequential_persona_isolated_and_exclusive(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, switch_session=False, allow_websockets=True,
 ):
     calls = []
+    session_reads = {SOURCE_PERSONA_ID: 0, PEER_PERSONA_ID: 0}
 
     async def send_command(payload, timeout=30.0):
         calls.append((payload, timeout))
         command = payload["command"]
+        if command == "persona_session_binding":
+            persona_id = payload["args"]["persona"]
+            session_reads[persona_id] += 1
+            return {
+                "persona_id": persona_id,
+                "session_id": (
+                    f"changed-{persona_id}"
+                    if switch_session and persona_id == SOURCE_PERSONA_ID
+                    and session_reads[persona_id] == 2
+                    else f"native-{persona_id}"
+                ),
+                "current_url": "https://api.example.test/app",
+            }
         if command == "navigate":
             persona_id = payload["args"]["persona"]
             driver._handle_node_event(
@@ -809,24 +1182,42 @@ async def test_paired_capture_is_sequential_persona_isolated_and_exclusive(
     capture_store = tmp_path / "captures"
     monkeypatch.setenv("SENTINELFORGE_CAPTURE_STORE", str(capture_store))
 
-    source, peer, script_urls = await driver.capture_persona_pair(
-        target_url="https://api.example.test/app",
-        source_persona_id=SOURCE_PERSONA_ID,
-        peer_persona_id=PEER_PERSONA_ID,
-    )
+    async def capture_pair():
+        return await driver.capture_persona_pair(
+            target_url="https://api.example.test/app",
+            source_persona_id=SOURCE_PERSONA_ID,
+            peer_persona_id=PEER_PERSONA_ID,
+            bind_native_sessions=True,
+            allow_websockets=allow_websockets,
+        )
+
+    if switch_session:
+        with pytest.raises(driver.PersonaWindowUnavailable, match="changed during capture"):
+            await capture_pair()
+        assert not any(item[0]["command"] == "script_resource_urls" for item in calls)
+        return
+    source, peer, script_urls = await capture_pair()
 
     assert [payload["command"] for payload, _ in calls] == [
         "validate_persona_windows",
         "current_url",
         "current_url",
+        "validate_persona_windows",
+        "persona_session_binding",
         "start_network_capture",
         "navigate",
         "stop_network_capture",
+        "validate_persona_windows",
+        "persona_session_binding",
         "interaction_controls",
         "current_url",
+        "validate_persona_windows",
+        "persona_session_binding",
         "start_network_capture",
         "navigate",
         "stop_network_capture",
+        "validate_persona_windows",
+        "persona_session_binding",
         "interaction_controls",
         "current_url",
         "script_resource_urls",
@@ -837,8 +1228,15 @@ async def test_paired_capture_is_sequential_persona_isolated_and_exclusive(
         if payload["command"] == "start_network_capture"
     ]
     assert len(capture_sessions) == len(set(capture_sessions)) == 2
+    assert all(
+        payload["args"]["allow_websockets"] is allow_websockets
+        for payload, _ in calls
+        if payload["command"] == "start_network_capture"
+    )
     assert source.persona_id == SOURCE_PERSONA_ID
     assert peer.persona_id == PEER_PERSONA_ID
+    assert source.session_id == f"native-{SOURCE_PERSONA_ID}"
+    assert peer.session_id == f"native-{PEER_PERSONA_ID}"
     assert source.records[0]["persona_id"] == SOURCE_PERSONA_ID
     assert peer.records[0]["persona_id"] == PEER_PERSONA_ID
     assert PEER_PERSONA_ID not in source.records[0]["response_body"]
@@ -851,10 +1249,342 @@ async def test_paired_capture_is_sequential_persona_isolated_and_exclusive(
     assert source.page_url == peer.page_url == "https://api.example.test/app"
     assert "text" not in source.controls[0]
     assert "value" not in source.controls[0]
-    assert stat.S_IMODE(Path(source.path).stat().st_mode) == 0o600
-    assert stat.S_IMODE(Path(peer.path).stat().st_mode) == 0o600
+    assert not Path(source.path).exists()
+    assert not Path(peer.path).exists()
+    assert not list(capture_store.glob("*.jsonl"))
     assert script_urls == ("https://api.example.test/assets/app.js",)
     assert driver.ACTIVE_CAPTURE_OWNER_ID is None
+
+
+@pytest.mark.asyncio
+async def test_paired_capture_rejects_window_session_change(monkeypatch, tmp_path):
+    await test_paired_capture_is_sequential_persona_isolated_and_exclusive(
+        monkeypatch, tmp_path, switch_session=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_single_persona_capture_removes_raw_file_after_loading(
+    monkeypatch, tmp_path,
+):
+    async def send_command(payload, timeout=30.0):
+        command = payload["command"]
+        if command == "navigate":
+            driver._handle_node_event("recorded_action", {
+                "event": "recorded_action",
+                "action": {
+                    "action": "network_capture",
+                    "persona_id": SOURCE_PERSONA_ID,
+                    "capture_session": driver.ACTIVE_CAPTURE_SESSION_ID,
+                    "type": "navigation",
+                    "url": payload["args"]["url"],
+                    "response_status": 200,
+                    "response_body": "private body",
+                },
+            })
+        if command == "current_url":
+            return "https://api.example.test/app"
+        if command == "interaction_controls":
+            return []
+        return "ok"
+
+    monkeypatch.setattr(driver.node_manager, "send_command", send_command)
+    monkeypatch.setattr(driver, "_CAPTURE_MIN_SETTLE_SECONDS", 0.0)
+    monkeypatch.setattr(driver, "_CAPTURE_QUIET_SECONDS", 0.0)
+    monkeypatch.setattr(driver, "_CAPTURE_MAX_SETTLE_SECONDS", 0.2)
+    capture_store = tmp_path / "captures"
+    monkeypatch.setenv("SENTINELFORGE_CAPTURE_STORE", str(capture_store))
+
+    artifact = await driver.capture_persona_once(
+        target_url="https://api.example.test/app",
+        persona_id=SOURCE_PERSONA_ID,
+    )
+
+    assert artifact.records[0]["response_body"] == "private body"
+    assert not Path(artifact.path).exists()
+    assert not list(capture_store.glob("*.jsonl"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_changed", [False, True])
+async def test_single_persona_capture_binds_native_session(
+    monkeypatch, tmp_path, session_changed,
+):
+    current_url = "https://api.example.test/app"
+    calls = 0
+
+    async def session_binding(persona_id):
+        nonlocal calls
+        assert persona_id == SOURCE_PERSONA_ID
+        calls += 1
+        return driver.PersonaSessionBinding(
+            persona_id=persona_id,
+            session_id=("changed" if session_changed and calls == 2 else "original"),
+            current_url=current_url,
+        )
+
+    async def send_command(payload, timeout=30.0):
+        command = payload["command"]
+        if command == "navigate":
+            driver._handle_node_event("recorded_action", {
+                "event": "recorded_action", "action": {
+                    "action": "network_capture",
+                    "persona_id": SOURCE_PERSONA_ID,
+                    "capture_session": driver.ACTIVE_CAPTURE_SESSION_ID,
+                    "type": "navigation", "url": current_url,
+                    "response_status": 200, "response_body": "private body",
+                },
+            })
+        if command == "current_url":
+            return current_url
+        if command == "interaction_controls":
+            return []
+        return "ok"
+
+    monkeypatch.setattr(driver.node_manager, "send_command", send_command)
+    monkeypatch.setattr(driver, "persona_session_binding", session_binding)
+    monkeypatch.setattr(driver, "_CAPTURE_MIN_SETTLE_SECONDS", 0.0)
+    monkeypatch.setattr(driver, "_CAPTURE_QUIET_SECONDS", 0.0)
+    monkeypatch.setattr(driver, "_CAPTURE_MAX_SETTLE_SECONDS", 0.2)
+    capture_store = tmp_path / "captures"
+    monkeypatch.setenv("SENTINELFORGE_CAPTURE_STORE", str(capture_store))
+
+    async def run_capture():
+        return await driver.capture_persona_once(
+            target_url=current_url,
+            persona_id=SOURCE_PERSONA_ID,
+            bind_native_sessions=True,
+        )
+
+    if session_changed:
+        with pytest.raises(
+            driver.PersonaWindowUnavailable,
+            match="native session changed during capture",
+        ):
+            await run_capture()
+    else:
+        artifact = await run_capture()
+        assert artifact.session_id == "original"
+        assert artifact.records[0]["response_body"] == "private body"
+    assert calls == 2
+    assert driver.ACTIVE_CAPTURE_OWNER_ID is None
+    assert not list(capture_store.glob("*.jsonl"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        (None, None),
+        ("session", "native session changed during observation"),
+        ("page_origin", "observation left target origin"),
+        ("record_origin", "recorded off-origin traffic"),
+        ("limit", "reached capture limit"),
+    ],
+)
+async def test_persona_observation_uses_existing_window_without_navigation(
+    monkeypatch, tmp_path, change, expected,
+):
+    target_url = "https://api.example.test/app"
+    commands = []
+    bindings = 0
+    capture_store = tmp_path / "captures"
+    monkeypatch.setenv("SENTINELFORGE_CAPTURE_STORE", str(capture_store))
+
+    async def session_binding(persona_id):
+        nonlocal bindings
+        assert persona_id == SOURCE_PERSONA_ID
+        bindings += 1
+        return driver.PersonaSessionBinding(
+            persona_id=persona_id,
+            session_id=("changed" if change == "session" and bindings == 2 else "original"),
+            current_url=(
+                "https://elsewhere.example.test/app"
+                if change == "page_origin" and bindings == 2 else target_url
+            ),
+        )
+
+    async def send_command(payload, timeout=30.0):
+        commands.append(payload["command"])
+        return "ok"
+
+    def started():
+        assert commands == ["start_network_capture"]
+        driver._handle_node_event("recorded_action", {
+            "event": "recorded_action", "action": {
+                "action": "network_capture",
+                "persona_id": SOURCE_PERSONA_ID,
+                "capture_session": driver.ACTIVE_CAPTURE_SESSION_ID,
+                "type": "fetch", "method": "GET",
+                "url": (
+                    "https://elsewhere.example.test/private"
+                    if change == "record_origin"
+                    else "https://api.example.test/private"
+                ),
+                "response_status": 200, "response_body": "private observation",
+            },
+        })
+        if change == "limit":
+            driver.ACTIVE_CAPTURE_LIMIT_REACHED = True
+
+    monkeypatch.setattr(driver, "persona_session_binding", session_binding)
+    monkeypatch.setattr(driver.node_manager, "send_command", send_command)
+    if expected is not None:
+        with pytest.raises((RuntimeError, driver.PersonaWindowUnavailable), match=expected):
+            await driver.capture_persona_observation(
+                target_url=target_url, persona_id=SOURCE_PERSONA_ID,
+                dwell_seconds=0.1, on_started=started,
+            )
+    else:
+        artifact = await driver.capture_persona_observation(
+            target_url=target_url, persona_id=SOURCE_PERSONA_ID,
+            dwell_seconds=0.1, on_started=started,
+        )
+        assert artifact.session_id == "original"
+        assert artifact.page_url == target_url
+        assert artifact.records[0]["response_body"] == "private observation"
+        assert artifact.limit_reached is False
+    assert bindings == 2
+    assert commands == ["start_network_capture", "stop_network_capture"]
+    assert driver.ACTIVE_CAPTURE_OWNER_ID is None
+    assert driver.ACTIVE_CAPTURE_PATH is None
+    assert not list(capture_store.glob("*.jsonl"))
+
+
+@pytest.mark.asyncio
+async def test_persona_observation_refuses_invalid_dwell_before_native_capture(
+    monkeypatch, tmp_path,
+):
+    async def forbidden(*_args, **_kwargs):
+        pytest.fail("invalid observation must not use the native node")
+
+    monkeypatch.setattr(driver.node_manager, "send_command", forbidden)
+    capture_store = tmp_path / "captures"
+    monkeypatch.setenv("SENTINELFORGE_CAPTURE_STORE", str(capture_store))
+    for dwell in (0.0, 30.1, float("nan"), True):
+        with pytest.raises(ValueError, match="observation dwell"):
+            await driver.capture_persona_observation(
+                target_url="https://api.example.test/app",
+                persona_id=SOURCE_PERSONA_ID, dwell_seconds=dwell,
+            )
+    assert not capture_store.exists()
+
+
+@pytest.mark.asyncio
+async def test_persona_observation_refuses_off_origin_window_before_capture(
+    monkeypatch, tmp_path,
+):
+    async def session_binding(persona_id):
+        return driver.PersonaSessionBinding(
+            persona_id=persona_id,
+            session_id="native-session",
+            current_url="https://elsewhere.example.test/app",
+        )
+
+    async def forbidden(*_args, **_kwargs):
+        pytest.fail("off-origin observation must not start native capture")
+
+    monkeypatch.setattr(driver, "persona_session_binding", session_binding)
+    monkeypatch.setattr(driver.node_manager, "send_command", forbidden)
+    capture_store = tmp_path / "captures"
+    monkeypatch.setenv("SENTINELFORGE_CAPTURE_STORE", str(capture_store))
+
+    with pytest.raises(driver.PersonaWindowUnavailable, match="left target origin"):
+        await driver.capture_persona_observation(
+            target_url="https://api.example.test/app",
+            persona_id=SOURCE_PERSONA_ID, dwell_seconds=0.1,
+        )
+
+    assert driver.ACTIVE_CAPTURE_OWNER_ID is None
+    assert not capture_store.exists()
+
+
+@pytest.mark.asyncio
+async def test_persona_observation_callback_failure_stops_hook_and_removes_file(
+    monkeypatch, tmp_path,
+):
+    commands = []
+
+    async def session_binding(persona_id):
+        return driver.PersonaSessionBinding(
+            persona_id=persona_id,
+            session_id="native-session",
+            current_url="https://api.example.test/app",
+        )
+
+    async def send_command(payload, timeout=30.0):
+        commands.append(payload["command"])
+        return "ok"
+
+    def started():
+        assert commands == ["start_network_capture"]
+        raise RuntimeError("operator status failed")
+
+    monkeypatch.setattr(driver, "persona_session_binding", session_binding)
+    monkeypatch.setattr(driver.node_manager, "send_command", send_command)
+    capture_store = tmp_path / "captures"
+    monkeypatch.setenv("SENTINELFORGE_CAPTURE_STORE", str(capture_store))
+
+    with pytest.raises(RuntimeError, match="operator status failed"):
+        await driver.capture_persona_observation(
+            target_url="https://api.example.test/app",
+            persona_id=SOURCE_PERSONA_ID, dwell_seconds=0.1,
+            on_started=started,
+        )
+
+    assert commands == ["start_network_capture", "stop_network_capture"]
+    assert driver.ACTIVE_CAPTURE_OWNER_ID is None
+    assert driver.ACTIVE_CAPTURE_PATH is None
+    assert not list(capture_store.glob("*.jsonl"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("record_url", [None, 42, "https://api.example.test:bad/app"])
+async def test_persona_observation_refuses_malformed_record_url_and_cleans_up(
+    monkeypatch, tmp_path, record_url,
+):
+    commands = []
+
+    async def session_binding(persona_id):
+        return driver.PersonaSessionBinding(
+            persona_id=persona_id,
+            session_id="native-session",
+            current_url="https://api.example.test/app",
+        )
+
+    async def send_command(payload, timeout=30.0):
+        commands.append(payload["command"])
+        return "ok"
+
+    monkeypatch.setattr(driver, "persona_session_binding", session_binding)
+    monkeypatch.setattr(driver.node_manager, "send_command", send_command)
+    monkeypatch.setattr(
+        driver, "_load_capture_records",
+        lambda _path, *, persona_id: ({"persona_id": persona_id, "url": record_url},),
+    )
+    capture_store = tmp_path / "captures"
+    monkeypatch.setenv("SENTINELFORGE_CAPTURE_STORE", str(capture_store))
+
+    with pytest.raises(RuntimeError, match="recorded off-origin traffic"):
+        await driver.capture_persona_observation(
+            target_url="https://api.example.test/app",
+            persona_id=SOURCE_PERSONA_ID, dwell_seconds=0.1,
+        )
+
+    assert commands == ["start_network_capture", "stop_network_capture"]
+    assert driver.ACTIVE_CAPTURE_OWNER_ID is None
+    assert driver.ACTIVE_CAPTURE_PATH is None
+    assert not list(capture_store.glob("*.jsonl"))
+
+
+def test_paired_capture_can_disable_websockets_before_each_navigation(
+    monkeypatch, tmp_path
+):
+    asyncio.run(
+        test_paired_capture_is_sequential_persona_isolated_and_exclusive(
+            monkeypatch, tmp_path, allow_websockets=False,
+        )
+    )
 
 
 def test_paired_capture_preserves_only_a_shared_target_origin_page():
@@ -938,6 +1668,7 @@ async def test_retained_peer_url_change_after_source_capture_blocks_peer_navigat
     changed_peer_url = "https://api.example.test/api/documents/doc-bob-0002"
     current = {SOURCE_PERSONA_ID: source_url, PEER_PERSONA_ID: peer_url}
     navigated = []
+    completed_artifacts = []
 
     async def send_command(payload, timeout=30.0):
         command = payload["command"]
@@ -978,11 +1709,16 @@ async def test_retained_peer_url_change_after_source_capture_blocks_peer_navigat
             prefer_target_url=True,
             retained_peer_url=peer_url,
             lab_correlation_id="lab:" + "a" * 32,
+            on_artifact=completed_artifacts.append,
         )
 
     assert navigated == [SOURCE_PERSONA_ID]
+    assert [artifact.persona_id for artifact in completed_artifacts] == [
+        SOURCE_PERSONA_ID
+    ]
     assert driver.ACTIVE_CAPTURE_OWNER_ID is None
     assert driver.ACTIVE_CAPTURE_PATH is None
+    assert not list((tmp_path / "captures").glob("*.jsonl"))
 
 
 @pytest.mark.asyncio

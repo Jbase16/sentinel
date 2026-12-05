@@ -32,6 +32,59 @@ final class CriticalPathTests: XCTestCase {
             SentinelAPIClient.parseAPIError(data: timeoutData, response: response),
             .scanTimeout(duration: 120)
         )
+
+        let marker = "h1_scope_sha256:" + String(repeating: "a", count: 64)
+        let scopeData = try JSONSerialization.data(withJSONObject: [
+            "code": "SCAN_002",
+            "message": "HackerOne scope or asset instructions lack a matching reviewed authorization envelope",
+            "details": ["required_basis_marker": marker],
+        ])
+        let scopeError = SentinelAPIClient.parseAPIError(data: scopeData, response: response)
+        XCTAssertTrue(scopeError.userMessage.contains(marker))
+
+        let reviewMarker = "h1_review_sha256:" + String(repeating: "b", count: 64)
+        let reviewData = try JSONSerialization.data(withJSONObject: [
+            "code": "SCAN_002",
+            "message": "HackerOne program conduct lacks a matching reviewed authorization envelope",
+            "details": ["required_basis_marker": reviewMarker],
+        ])
+        let reviewError = SentinelAPIClient.parseAPIError(data: reviewData, response: response)
+        XCTAssertTrue(reviewError.userMessage.contains(reviewMarker))
+    }
+
+    func testH1SignupRecipeDraftRequiresReviewedSubmitAndNonSecretBindings() throws {
+        let url = "https://staging.example.test/signup"
+        let origin = "https://staging.example.test"
+        let good = """
+        [
+          {"kind":"navigate","label":"Open signup","url":"https://staging.example.test/signup"},
+          {"kind":"fill","label":"Email","selector":{"by":"css","value":"#email"},"value_binding":"persona:email"},
+          {"kind":"click","label":"Submit","selector":{"by":"css","value":"#submit"},"metadata":{"account_creation_submit":true}}
+        ]
+        """
+        let steps = try FoundryH1RecipeDraft.parseSteps(good, reviewedURL: url, origin: origin)
+        XCTAssertEqual(steps.count, 3)
+
+        for invalid in [
+            good.replacingOccurrences(of: url, with: "https://other.example.test/signup"),
+            good.replacingOccurrences(of: "persona:email", with: "literal:secret-value"),
+            good.replacingOccurrences(of: "#submit", with: "REPLACE_WITH_REVIEWED_SELECTOR"),
+            good.replacingOccurrences(of: "\"value\":\"#email\"", with: "\"value\":\"\""),
+            good.replacingOccurrences(of: "\"account_creation_submit\":true", with: "\"account_creation_submit\":false"),
+            good.replacingOccurrences(
+                of: "{\"kind\":\"click\",\"label\":\"Submit\"",
+                with: "{\"kind\":\"fill\",\"label\":\"Submit\""
+            ),
+            good.replacingOccurrences(
+                of: "\"account_creation_submit\":true}}",
+                with: "\"account_creation_submit\":true}},"
+                    + "{\"kind\":\"click\",\"selector\":{\"by\":\"css\",\"value\":\"#later\"}}"
+            ),
+        ] {
+            XCTAssertThrowsError(
+                try FoundryH1RecipeDraft.parseSteps(invalid, reviewedURL: url, origin: origin)
+            )
+        }
     }
 
     func testGraphEventDecodingAndTypes() throws {
@@ -82,7 +135,8 @@ final class CriticalPathTests: XCTestCase {
 
     func testRetainedPersonaCommandsResolveIdentifier() {
         let arguments: [String: Any] = ["persona": "alice"]
-        for command in ["click", "fill", "wait_for", "extract", "screenshot", "get_cookies"] {
+        for command in ["click", "fill", "wait_for", "extract", "screenshot", "get_cookies",
+                        "persona_session_binding"] {
             XCTAssertEqual(
                 DriverCommandPersona.identifier(for: command, args: arguments),
                 "alice",
@@ -92,4 +146,840 @@ final class CriticalPathTests: XCTestCase {
         XCTAssertNil(DriverCommandPersona.identifier(for: "click", args: [:]))
         XCTAssertNil(DriverCommandPersona.identifier(for: "click", args: ["persona": 42]))
     }
+
+    func testPendingWindowCloseRequiresExactUnverifiedSession() {
+        let pendingId = String(repeating: "a", count: 32)
+        let window = NSObject()
+        let neighbor = NSObject()
+
+        func admits(
+            id: String = pendingId, session: String = "native-session",
+            windowSession: String = "native-session", isPending: Bool = true,
+            isDefault: Bool = false, registered: AnyObject? = window,
+            sessionWindow: AnyObject? = window
+        ) -> Bool {
+            PendingWindowClosePolicy.admits(
+                pendingWindowId: id, sessionId: session,
+                windowSessionId: windowSession, isPending: isPending,
+                isDefaultWindow: isDefault, registeredWindow: registered,
+                sessionWindow: sessionWindow
+            )
+        }
+
+        XCTAssertTrue(admits())
+        XCTAssertFalse(admits(isPending: false))
+        XCTAssertFalse(admits(isDefault: true))
+        XCTAssertFalse(admits(session: "other-session"))
+        XCTAssertFalse(admits(windowSession: "other-session"))
+        XCTAssertFalse(admits(registered: neighbor))
+        XCTAssertFalse(admits(sessionWindow: neighbor))
+        XCTAssertFalse(admits(id: String(repeating: "b", count: 31)))
+        XCTAssertFalse(admits(id: String(repeating: "A", count: 32)))
+        XCTAssertFalse(admits(session: "native\nsession"))
+    }
+
+    func testBackgroundScrollRequiresExactRetainedNondefaultWindow() {
+        let window = NSObject()
+        let neighbor = NSObject()
+
+        func admits(
+            session: String = "native-session", windowSession: String = "native-session",
+            registered: AnyObject? = window, sessionWindow: AnyObject? = window,
+            defaultWindow: AnyObject? = nil
+        ) -> Bool {
+            BackgroundScrollSessionPolicy.admits(
+                sessionId: session, windowSessionId: windowSession,
+                registeredWindow: registered, sessionWindow: sessionWindow,
+                defaultWindow: defaultWindow
+            )
+        }
+
+        XCTAssertTrue(admits())
+        XCTAssertFalse(admits(session: "other-session"))
+        XCTAssertFalse(admits(windowSession: "other-session"))
+        XCTAssertFalse(admits(registered: neighbor))
+        XCTAssertFalse(admits(sessionWindow: neighbor))
+        XCTAssertFalse(admits(defaultWindow: window))
+        XCTAssertFalse(admits(registered: nil))
+    }
+
+    func testMenderStageJWTReplayRequiresPendingExactReadAndNoCallerAuthorization() throws {
+        let policy = MenderStageOwnUserJWTPolicy.self
+        let page = try XCTUnwrap(URL(string: policy.origin + "/ui/#/signup"))
+        XCTAssertTrue(policy.admitsWindow(
+            authorizedOrigins: [policy.origin], lockdown: true, pageURL: page,
+            captureInstalled: false, challengeResourceProfile: nil
+        ))
+        XCTAssertFalse(policy.admitsWindow(
+            authorizedOrigins: [policy.origin], lockdown: false, pageURL: page,
+            captureInstalled: false, challengeResourceProfile: nil
+        ))
+        XCTAssertFalse(policy.admitsWindow(
+            authorizedOrigins: [policy.origin], lockdown: true, pageURL: page,
+            captureInstalled: true, challengeResourceProfile: nil
+        ))
+        XCTAssertFalse(policy.admitsWindow(
+            authorizedOrigins: ["https://other.example.test"], lockdown: true,
+            pageURL: page, captureInstalled: false,
+            challengeResourceProfile: nil
+        ))
+        XCTAssertFalse(policy.admitsWindow(
+            authorizedOrigins: [policy.origin], lockdown: true,
+            pageURL: URL(string: "https://other.example.test/ui/"),
+            captureInstalled: false, challengeResourceProfile: nil
+        ))
+
+        func admitted(
+            method: String = "GET", url: String? = nil,
+            headers: [String: String] = [:], session: String? = "session-a",
+            pending: Bool = true, windowAdmitted: Bool = true
+        ) -> Bool {
+            policy.admitsRequest(
+                method: method, url: url ?? policy.ownUserURL, headers: headers,
+                pendingWindowId: "pending-a", requiredSessionId: session,
+                windowSessionId: "session-a", pendingWindowRegistered: pending,
+                windowAdmitted: windowAdmitted
+            )
+        }
+        XCTAssertTrue(admitted())
+        XCTAssertFalse(admitted(method: "POST"))
+        XCTAssertFalse(admitted(url: policy.ownUserURL + "?extra=1"))
+        XCTAssertFalse(admitted(session: "session-b"))
+        XCTAssertFalse(admitted(session: nil))
+        XCTAssertFalse(admitted(pending: false))
+        XCTAssertFalse(admitted(windowAdmitted: false))
+        XCTAssertFalse(admitted(headers: ["authorization": "Bearer caller-token"]))
+    }
+
+    func testFoundryEnvelopeReadsExactOriginAccountBindings() throws {
+        let data = Data("""
+        {
+          "envelope_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "researcher_identity": "researcher",
+          "target_handle": "owned-val",
+          "authorized_origins": ["https://app.sentinel-lab.test:8443"],
+          "allowed_workflows": ["behavioral_object_authorization", "val_owned_capture_cleanup"],
+          "provisioned_persona_ids_by_origin": {
+            "https://app.sentinel-lab.test:8443": ["alice"]
+          },
+          "signup_persona_ids_by_origin": {
+            "https://app.sentinel-lab.test:8443": ["bob"]
+          },
+          "signup_recipe_ids_by_origin_and_persona": {
+            "https://app.sentinel-lab.test:8443": {
+              "bob": "cccccccccccccccccccccccccccccccc"
+            }
+          },
+          "authorization_basis": "owned lab",
+          "disclosure_attestation": true,
+          "max_accounts_per_service": 2,
+          "legal_posture": "owned",
+          "created_at": 1000.0,
+          "expires_at": 2000.0,
+          "context": "approved"
+        }
+        """.utf8)
+        let envelope = try JSONDecoder().decode(FoundryAuthorizationEnvelope.self, from: data)
+        let url = "https://app.sentinel-lab.test:8443/capture/document-create-use"
+        XCTAssertTrue(envelope.bindsProvisionedPersona("alice", at: url))
+        XCTAssertFalse(envelope.bindsProvisionedPersona("bob", at: url))
+        XCTAssertFalse(envelope.bindsProvisionedPersona("charlie", at: url))
+        XCTAssertTrue(envelope.bindsH1CapturePersona("alice", at: url))
+        XCTAssertTrue(envelope.bindsH1CapturePersona("bob", at: url))
+        XCTAssertFalse(envelope.bindsH1CapturePersona("charlie", at: url))
+        XCTAssertFalse(envelope.bindsH1CapturePersona(
+            "bob", at: "https://app.sentinel-lab.test/capture"
+        ))
+        XCTAssertFalse(envelope.bindsProvisionedPersona(
+            "alice", at: "https://app.sentinel-lab.test/capture"
+        ))
+    }
+
+    func testFoundryEnvelopeBindsExactH1OwnedPagePair() throws {
+        let source = String(repeating: "a", count: 32)
+        let peer = String(repeating: "b", count: 32)
+        let sourceURL = "https://dashboard.doppler.com/workplace/11111111111111111111/getting-started"
+        let peerURL = "https://dashboard.doppler.com/workplace/22222222222222222222/getting-started"
+        let data = Data("""
+        {
+          "envelope_id": "cccccccccccccccccccccccccccccccc",
+          "researcher_identity": "researcher",
+          "target_handle": "doppler",
+          "authorized_origins": ["https://dashboard.doppler.com"],
+          "allowed_workflows": ["behavioral_object_authorization"],
+          "signup_persona_ids_by_origin": {
+            "https://dashboard.doppler.com": ["\(source)", "\(peer)"]
+          },
+          "signup_recipe_ids_by_origin_and_persona": {
+            "https://dashboard.doppler.com": {
+              "\(source)": "dddddddddddddddddddddddddddddddd",
+              "\(peer)": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            }
+          },
+          "h1_capture_urls_by_origin_and_persona": {
+            "https://dashboard.doppler.com": {
+              "\(source)": "\(sourceURL)",
+              "\(peer)": "\(peerURL)"
+            }
+          },
+          "authorization_basis": "reviewed H1 scope",
+          "disclosure_attestation": true,
+          "max_accounts_per_service": 2,
+          "legal_posture": "owned",
+          "created_at": 1000.0,
+          "expires_at": 4102444800.0,
+          "context": "approved"
+        }
+        """.utf8)
+        let envelope = try JSONDecoder().decode(FoundryAuthorizationEnvelope.self, from: data)
+        XCTAssertTrue(envelope.bindsH1CaptureURLPair(
+            sourcePersonaId: source, sourceURL: sourceURL,
+            peerPersonaId: peer, peerURL: peerURL
+        ))
+        XCTAssertFalse(envelope.bindsH1CaptureURLPair(
+            sourcePersonaId: peer, sourceURL: sourceURL,
+            peerPersonaId: source, peerURL: peerURL
+        ))
+        XCTAssertFalse(envelope.bindsH1CaptureURLPair(
+            sourcePersonaId: source, sourceURL: sourceURL,
+            peerPersonaId: peer, peerURL: sourceURL
+        ))
+        func admitted(_ sourceId: String, _ sourcePage: String,
+                      _ peerId: String, _ peerPage: String) -> Bool {
+            H1CaptureScanSelection.admits(
+                envelope: envelope, envelopeId: envelope.envelopeId,
+                target: sourcePage, handle: "doppler",
+                sourcePersonaId: sourceId, peerPersonaId: peerId,
+                peerTargetURL: peerPage
+            )
+        }
+        XCTAssertTrue(admitted(source, sourceURL, peer, peerURL))
+        XCTAssertFalse(admitted(source, sourceURL, peer, ""))
+        XCTAssertFalse(admitted(peer, sourceURL, source, peerURL))
+        XCTAssertFalse(admitted(source, peerURL, peer, sourceURL))
+        XCTAssertFalse(admitted(source, sourceURL, peer, sourceURL))
+    }
+
+    func testCrossPrincipalEnvelopePickerRequiresBoundSignupExecution() throws {
+        let origin = "https://owned.example.test"
+        let provisioned = String(repeating: "a", count: 32)
+        let signup = String(repeating: "b", count: 32)
+        let recipeId = String(repeating: "c", count: 32)
+        let electionId = String(repeating: "d", count: 32)
+        let executionId = String(repeating: "e", count: 32)
+        let service = "owned_staging_signup"
+
+        func envelope(
+            id: String, researcher: String = "researcher", workflows: [String],
+            provisionedIds: [String], signupIds: [String], recipe: String = recipeId,
+            maxAccounts: Int = 2, windowDays: Int = 30
+        ) throws -> FoundryAuthorizationEnvelope {
+            let data = try JSONSerialization.data(withJSONObject: [
+                "envelope_id": id,
+                "researcher_identity": researcher,
+                "target_handle": "owned-program",
+                "authorized_origins": [origin],
+                "allowed_workflows": workflows,
+                "provisioned_persona_ids_by_origin": [origin: provisionedIds],
+                "signup_persona_ids_by_origin": [origin: signupIds],
+                "signup_recipe_ids_by_origin": [origin: recipe],
+                "authorization_basis": "reviewed owned program",
+                "disclosure_attestation": true,
+                "max_accounts_per_service": maxAccounts,
+                "rate_limit_window_days": windowDays,
+                "legal_posture": "approved",
+                "created_at": Date().timeIntervalSince1970,
+                "expires_at": Date().timeIntervalSince1970 + 3600,
+                "context": "approved",
+            ])
+            return try JSONDecoder().decode(FoundryAuthorizationEnvelope.self, from: data)
+        }
+
+        let recipeData = try JSONSerialization.data(withJSONObject: [
+            "recipe_id": recipeId, "service_handle": service,
+            "name": "Owned staging signup", "origin": origin,
+            "step_count": 2, "challenge_count": 0,
+        ])
+        let recipe = try JSONDecoder().decode(FoundryRecipeSummary.self, from: recipeData)
+        let target = origin + "/documents"
+        let election = try envelope(
+            id: electionId,
+            workflows: ["behavioral_object_authorization", service],
+            provisionedIds: [provisioned], signupIds: [signup]
+        )
+        let execution = try envelope(
+            id: executionId, workflows: [service],
+            provisionedIds: [], signupIds: [signup]
+        )
+        XCTAssertTrue(CrossPrincipalScanEnvelopeSelection.admitsElection(
+            election, target: target, handle: "owned-program"
+        ))
+        XCTAssertEqual(CrossPrincipalScanEnvelopeSelection.selectedSignupPersonaIds(
+            election: election, target: target
+        ), [signup])
+        XCTAssertTrue(CrossPrincipalScanEnvelopeSelection.admitsSignupExecution(
+            execution, election: election, recipe: recipe,
+            target: target, handle: "owned-program"
+        ))
+        XCTAssertFalse(CrossPrincipalScanEnvelopeSelection.admitsSignupExecution(
+            election, election: election, recipe: recipe,
+            target: target, handle: "owned-program"
+        ))
+        XCTAssertFalse(CrossPrincipalScanEnvelopeSelection.admitsSignupExecution(
+            try envelope(id: executionId, researcher: "other", workflows: [service],
+                         provisionedIds: [], signupIds: [signup]),
+            election: election, recipe: recipe, target: target, handle: "owned-program"
+        ))
+        XCTAssertFalse(CrossPrincipalScanEnvelopeSelection.admitsSignupExecution(
+            try envelope(id: executionId, workflows: [service],
+                         provisionedIds: [], signupIds: []),
+            election: election, recipe: recipe, target: target, handle: "owned-program"
+        ))
+        XCTAssertFalse(CrossPrincipalScanEnvelopeSelection.admitsSignupExecution(
+            try envelope(id: executionId, workflows: [service],
+                         provisionedIds: [], signupIds: [signup], windowDays: 7),
+            election: election, recipe: recipe, target: target, handle: "owned-program"
+        ))
+        XCTAssertFalse(CrossPrincipalScanEnvelopeSelection.admitsSignupExecution(
+            try envelope(id: executionId, workflows: [service],
+                         provisionedIds: [], signupIds: [signup], maxAccounts: 3),
+            election: election, recipe: recipe, target: target, handle: "owned-program"
+        ))
+        XCTAssertFalse(CrossPrincipalScanEnvelopeSelection.admitsSignupExecution(
+            execution, election: election, recipe: recipe,
+            target: "https://other.example.test/documents", handle: "owned-program"
+        ))
+    }
+
+    func testScanStartSendsElectionAndSignupExecutionOnlyWhenSelected() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ScanStartCaptureProtocol.self]
+        let client = SentinelAPIClient(
+            baseURL: try XCTUnwrap(URL(string: "http://localhost:8765")),
+            session: URLSession(configuration: configuration)
+        )
+        try await client.startScan(
+            target: "https://owned.example.test/documents", mode: "bug_bounty",
+            bountyHandle: "owned-program",
+            authorizationEnvelopeId: String(repeating: "a", count: 32),
+            signupExecutionEnvelopeId: String(repeating: "b", count: 32)
+        )
+        let selected = try XCTUnwrap(ScanStartCaptureProtocol.lastJSON())
+        XCTAssertEqual(selected["authorization_envelope_id"] as? String,
+                       String(repeating: "a", count: 32))
+        XCTAssertEqual(selected["signup_execution_envelope_id"] as? String,
+                       String(repeating: "b", count: 32))
+        XCTAssertNil(selected["h1_scope_review_envelope_id"])
+
+        try await client.startScan(target: "https://owned.example.test", mode: "standard")
+        let ordinary = try XCTUnwrap(ScanStartCaptureProtocol.lastJSON())
+        XCTAssertNil(ordinary["authorization_envelope_id"])
+        XCTAssertNil(ordinary["signup_execution_envelope_id"])
+    }
+
+    func testScanStartSendsSignedH1PeerURL() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ScanStartCaptureProtocol.self]
+        let client = SentinelAPIClient(
+            baseURL: try XCTUnwrap(URL(string: "http://localhost:8765")),
+            session: URLSession(configuration: configuration)
+        )
+        let peerURL = "https://dashboard.doppler.com/workplace/22222222222222222222/getting-started"
+        try await client.startScan(
+            target: "https://dashboard.doppler.com/workplace/11111111111111111111/getting-started",
+            mode: "bug_bounty", bountyHandle: "doppler",
+            behavioralOneClick: BehavioralOneClickProfile(
+                mode: .h1DerivedArtifactCapture, completion: .behavioralPhaseOnly,
+                envelopeId: String(repeating: "c", count: 32),
+                sourcePersonaId: String(repeating: "a", count: 32),
+                peerPersonaId: String(repeating: "b", count: 32),
+                peerTargetURL: peerURL
+            )
+        )
+        let body = try XCTUnwrap(ScanStartCaptureProtocol.lastJSON())
+        let profile = try XCTUnwrap(body["behavioral_one_click"] as? [String: Any])
+        XCTAssertEqual(profile["peer_target_url"] as? String, peerURL)
+        XCTAssertNil(body["authorization_envelope_id"])
+        XCTAssertNil(body["signup_execution_envelope_id"])
+    }
+
+    func testFoundryClientSignsExactH1AccountURLs() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [FoundryEnvelopeCaptureProtocol.self]
+        let client = FoundryAPIClient(
+            baseURL: try XCTUnwrap(URL(string: "http://localhost:8765")),
+            session: URLSession(configuration: configuration)
+        )
+        let origin = "https://dashboard.doppler.com"
+        let source = String(repeating: "a", count: 32)
+        let peer = String(repeating: "b", count: 32)
+        let sourceURL = origin + "/workplace/11111111111111111111/getting-started"
+        let peerURL = origin + "/workplace/22222222222222222222/getting-started"
+        let urls = [origin: [source: sourceURL, peer: peerURL]]
+        let envelope = try await client.createAuthorizationEnvelope(
+            researcherIdentity: "researcher", targetHandle: "doppler",
+            authorizedOrigins: [origin], authorizationBasis: "reviewed H1 scope",
+            allowedWorkflows: ["behavioral_object_authorization"],
+            signupPersonaIdsByOrigin: [origin: [source, peer]],
+            signupRecipeIdsByOriginAndPersona: [
+                origin: [source: String(repeating: "c", count: 32),
+                         peer: String(repeating: "d", count: 32)]
+            ],
+            h1CaptureURLsByOriginAndPersona: urls,
+            disclosureAttestation: true, maxAccountsPerService: 3
+        )
+        let body = try XCTUnwrap(FoundryEnvelopeCaptureProtocol.lastJSON())
+        let exact = try XCTUnwrap(body["h1_capture_urls_by_origin_and_persona"]
+            as? [String: [String: String]])
+        XCTAssertEqual(exact, urls)
+        XCTAssertTrue(envelope.bindsH1CaptureURLPair(
+            sourcePersonaId: source, sourceURL: sourceURL,
+            peerPersonaId: peer, peerURL: peerURL
+        ))
+    }
+
+    func testBlockedSignupJobIsVisibleFromResultsAndLiveStatus() throws {
+        let jobId = String(repeating: "f", count: 32)
+        let marker: [String: Any] = [
+            "status": "blocked",
+            "reason": "signup_account_verification_pending",
+            "signup_job_id": jobId,
+        ]
+        let results = try JSONDecoder().decode(
+            SentinelResults.self,
+            from: JSONSerialization.data(withJSONObject: ["cross_principal_election": marker])
+        )
+        XCTAssertEqual(results.crossPrincipalElection?.pendingSignupJobId, jobId)
+        let live = try JSONDecoder().decode(
+            ScanStateDTO.self,
+            from: JSONSerialization.data(withJSONObject: ["cross_principal_election": marker])
+        )
+        XCTAssertEqual(live.crossPrincipalElection?.pendingSignupJobId, jobId)
+
+        let otherBlock = try JSONDecoder().decode(
+            CrossPrincipalElectionStatus.self,
+            from: JSONSerialization.data(withJSONObject: [
+                "status": "blocked", "reason": "signup_admission_failed",
+                "signup_job_id": jobId,
+            ])
+        )
+        XCTAssertNil(otherBlock.pendingSignupJobId)
+
+        let attemptId = String(repeating: "a", count: 32)
+        let recovery = try JSONDecoder().decode(
+            CrossPrincipalElectionStatus.self,
+            from: JSONSerialization.data(withJSONObject: [
+                "status": "blocked",
+                "reason": "h1_signup_attempt_recovery_required",
+                "signup_attempt_id": attemptId,
+            ])
+        )
+        XCTAssertEqual(recovery.pendingRecoveryAttemptId, attemptId)
+        XCTAssertNil(otherBlock.pendingRecoveryAttemptId)
+    }
+
+    func testH1LeadHandoffKeepsExactSourceRefsWithoutExecutionAuthority() throws {
+        let data = Data("""
+        {
+          "status": "analyzed",
+          "capture_ref": "native_ordered_capture:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "candidate_count": 1,
+          "candidates": [{
+            "candidate_id": "artifact_lineage_candidate:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "required_source_refs": ["source_ref:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"]
+          }],
+          "executable": false,
+          "finding_authority": false,
+          "promotion_authority": false
+        }
+        """.utf8)
+        let lineage = try JSONDecoder().decode(NativeArtifactLineageSummary.self, from: data)
+        let lead = try XCTUnwrap(H1ArtifactLeadHandoff(
+            lineage: lineage, lead: lineage.candidates[0],
+            sourceScanTarget: "https://research.example.test/discovery"
+        ))
+        XCTAssertEqual(lead.sourceCaptureRef, lineage.captureRef)
+        XCTAssertEqual(lead.sourceCandidateId, lineage.candidates[0].candidateId)
+        XCTAssertEqual(lead.requiredSourceRefs, lineage.candidates[0].requiredSourceRefs)
+        XCTAssertEqual(lead.sourceOrigin, "https://research.example.test")
+        XCTAssertTrue(lead.acceptsIdentityURL("https://research.example.test/api/me"))
+        XCTAssertFalse(lead.acceptsIdentityURL("https://other.example.test/api/me"))
+        XCTAssertFalse(lead.acceptsIdentityURL("http://research.example.test/api/me"))
+
+        let unrelated = try JSONDecoder().decode(NativeArtifactLeadSummary.self, from: Data("""
+        {"candidate_id":"artifact_lineage_candidate:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
+        """.utf8))
+        XCTAssertNil(H1ArtifactLeadHandoff(
+            lineage: lineage, lead: unrelated,
+            sourceScanTarget: "https://research.example.test/discovery"
+        ))
+    }
+
+    func testH1GuidedCancelDecodesCleanupObligation() throws {
+        let data = Data("""
+        {"status":"canceled", "owned_cleanup_required_if_abandoned":true, "executable":false}
+        """.utf8)
+        let canceled = try JSONDecoder().decode(H1GuidedCaptureCancel.self, from: data)
+        XCTAssertEqual(canceled.status, "canceled")
+        XCTAssertTrue(canceled.ownedCleanupRequiredIfAbandoned)
+    }
+
+    func testH1GuidedTerminalFinishShowsExactCleanupRefsAndNoRetry() {
+        let body = """
+        {"detail":{"status":"terminal_finish_refused", "reason":"h1_guided_private_capture_unavailable",
+         "session_ref":"h1_guided_session:one", "capture_ref":"native_ordered_capture:one",
+         "candidate_id":"artifact_lineage_candidate:one", "cleanup_obligation_ref":"h1_owned_cleanup:one",
+         "owner_persona_id":"owner", "capture_retained":false,
+         "manual_owner_cleanup_required":true}}
+        """
+        let terminal = H1GuidedFinishFailure.message(
+            for: FoundryAPIError.httpError(code: 409, message: body),
+            capture: "Fresh capture"
+        )
+        XCTAssertTrue(terminal.contains("Do not retry this finish"))
+        XCTAssertTrue(terminal.contains("retained at finish attempt: no"))
+        XCTAssertTrue(terminal.contains("h1_guided_session:one"))
+        XCTAssertTrue(terminal.contains("native_ordered_capture:one"))
+        XCTAssertTrue(terminal.contains("artifact_lineage_candidate:one"))
+        XCTAssertTrue(terminal.contains("h1_owned_cleanup:one"))
+        XCTAssertTrue(terminal.contains("Use owner to retire"))
+
+        let uncertain = H1GuidedFinishFailure.message(
+            for: FoundryAPIError.networkError("timeout"), capture: "Secure capture"
+        )
+        XCTAssertTrue(uncertain.contains("outcome may be uncertain"))
+        XCTAssertTrue(uncertain.contains("Do not retry this finish"))
+        XCTAssertTrue(uncertain.contains("Cancel the session if possible"))
+    }
+
+    func testH1ExemplarSelectionRequiresCompleteResolvedFields() throws {
+        XCTAssertThrowsError(try H1ExemplarSelection.validatedObject(
+            from: H1ExemplarSelection.template
+        ))
+        let resolved = H1ExemplarSelection.template.replacingOccurrences(
+            of: "/replace-me", with: "/body"
+        )
+        let selected = try H1ExemplarSelection.validatedObject(from: resolved)
+        XCTAssertEqual(selected.count, 14)
+        XCTAssertEqual(
+            (selected["creation_marker_locator"] as? [String: String])?["kind"],
+            "request_json"
+        )
+        var missing = selected
+        missing.removeValue(forKey: "denial_pointer")
+        let missingJSON = try XCTUnwrap(String(data: JSONSerialization.data(
+            withJSONObject: missing
+        ), encoding: .utf8))
+        XCTAssertThrowsError(try H1ExemplarSelection.validatedObject(from: missingJSON))
+        var extra = selected
+        extra["raw_records"] = []
+        let extraJSON = try XCTUnwrap(String(data: JSONSerialization.data(
+            withJSONObject: extra
+        ), encoding: .utf8))
+        XCTAssertThrowsError(try H1ExemplarSelection.validatedObject(from: extraJSON))
+    }
+
+    func testH1ExemplarDTOsKeepProposalSeparateFromReviewedProfile() throws {
+        let progress = try JSONDecoder().decode(H1DerivedExemplarProgress.self, from: Data("""
+        {"session_ref":"h1_derived_exemplar_session:abc", "status":"ready_for_fresh_capture", "phase_index":6, "next_phase":null, "next_actor":null, "capture_live":false, "expires_in_seconds":300, "owned_cleanup_required_if_abandoned":true, "executable":false}
+        """.utf8))
+        XCTAssertEqual(progress.phaseIndex, 6)
+        XCTAssertTrue(progress.ownedCleanupRequiredIfAbandoned)
+
+        let proposal = try JSONDecoder().decode(H1DerivedExemplarProposal.self, from: Data("""
+        {"status":"proposed", "proposal":{"proposal_ref":"derived_exemplar_profile_proposal:abc", "limitation":"secure_revocation_exemplar_only"}, "profile_ref":"derived_experiment_profile:def", "capture_ref":"native_ordered_capture:ghi", "candidate_id":"artifact_lineage_candidate:jkl", "review_expires_at":"2026-12-04T00:00:00Z", "fresh_cleanup_required_if_abandoned":true, "durable_cleanup_obligation_bound":false, "executable":false}
+        """.utf8))
+        XCTAssertEqual(proposal.proposal.proposalRef, "derived_exemplar_profile_proposal:abc")
+        XCTAssertTrue(proposal.freshCleanupRequiredIfAbandoned)
+        XCTAssertEqual(proposal.durableCleanupObligationBound, false)
+
+        let released = try JSONDecoder().decode(H1DerivedReviewedProfile.self, from: Data("""
+        {"status":"reviewed_profile_available", "proposal_ref":"derived_exemplar_profile_proposal:abc", "profile_ref":"derived_experiment_profile:def", "capture_ref":"native_ordered_capture:ghi", "candidate_id":"artifact_lineage_candidate:jkl", "profile":{"identity_response_format":"json_email"}, "reviewed_profile_envelope_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "fresh_cleanup_required_if_abandoned":true, "executable":false}
+        """.utf8))
+        XCTAssertEqual(released.privateProfile?["identity_response_format"] as? String, "json_email")
+
+        let abandoned = try JSONDecoder().decode(H1DerivedProposalAbandon.self, from: Data("""
+        {"status":"abandoned", "profile_previously_released":true, "fresh_owned_state_retirement_unverified":true, "cleanup_verified":false, "orphan_possible":true, "manual_owner_cleanup_required":true, "manual_independent_retirement_verification_required":true, "executable":false}
+        """.utf8))
+        XCTAssertTrue(abandoned.profilePreviouslyReleased)
+        XCTAssertFalse(abandoned.cleanupVerified)
+        XCTAssertTrue(abandoned.manualIndependentRetirementVerificationRequired)
+    }
+
+    func testH1ReviewedExperimentRequestUsesFreshBoundProfileAndFrozenOrigin() throws {
+        let lineage = try JSONDecoder().decode(NativeArtifactLineageSummary.self, from: Data("""
+        {"status":"analyzed", "capture_ref":"native_ordered_capture:source", "candidate_count":1,
+         "candidates":[{"candidate_id":"artifact_lineage_candidate:source"}],
+         "executable":false, "finding_authority":false, "promotion_authority":false}
+        """.utf8))
+        let lead = try XCTUnwrap(H1ArtifactLeadHandoff(
+            lineage: lineage, lead: lineage.candidates[0],
+            sourceScanTarget: "https://research.example.test/discovery"
+        ))
+        let fresh = try JSONDecoder().decode(H1GuidedCaptureResult.self, from: Data("""
+        {"status":"retained_complete_discovery", "capture_role":"fresh_for_experiment",
+         "capture_ref":"native_ordered_capture:fresh", "candidate_id":"artifact_lineage_candidate:fresh",
+         "owned_cleanup_required_if_abandoned":true}
+        """.utf8))
+        let reviewed = try JSONDecoder().decode(H1DerivedReviewedProfile.self, from: Data("""
+        {"status":"reviewed_profile_available", "proposal_ref":"derived_exemplar_profile_proposal:one",
+         "profile_ref":"derived_experiment_profile:reviewed", "capture_ref":"native_ordered_capture:fresh",
+         "candidate_id":"artifact_lineage_candidate:fresh", "profile":{"identity_response_format":"json_email"},
+         "reviewed_profile_envelope_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+         "fresh_cleanup_required_if_abandoned":true}
+        """.utf8))
+        let binding = try XCTUnwrap(H1ReviewedExperimentBinding(
+            lead: lead, programHandle: "  owned_program ",
+            identityURL: "https://research.example.test/api/me",
+            captureEnvelopeId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ownerPersonaId: " owner ", memberPersonaId: " member ",
+            freshCapture: fresh, reviewedProfile: reviewed
+        ))
+        let body = try XCTUnwrap(binding.requestBody(for: reviewed))
+        XCTAssertEqual(body["h1_program_handle"] as? String, "owned_program")
+        XCTAssertEqual(body["target_origin"] as? String, "https://research.example.test")
+        XCTAssertEqual(body["identity_url"] as? String, "https://research.example.test/api/me")
+        XCTAssertEqual(body["capture_ref"] as? String, fresh.captureRef)
+        XCTAssertEqual(body["candidate_id"] as? String, fresh.candidateId)
+        XCTAssertEqual(body["envelope_id"] as? String, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        XCTAssertEqual(body["reviewed_profile_envelope_id"] as? String, reviewed.reviewedProfileEnvelopeId)
+        XCTAssertEqual(body["reviewed_profile_ref"] as? String, reviewed.profileRef)
+        XCTAssertEqual(body["credential_mode"] as? String, "native_cookie")
+        XCTAssertEqual(body["promote_confirmed_effect"] as? Bool, true)
+        XCTAssertEqual((body["profile"] as? [String: Any])?["identity_response_format"] as? String, "json_email")
+        let serialized = try String(data: JSONSerialization.data(withJSONObject: body), encoding: .utf8)
+        XCTAssertFalse(try XCTUnwrap(serialized).contains("native_ordered_capture:source"))
+        XCTAssertNil(H1ReviewedExperimentBinding(
+            lead: lead, programHandle: "owned_program",
+            identityURL: "https://outside.example.test/api/me",
+            captureEnvelopeId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ownerPersonaId: "owner", memberPersonaId: "member",
+            freshCapture: fresh, reviewedProfile: reviewed
+        ))
+        let changed = try JSONDecoder().decode(H1DerivedReviewedProfile.self, from: Data("""
+        {"status":"reviewed_profile_available", "proposal_ref":"derived_exemplar_profile_proposal:one",
+         "profile_ref":"derived_experiment_profile:reviewed", "capture_ref":"native_ordered_capture:other",
+         "candidate_id":"artifact_lineage_candidate:fresh", "profile":{"identity_response_format":"json_email"},
+         "reviewed_profile_envelope_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+         "fresh_cleanup_required_if_abandoned":true}
+        """.utf8))
+        XCTAssertNil(binding.requestBody(for: changed))
+    }
+
+    func testH1ExperimentResultSeparatesNoFindingFromPromotedAssessment() throws {
+        let secure = try JSONDecoder().decode(DerivedArtifactExperimentResult.self, from: Data("""
+        {"receipt_id":"behavioral:secure", "receipt_state":"completed", "verdict":"secure_revocation_honored",
+         "cleanup_verified":true, "orphaned_owned_state_possible":false,
+         "canonical_promotion":{"state":"ineligible", "reason":"not_confirmed_stale_effect"}}
+        """.utf8))
+        XCTAssertEqual(secure.receiptId, "behavioral:secure")
+        XCTAssertTrue(secure.cleanupVerified)
+        XCTAssertNil(secure.canonicalPromotion.assessmentSessionId)
+
+        let promoted = try JSONDecoder().decode(DerivedArtifactExperimentResult.self, from: Data("""
+        {"receipt_id":"behavioral:vulnerable", "receipt_state":"completed",
+         "verdict":"vulnerable_stale_artifact_effect", "cleanup_verified":true,
+         "durable_cleanup_obligation_verified":false,
+         "cleanup_obligation_reconciliation_required":true,
+         "cleanup_obligation_reconciliation_reason":"journal_unavailable",
+         "cleanup_obligation_reconciliation_route":"/v1/foundry/h1-owned-cleanup-obligations/reconcile",
+         "canonical_promotion":{"state":"promoted", "assessment_session_id":"assessment-session-1"}}
+        """.utf8))
+        XCTAssertEqual(promoted.canonicalPromotion.assessmentSessionId, "assessment-session-1")
+        XCTAssertEqual(promoted.canonicalPromotion.state, "promoted")
+        XCTAssertEqual(promoted.durableCleanupObligationVerified, false)
+        XCTAssertEqual(promoted.cleanupObligationReconciliationRequired, true)
+        XCTAssertEqual(promoted.cleanupObligationReconciliationReason, "journal_unavailable")
+    }
+
+    func testH1LocatorSuggestionsStayBoundAndRequireExplicitFieldApplication() throws {
+        let source = "source_ref:" + String(repeating: "a", count: 64)
+        var fields: [String: Any] = [:]
+        for name in H1ExemplarSelection.locatorFields + H1ExemplarSelection.assertionFields {
+            let isLocator = H1ExemplarSelection.locatorFields.contains(name)
+            var candidate: [String: Any] = [
+                "pointer": "/body", "evidence_source_refs": [source],
+            ]
+            if isLocator { candidate["kind"] = "response_json" }
+            fields[name] = [
+                "status": "unique", "candidate_count": 1, "candidates": [candidate],
+            ]
+        }
+        let session = "h1_derived_exemplar_session:session"
+        let capture = "native_ordered_capture:fresh"
+        let candidateId = "artifact_lineage_candidate:fresh"
+        var body: [String: Any] = [
+            "schema_version": 1,
+            "status": "review_required",
+            "session_ref": session,
+            "fresh_capture_ref": capture,
+            "fresh_candidate_id": candidateId,
+            "fields": fields,
+            "target_traffic_sent": false,
+            "executable": false,
+            "finding_authority": false,
+            "promotion_authority": false,
+        ]
+        func decode() throws -> H1DerivedLocatorSuggestions {
+            try JSONDecoder().decode(H1DerivedLocatorSuggestions.self, from:
+                JSONSerialization.data(withJSONObject: body)
+            )
+        }
+        let suggested = try decode()
+        XCTAssertTrue(suggested.isBound(
+            to: session, freshCaptureRef: capture, freshCandidateId: candidateId
+        ))
+        XCTAssertFalse(suggested.isBound(
+            to: session, freshCaptureRef: "native_ordered_capture:other",
+            freshCandidateId: candidateId
+        ))
+        var selection = H1ExemplarSelection.template
+        XCTAssertThrowsError(try H1ExemplarSelection.validatedObject(from: selection))
+        for name in H1ExemplarSelection.locatorFields + H1ExemplarSelection.assertionFields {
+            let path = try XCTUnwrap(suggested.fields[name]?.candidates.first)
+            selection = try H1ExemplarSelection.applying(path, to: name, in: selection)
+        }
+        XCTAssertEqual(try H1ExemplarSelection.validatedObject(from: selection).count, 14)
+
+        var ambiguous = fields
+        ambiguous["effect_pointer"] = [
+            "status": "ambiguous", "candidate_count": 2,
+            "candidates": [
+                ["pointer": "/body", "evidence_source_refs": [source]],
+                ["pointer": "/text", "evidence_source_refs": [source]],
+            ],
+        ]
+        ambiguous["denial_pointer"] = [
+            "status": "missing", "candidate_count": 0, "candidates": [],
+        ]
+        body["fields"] = ambiguous
+        let unresolved = try decode()
+        XCTAssertTrue(unresolved.isBound(
+            to: session, freshCaptureRef: capture, freshCandidateId: candidateId
+        ))
+        XCTAssertEqual(unresolved.fields["effect_pointer"]?.status, "ambiguous")
+        XCTAssertTrue(unresolved.fields["denial_pointer"]?.candidates.isEmpty == true)
+        body["target_traffic_sent"] = true
+        XCTAssertFalse(try decode().isBound(
+            to: session, freshCaptureRef: capture, freshCandidateId: candidateId
+        ))
+    }
+}
+
+private final class ScanStartCaptureProtocol: URLProtocol {
+    private static let captureLock = NSLock()
+    private static var capturedBody: Data?
+
+    static func lastJSON() -> [String: Any]? {
+        captureLock.lock()
+        let body = capturedBody
+        captureLock.unlock()
+        guard let body else { return nil }
+        return try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.path == "/v1/scans/start"
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        var body = request.httpBody
+        if body == nil, let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var collected = Data()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while stream.hasBytesAvailable {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                if count <= 0 { break }
+                collected.append(contentsOf: buffer.prefix(count))
+            }
+            body = collected
+        }
+        Self.captureLock.lock()
+        Self.capturedBody = body
+        Self.captureLock.unlock()
+
+        guard let url = request.url,
+              let response = HTTPURLResponse(
+                url: url, statusCode: 202, httpVersion: nil, headerFields: nil
+              ) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data("{}".utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+private final class FoundryEnvelopeCaptureProtocol: URLProtocol {
+    private static let captureLock = NSLock()
+    private static var capturedBody: Data?
+
+    static func lastJSON() -> [String: Any]? {
+        captureLock.lock()
+        let body = capturedBody
+        captureLock.unlock()
+        guard let body else { return nil }
+        return try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.path == "/v1/foundry/envelopes"
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        var body = request.httpBody
+        if body == nil, let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var collected = Data()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while stream.hasBytesAvailable {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                if count <= 0 { break }
+                collected.append(contentsOf: buffer.prefix(count))
+            }
+            body = collected
+        }
+        Self.captureLock.lock()
+        Self.capturedBody = body
+        Self.captureLock.unlock()
+
+        guard let url = request.url,
+              let response = HTTPURLResponse(
+                url: url, statusCode: 200, httpVersion: nil, headerFields: nil
+              ),
+              let body,
+              var payload = try? JSONSerialization.jsonObject(with: body)
+                as? [String: Any]
+        else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        payload["envelope_id"] = String(repeating: "e", count: 32)
+        payload["created_at"] = 1000.0
+        payload["expires_at"] = 2000.0
+        payload["context"] = "approved"
+        guard let responseBody = try? JSONSerialization.data(withJSONObject: payload) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotParseResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: responseBody)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
@@ -29,23 +30,36 @@ def scan_admission_binding(
     target: str,
     request_material: Mapping[str, Any],
     policy_material: Mapping[str, Any],
+    h1_active_review_digest: str | None = None,
 ) -> tuple[str, str]:
     """Seal already-admitted scan inputs without granting execution authority."""
 
     origin = canonical_origin(target)
     if origin is None:
         raise ValueError("scan admission target must have a canonical origin")
-    envelope_id = stable_hash(
-        "scan_admission",
-        {
-            "schema": "scanner_evidence_admission_v1",
-            "session_id": session_id,
-            "target_origin": origin.as_url(),
-            "request": dict(request_material),
-            "transport_policy": dict(policy_material),
-        },
+    material = {
+        "schema": "scanner_evidence_admission_v1",
+        "session_id": session_id,
+        "target_origin": origin.as_url(),
+        "request": dict(request_material),
+        "transport_policy": dict(policy_material),
+    }
+    if h1_active_review_digest is not None:
+        if (
+            not isinstance(h1_active_review_digest, str)
+            or len(h1_active_review_digest) != 64
+            or any(char not in "0123456789abcdef" for char in h1_active_review_digest)
+        ):
+            raise ValueError("HackerOne active review digest is invalid")
+        material["h1_active_review_digest"] = h1_active_review_digest
+    admission_id = stable_hash("scan_admission", material)
+    if h1_active_review_digest is None:
+        return admission_id, f"authorization_envelope:{admission_id.rsplit(':', 1)[-1]}"
+    envelope_id = (
+        f"h1_active_review_sha256:{h1_active_review_digest}:"
+        f"{admission_id.rsplit(':', 1)[-1]}"
     )
-    return envelope_id, f"authorization_envelope:{envelope_id.rsplit(':', 1)[-1]}"
+    return envelope_id, f"authorization_envelope:{hashlib.sha256(envelope_id.encode()).hexdigest()}"
 
 
 def scanner_evidence_context(

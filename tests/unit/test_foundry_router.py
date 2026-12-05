@@ -213,11 +213,69 @@ class TestRecordRecipeEndpoint:
             _run(record_recipe_endpoint(request, _=True))
         assert exc.value.status_code == 403
 
+    @pytest.mark.parametrize(
+        "handle,origin,basis",
+        [
+            (
+                "neon_bbp", "https://console-stage.neon.build",
+                "h1_active_review_sha256:" + "a" * 64,
+            ),
+            (
+                "neon_bbp", "https://console-stage.neon.build",
+                "h1_scope_sha256:" + "b" * 64,
+            ),
+            (
+                "krisp", "https://stage.app.krisp.ai",
+                "reviewed HackerOne staging signup",
+            ),
+        ],
+    )
+    def test_h1_recording_refuses_before_native_traffic_or_account_audit(
+        self, monkeypatch, handle, origin, basis,
+    ):
+        from fastapi import HTTPException
+
+        from core.foundry.authorization import create_envelope
+        from core.foundry.driver_native import GhostNativeDriver
+        from core.foundry.recipe_store import list_recipes
+        from core.foundry.vault import PersonaVault
+        from core.server.routers.foundry import (
+            RecordRecipeRequest, record_recipe_endpoint,
+        )
+
+        vault = PersonaVault()
+        persona = vault.add_persona(
+            label="owned alias", email="researcher+record@wearehackerone.com",
+        )
+        envelope = create_envelope(
+            researcher_identity="researcher", target_handle=handle,
+            authorized_origins=[origin], authorization_basis=basis,
+            allowed_workflows=["recorded_signup"],
+            disclosure_attestation=True,
+        )
+
+        async def forbidden_launch(*_args, **_kwargs):
+            raise AssertionError("H1 recipe recording reached native traffic")
+
+        monkeypatch.setattr(GhostNativeDriver, "launch", forbidden_launch)
+        request = RecordRecipeRequest(
+            service_handle="recorded_signup", name="record signup",
+            origin=origin + "/signup", envelope_id=envelope.envelope_id,
+            persona_id=persona.persona_id, visual_variant="classic",
+        )
+        with pytest.raises(HTTPException) as exc:
+            _run(record_recipe_endpoint(request, _=True))
+        assert exc.value.status_code == 409
+        assert exc.value.detail == "h1_signup_recording_requires_reviewed_recipe"
+        assert vault.audit_records(persona_id=persona.persona_id) == []
+        assert list_recipes() == []
+
     def test_authorized_recording_persists_inspectable_provenance(
         self, monkeypatch
     ):
         from core.foundry.driver_native import GhostNativeDriver
         from core.foundry.recipe_store import load_recipe
+        from core.foundry.vault import PersonaVault
         from core.server.routers import driver as driver_router
         from core.server.routers.foundry import record_recipe_endpoint
 
@@ -299,6 +357,10 @@ class TestRecordRecipeEndpoint:
         )
         assert recipe.challenge_steps()[0].challenge_kind.value == "email_code"
         assert all("vault-only-password" not in json.dumps(step.to_dict()) for step in recipe.steps)
+        assert any(
+            record.outcome == "success"
+            for record in PersonaVault().audit_records(persona_id=request.persona_id)
+        )
 
     def test_recording_ending_on_http_error_is_not_persisted(
         self, monkeypatch
@@ -869,6 +931,85 @@ class TestBehavioralAuthorizationEndpoint:
             "authorization_proposal"
         )
 
+    def test_independent_proof_refuses_unbound_native_sessions_before_traffic(
+        self, monkeypatch
+    ):
+        from fastapi import HTTPException
+        from core.server.routers.foundry import run_behavioral_authorization_endpoint
+        from core.wraith.bola_replay import SNDReplayTransport
+
+        request, source, peer = self._setup()
+        request._require_independent_witness = True
+        request._native_session_ids = {
+            source.persona_id: "shared-session",
+            peer.persona_id: "shared-session",
+        }
+
+        async def forbidden(*_args, **_kwargs):
+            raise AssertionError("invalid session binding reached native traffic")
+
+        monkeypatch.setattr(SNDReplayTransport, "send", forbidden)
+        monkeypatch.setattr(SNDReplayTransport, "send_bound", forbidden)
+        with pytest.raises(HTTPException) as exc:
+            _run(run_behavioral_authorization_endpoint(request, _=True))
+        assert exc.value.status_code == 409
+        assert exc.value.detail == "native proof session binding is unavailable"
+
+    def test_independent_proof_preempts_nonpromoting_generalized_dispatch(
+        self, monkeypatch
+    ):
+        from core.behavior.generalized_authorization_one_click import (
+            GeneralizedAuthorizationOneClickDispatcher,
+        )
+        from core.server.routers.foundry import run_behavioral_authorization_endpoint
+        from core.wraith.bola_replay import (
+            ReplayResponse, SessionBoundReplayResponse, SNDReplayTransport,
+        )
+
+        request, source, peer = self._setup()
+        request._require_independent_witness = True
+        request._native_session_ids = {
+            source.persona_id: "source-native-session",
+            peer.persona_id: "peer-native-session",
+        }
+        for name in (
+            "SENTINELFORGE_BEHAVIOR_PRIMARY",
+            "SENTINELFORGE_BEHAVIOR_PROOF_EXPERIMENT_ADMISSION",
+            "SENTINELFORGE_BEHAVIOR_GENERALIZED_AUTHORIZATION_EXECUTION",
+        ):
+            monkeypatch.setenv(name, "1")
+
+        async def forbidden_generalized(*_args, **_kwargs):
+            raise AssertionError("nonpromoting generalized dispatch preempted BOLA proof")
+
+        calls = []
+
+        async def send_bound(_transport, persona_id, session_id, replay_request):
+            assert session_id == request._native_session_ids[persona_id]
+            calls.append((persona_id, replay_request))
+            body = replay_request.body or ""
+            marker = (
+                "PeerPrivateMarker"
+                if persona_id == peer.persona_id or self.PEER_ID in body
+                else "SourcePrivateMarker"
+            )
+            return SessionBoundReplayResponse(
+                ReplayResponse(200, json.dumps({"owner": marker})),
+                persona_id,
+                session_id,
+            )
+
+        monkeypatch.setattr(
+            GeneralizedAuthorizationOneClickDispatcher, "run", forbidden_generalized,
+        )
+        monkeypatch.setattr(SNDReplayTransport, "send_bound", send_bound)
+        result = _run(run_behavioral_authorization_endpoint(request, _=True))
+
+        assert result["execution"]["legacy_verdict"] == "BOLA_CONFIRMED"
+        assert result["finding"] is not None
+        assert "generalized_authorization_one_click" not in result
+        assert len(calls) == 4
+
     def test_capability_effect_profile_is_inert_with_gate_off(self, monkeypatch):
         from core.behavior.capability_effect_evaluation import (
             CAPABILITY_EFFECT_EXECUTION_ENV,
@@ -1300,6 +1441,7 @@ class TestBehavioralAuthorizationEndpoint:
                 "target_url": f"{self.ORIGIN}/app",
                 "source_persona_id": source_persona.persona_id,
                 "peer_persona_id": peer_persona.persona_id,
+                "bind_native_sessions": True,
             }
             assert admissions[-1][0] == "outer"
             assert admissions[-1][1].source_receipt_id is None
@@ -3550,6 +3692,7 @@ class TestBehavioralAuthorizationEndpoint:
                 "target_url": f"{self.ORIGIN}/app",
                 "source_persona_id": source_persona.persona_id,
                 "peer_persona_id": peer_persona.persona_id,
+                "bind_native_sessions": True,
             }
             return (
                 driver.PersonaCaptureArtifact(
@@ -3604,6 +3747,333 @@ class TestBehavioralAuthorizationEndpoint:
         assert captures == 1
         assert len(traffic) == 3
         assert len(list((tmp_path / "behavioral_receipts").glob("*.json"))) == 2
+
+    @pytest.mark.parametrize("known_count", [0, 1])
+    def test_val_partial_pair_failure_aborts_dirty_and_recovers_known_capture(
+        self, monkeypatch, tmp_path, known_count,
+    ):
+        from fastapi import HTTPException
+
+        from core.behavior.active import CONTROLLED_WORKFLOW
+        from core.behavior import val_owned_cleanup as cleanup
+        from core.foundry.authorization import create_envelope
+        from core.foundry.vault import PersonaVault
+        from core.server.routers import driver
+        from core.server.routers.foundry import (
+            RunBehavioralAuthorizationFromURLRequest,
+            run_behavioral_authorization_from_url_endpoint,
+        )
+
+        origin = "https://app.sentinel-lab.test:8443"
+        vault = PersonaVault()
+        source = vault.add_persona(label="source", email="source@research.example")
+        peer = vault.add_persona(label="peer", email="peer@research.example")
+        envelope = create_envelope(
+            researcher_identity="researcher",
+            target_handle="owned VAL",
+            authorized_origins=[origin],
+            authorization_basis="owned local VAL",
+            allowed_workflows=[
+                CONTROLLED_WORKFLOW, cleanup.VAL_OWNED_CLEANUP_WORKFLOW,
+            ],
+            disclosure_attestation=True,
+        )
+        request = RunBehavioralAuthorizationFromURLRequest(
+            target_url=f"{origin}/capture/document-create-use",
+            envelope_id=envelope.envelope_id,
+            source_persona_id=source.persona_id,
+            peer_persona_id=peer.persona_id,
+        )
+        request._assessment_session_id = "scan-val-partial-test"
+        monkeypatch.setenv("SENTINELFORGE_BEHAVIOR_PRIMARY", "1")
+        monkeypatch.setattr(
+            cleanup.socket, "getaddrinfo",
+            lambda *_args, **_kwargs: [(None, None, None, "", ("127.0.0.1", 8443))],
+        )
+
+        async def validate_windows(_personas):
+            return None
+
+        async def capture_pair(**kwargs):
+            if known_count:
+                kwargs["on_artifact"](driver.PersonaCaptureArtifact(
+                    persona_id=source.persona_id,
+                    path="/private/source.jsonl",
+                    records=(),
+                    captured_bytes=0,
+                    limit_reached=False,
+                    page_url=request.target_url,
+                    session_id="source-native-session",
+                ))
+            raise driver.PersonaWindowUnavailable("peer capture failed")
+
+        recovered = []
+
+        async def partial_cleanup(**kwargs):
+            recovered.append(kwargs)
+            return cleanup.ValOwnedPartialCleanupResult(
+                known_document_absent=True,
+                delete_dispatched=True,
+                delete_status=0,
+                verification_status=404,
+            )
+
+        monkeypatch.setattr(driver, "ensure_capture_available", lambda: None)
+        monkeypatch.setattr(driver, "validate_persona_windows", validate_windows)
+        monkeypatch.setattr(driver, "capture_persona_pair", capture_pair)
+        monkeypatch.setattr(cleanup, "cleanup_val_owned_partial_capture", partial_cleanup)
+
+        with pytest.raises(HTTPException) as error:
+            _run(run_behavioral_authorization_from_url_endpoint(request, _=True))
+
+        assert error.value.status_code == 409
+        assert len(recovered) == known_count
+        if known_count:
+            assert recovered[0]["capture"].persona_id == source.persona_id
+            assert recovered[0]["persona"].persona_id == source.persona_id
+        receipts = list((tmp_path / "behavioral_receipts").glob("*.json"))
+        assert len(receipts) == 1
+        stored = json.loads(receipts[0].read_text(encoding="utf-8"))
+        assert stored["state"] == "aborted"
+        assert stored["outcome"] is None
+        assert stored["abort_reason"] == (
+            "val_owned_capture_incomplete_orphan_possible"
+        )
+
+    def test_native_url_capture_surfaces_cross_world_artifact_lead(
+        self, monkeypatch
+    ):
+        from core.behavior.native_capture_store import load_native_ordered_capture
+        from core.server.routers import driver
+        from core.server.routers.foundry import (
+            run_behavioral_authorization_from_url_endpoint,
+        )
+
+        request, _, source_persona, peer_persona = self._one_click_request()
+        monkeypatch.setenv("SENTINELFORGE_BEHAVIOR_PRIMARY", "1")
+        token = "invite_76c17b8f270e4a9bb92c"
+        source = {
+            "persona_id": source_persona.persona_id,
+            "method": "POST",
+            "url": f"{self.ORIGIN}/api/invites",
+            "response_status": 200,
+            "response_body": json.dumps({"invite_token": token}),
+        }
+        peer = {
+            "persona_id": peer_persona.persona_id,
+            "method": "POST",
+            "url": f"{self.ORIGIN}/api/invites/{token}/accept",
+            "response_status": 200,
+            "response_body": '{"joined":true}',
+        }
+
+        async def validate_windows(_persona_ids):
+            return None
+
+        async def capture_pair(**_kwargs):
+            return (
+                driver.PersonaCaptureArtifact(
+                    persona_id=source_persona.persona_id,
+                    path="/private/source.jsonl",
+                    records=(source,),
+                    captured_bytes=128,
+                    limit_reached=False,
+                    session_id="source-native-session",
+                ),
+                driver.PersonaCaptureArtifact(
+                    persona_id=peer_persona.persona_id,
+                    path="/private/peer.jsonl",
+                    records=(peer,),
+                    captured_bytes=128,
+                    limit_reached=False,
+                    session_id="peer-native-session",
+                ),
+                (),
+            )
+
+        monkeypatch.setattr(driver, "validate_persona_windows", validate_windows)
+        monkeypatch.setattr(driver, "capture_persona_pair", capture_pair)
+
+        result = _run(run_behavioral_authorization_from_url_endpoint(request, _=True))
+        duplicate = _run(run_behavioral_authorization_from_url_endpoint(request, _=True))
+
+        lineage = result["native_artifact_lineage"]
+        assert lineage["status"] == "analyzed"
+        assert lineage["candidate_count"] == 1
+        assert lineage["candidates"][0]["dependency_chain_status"] == "bound"
+        assert len(lineage["candidates"][0]["required_source_refs"]) == 2
+        assert lineage["finding_authority"] is False
+        assert lineage["promotion_authority"] is False
+        assert token not in json.dumps(lineage)
+        selected = load_native_ordered_capture(
+            lineage["capture_ref"],
+            expected_target_origin=self.ORIGIN,
+            expected_source_persona_id=source_persona.persona_id,
+            expected_peer_persona_id=peer_persona.persona_id,
+        )
+        assert selected.select_candidate(
+            lineage["candidates"][0]["candidate_id"]
+        ).candidate_id == lineage["candidates"][0]["candidate_id"]
+        assert token in selected.ordered_records[0]["response_body"]
+        assert token not in repr(selected)
+        assert duplicate["status"] == "already_executed"
+        assert duplicate["native_artifact_lineage"]["capture_ref"] == lineage["capture_ref"]
+        assert duplicate["native_artifact_lineage"]["candidates"][0]["candidate_id"] == (
+            lineage["candidates"][0]["candidate_id"]
+        )
+        assert token not in json.dumps(duplicate)
+
+    def test_openapi_draft_uses_only_the_selected_native_capture_document(self):
+        from fastapi import HTTPException
+
+        from core.behavior.native_artifact_lineage import (
+            prepare_native_ordered_artifact_leads,
+        )
+        from core.behavior.native_capture_store import (
+            load_native_ordered_capture,
+            remember_native_ordered_capture,
+        )
+        from core.server.routers.foundry import (
+            DraftDerivedArtifactOpenAPIRequest,
+            draft_derived_artifact_openapi_endpoint,
+        )
+
+        request, source_persona, peer_persona = self._setup()
+        token = "invite_76c17b8f270e4a9bb92c"
+        spec = json.dumps({
+            "openapi": "3.0.3",
+            "paths": {
+                "/api/invites": {
+                    "post": {
+                        "operationId": "issueInvite",
+                        "responses": {"200": {"description": "created"}},
+                    },
+                },
+                "/api/invites/{token}": {
+                    "parameters": [{
+                        "in": "path", "name": "token", "required": True,
+                        "schema": {"type": "string"},
+                    }],
+                    "get": {
+                        "operationId": "readInvite",
+                        "responses": {"200": {"description": "read"}},
+                    },
+                },
+            },
+        })
+        source = [
+            {
+                "id": "captured-openapi-document",
+                "persona_id": source_persona.persona_id,
+                "method": "GET",
+                "url": f"{self.ORIGIN}/openapi.json",
+                "response_status": 200,
+                "response_body": spec,
+            },
+            {
+                "persona_id": source_persona.persona_id,
+                "method": "POST",
+                "url": f"{self.ORIGIN}/api/invites",
+                "response_status": 200,
+                "response_body": json.dumps({"invite_token": token}),
+            },
+        ]
+        peer = [{
+            "persona_id": peer_persona.persona_id,
+            "method": "GET",
+            "url": f"{self.ORIGIN}/api/invites/{token}",
+            "response_status": 200,
+            "response_body": '{"visible":true}',
+        }]
+        prepared = prepare_native_ordered_artifact_leads(
+            source,
+            peer,
+            source_persona_id=source_persona.persona_id,
+            peer_persona_id=peer_persona.persona_id,
+            source_capture_persona_id=source_persona.persona_id,
+            peer_capture_persona_id=peer_persona.persona_id,
+            source_limit_reached=False,
+            peer_limit_reached=False,
+            scope_filter=lambda url: url.startswith(self.ORIGIN + "/"),
+        )
+        assert prepared.summary["candidate_count"] == 1
+        from core.foundry.authorization import get_envelope
+        envelope = get_envelope(request.envelope_id)
+        assert envelope is not None
+        assert remember_native_ordered_capture(
+            prepared,
+            target_origin=self.ORIGIN,
+            source_persona_id=source_persona.persona_id,
+            peer_persona_id=peer_persona.persona_id,
+            envelope_id=envelope.envelope_id,
+            envelope_signature=envelope.attestation_signature,
+        )
+        captured = load_native_ordered_capture(prepared.summary["capture_ref"])
+        ledger = captured.ledger()
+        document_source_ref = next(
+            item.source_ref for item in ledger.observations
+            if ledger._record(item.source_ref).get("url") == f"{self.ORIGIN}/openapi.json"
+        )
+        draft_request = DraftDerivedArtifactOpenAPIRequest(
+            target_origin=self.ORIGIN,
+            envelope_id=request.envelope_id,
+            source_persona_id=source_persona.persona_id,
+            peer_persona_id=peer_persona.persona_id,
+            capture_ref=prepared.summary["capture_ref"],
+            candidate_id=prepared.summary["candidates"][0]["candidate_id"],
+            document_source_ref=document_source_ref,
+        )
+
+        draft = _run(draft_derived_artifact_openapi_endpoint(draft_request, _=True))
+
+        assert draft["mode"] == "derived_artifact_openapi_draft_v1"
+        assert draft["route_bindings"]["producer"] is not None
+        assert draft["route_bindings"]["baseline"] is not None
+        assert "owned_creation_source_unselected" in draft["blockers"]
+        assert draft["profile_hints"]["locators"]["creation_resource_locator"] is None
+        assert draft["profile_hints"]["executable"] is False
+        assert draft["executable"] is False
+        assert draft["finding_authority"] is False
+        assert token not in json.dumps(draft)
+
+        draft_request.document_source_ref = prepared.summary["candidates"][0][
+            "producer_source_ref"
+        ]
+        with pytest.raises(HTTPException) as error:
+            _run(draft_derived_artifact_openapi_endpoint(draft_request, _=True))
+        assert error.value.status_code == 409
+        assert error.value.detail == "openapi_capture_document_invalid"
+
+        draft_request.document_source_ref = document_source_ref
+        draft_request.peer_persona_id = source_persona.persona_id
+        with pytest.raises(HTTPException) as error:
+            _run(draft_derived_artifact_openapi_endpoint(draft_request, _=True))
+        assert error.value.status_code == 409
+
+    def test_manual_paired_capture_does_not_infer_cross_world_order(self):
+        from core.server.routers.foundry import run_behavioral_authorization_endpoint
+
+        request, source_persona, peer_persona = self._setup()
+        token = "invite_76c17b8f270e4a9bb92c"
+        request.source_records = [{
+            "persona_id": source_persona.persona_id,
+            "method": "POST",
+            "url": f"{self.ORIGIN}/api/invites",
+            "response_status": 200,
+            "response_body": json.dumps({"invite_token": token}),
+        }]
+        request.peer_records = [{
+            "persona_id": peer_persona.persona_id,
+            "method": "POST",
+            "url": f"{self.ORIGIN}/api/invites/{token}/accept",
+            "response_status": 200,
+            "response_body": '{"joined":true}',
+        }]
+
+        result = _run(run_behavioral_authorization_endpoint(request, _=True))
+
+        assert "native_artifact_lineage" not in result
+        assert result["behavioral_shadow"]["artifact_lineage"]["candidates"] == []
 
     def test_one_click_graph_denial_replays_outer_receipt_without_capture(
         self,
@@ -5263,6 +5733,13 @@ class TestBehavioralAuthorizationEndpoint:
 
         async def send_command(payload, timeout=30.0):
             commands.append((payload, timeout))
+            if payload["command"] == "persona_session_binding":
+                persona_id = payload["args"]["persona"]
+                return {
+                    "persona_id": persona_id,
+                    "session_id": f"native-{persona_id}",
+                    "current_url": request.target_url,
+                }
             if payload["command"] == "navigate":
                 persona_id = payload["args"]["persona"]
                 record = records_by_persona[persona_id]
@@ -5310,14 +5787,22 @@ class TestBehavioralAuthorizationEndpoint:
             "validate_persona_windows",
             "current_url",
             "current_url",
+            "validate_persona_windows",
+            "persona_session_binding",
             "start_network_capture",
             "navigate",
             "stop_network_capture",
+            "validate_persona_windows",
+            "persona_session_binding",
             "interaction_controls",
             "current_url",
+            "validate_persona_windows",
+            "persona_session_binding",
             "start_network_capture",
             "navigate",
             "stop_network_capture",
+            "validate_persona_windows",
+            "persona_session_binding",
             "interaction_controls",
             "current_url",
             "script_resource_urls",
@@ -5325,7 +5810,7 @@ class TestBehavioralAuthorizationEndpoint:
         assert len(traffic) == 5
         assert traffic[0][1].url == source_url
         assert traffic[1][1].url == peer_url
-        assert len(list((tmp_path / "captures").glob("*.jsonl"))) == 2
+        assert not list((tmp_path / "captures").glob("*.jsonl"))
         assert driver.ACTIVE_CAPTURE_OWNER_ID is None
         assert driver.ACTIVE_CAPTURE_SESSION_ID is None
 
@@ -5540,6 +6025,39 @@ class TestRecipeEndpoints:
         listed = _run(list_recipes_endpoint(_=True))
         assert len(listed) == 1
         assert listed[0]["service_handle"] == "airtable"
+
+    def test_hand_authored_h1_recipe_is_reviewable_but_not_executed(self):
+        from core.server.routers.foundry import (
+            AddRecipeRequest, add_recipe_endpoint, list_recipes_endpoint,
+        )
+        from core.foundry.recipe_store import load_recipe
+
+        recipe = {
+            "service_handle": "example_signup",
+            "name": "Owned alias signup",
+            "origin": "https://stage.example.test",
+            "source": "hand-written",
+            "provenance": {
+                "h1_review_marker": "h1_active_review_sha256:" + "a" * 64,
+                "h1_researcher_username": "researcher",
+                "reviewed_url": "https://stage.example.test/signup",
+            },
+            "steps": [
+                {"kind": "navigate", "url": "https://stage.example.test/signup"},
+                {"kind": "fill", "selector": {"by": "css", "value": "#email"},
+                 "value_binding": "persona:email"},
+                {"kind": "click", "selector": {"by": "css", "value": "#submit"},
+                 "metadata": {"account_creation_submit": True}},
+            ],
+        }
+        added = _run(add_recipe_endpoint(AddRecipeRequest(recipe=recipe), _=True))
+        stored = load_recipe(added["recipe_id"])
+        assert stored is not None
+        assert stored.required_persona_fields == ["email"]
+        assert stored.provenance == recipe["provenance"]
+        listed = _run(list_recipes_endpoint(_=True))
+        assert listed[0]["h1_reviewable"] is True
+        assert listed[0]["source"] == "hand-written"
 
     def test_get_unknown_recipe_404(self):
         from core.server.routers.foundry import get_recipe_endpoint

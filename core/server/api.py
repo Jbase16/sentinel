@@ -384,7 +384,7 @@ async def health():
 
 
 # Import routers AFTER v1_router exists
-from core.server.routers import scans, ai, system, realtime, cortex, ghost, forge, verify, foundry, driver
+from core.server.routers import scans, ai, system, realtime, cortex, ghost, forge, verify, foundry, driver, derived_artifact, derived_artifact_one_use, val_derived_exemplar, val_derived_one_use_exemplar, h1_one_use_exemplar, h1_derived_exemplar, h1_derived_guided_capture, h1_owned_cleanup, h1_category_review, h1_signup_verification, h1_signup_acquisition, h1_provisioned_login, h1_signup_entry, h1_signup_readiness, h1_pending_signup_resume, h1_staged_submit_resume, h1_verified_signup_resume, h1_verified_identity_recheck, h1_signup_identity_shape, h1_doppler_workspace_setup, h1_doppler_workspace_cleanup, h1_doppler_owned_session_recovery, anonymous_one_use, h1_doppler_share_discovery, h1_doppler_share_trial  # noqa: E402
 
 v1_router.include_router(scans.router)
 v1_router.include_router(ai.router)
@@ -392,6 +392,31 @@ v1_router.include_router(system.router)
 v1_router.include_router(ghost.router, prefix="/ghost")
 v1_router.include_router(verify.router, prefix="/verify")
 v1_router.include_router(foundry.router, prefix="/foundry")
+v1_router.include_router(derived_artifact.router, prefix="/foundry")
+v1_router.include_router(derived_artifact_one_use.router, prefix="/foundry")
+v1_router.include_router(val_derived_exemplar.router, prefix="/foundry")
+v1_router.include_router(val_derived_one_use_exemplar.router, prefix="/foundry")
+v1_router.include_router(h1_one_use_exemplar.router, prefix="/foundry")
+v1_router.include_router(h1_derived_exemplar.router, prefix="/foundry")
+v1_router.include_router(h1_derived_guided_capture.router, prefix="/foundry")
+v1_router.include_router(h1_owned_cleanup.router, prefix="/foundry")
+v1_router.include_router(h1_category_review.router, prefix="/foundry")
+v1_router.include_router(h1_signup_verification.router, prefix="/foundry")
+v1_router.include_router(h1_signup_acquisition.router, prefix="/foundry")
+v1_router.include_router(h1_provisioned_login.router, prefix="/foundry")
+v1_router.include_router(h1_signup_entry.router, prefix="/foundry")
+v1_router.include_router(h1_signup_readiness.router, prefix="/foundry")
+v1_router.include_router(h1_pending_signup_resume.router, prefix="/foundry")
+v1_router.include_router(h1_staged_submit_resume.router, prefix="/foundry")
+v1_router.include_router(h1_verified_signup_resume.router, prefix="/foundry")
+v1_router.include_router(h1_verified_identity_recheck.router, prefix="/foundry")
+v1_router.include_router(h1_signup_identity_shape.router, prefix="/foundry")
+v1_router.include_router(h1_doppler_workspace_setup.router, prefix="/foundry")
+v1_router.include_router(h1_doppler_workspace_cleanup.router, prefix="/foundry")
+v1_router.include_router(h1_doppler_owned_session_recovery.router, prefix="/foundry")
+v1_router.include_router(anonymous_one_use.router, prefix="/foundry")
+v1_router.include_router(h1_doppler_share_discovery.router, prefix="/foundry")
+v1_router.include_router(h1_doppler_share_trial.router, prefix="/foundry")
 v1_router.include_router(driver.router, prefix="/driver")
 v1_router.include_router(forge.router)
 

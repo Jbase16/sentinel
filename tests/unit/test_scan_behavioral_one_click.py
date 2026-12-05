@@ -5,6 +5,7 @@ import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
 
+from core.base.scope import ScopeDecision
 from core.behavior.omission_confirmation import OmissionCapabilityFinding
 from core.errors import ErrorCode, SentinelError
 from core.server.routers.scans import (
@@ -154,6 +155,251 @@ def test_behavioral_one_click_requires_distinct_personas():
             source_persona_id=SOURCE_PERSONA_ID,
             peer_persona_id=SOURCE_PERSONA_ID,
         )
+
+
+def _h1_lineage_request(*, completion="behavioral_phase_only") -> ScanRequest:
+    return ScanRequest(
+        target="https://example.test/app",
+        mode="bug_bounty",
+        bounty_handle="example-program",
+        behavioral_one_click={
+            "mode": "h1_derived_artifact_capture",
+            "completion": completion,
+            "envelope_id": ENVELOPE_ID,
+            "source_persona_id": SOURCE_PERSONA_ID,
+            "peer_persona_id": PEER_PERSONA_ID,
+        },
+    )
+
+
+def test_h1_lineage_scan_requires_live_handle_and_phase_only_profile():
+    with pytest.raises(ValidationError, match="requires a live program handle"):
+        ScanRequest(
+            target="https://example.test/app",
+            mode="bug_bounty",
+            behavioral_one_click={
+                "mode": "h1_derived_artifact_capture",
+                "completion": "behavioral_phase_only",
+                "envelope_id": ENVELOPE_ID,
+                "source_persona_id": SOURCE_PERSONA_ID,
+                "peer_persona_id": PEER_PERSONA_ID,
+            },
+        )
+    with pytest.raises(ValidationError, match="behavioral_phase_only completion"):
+        _h1_lineage_request(completion="continue_scan")
+    with pytest.raises(ValidationError, match="forbids prior and active profiles"):
+        BehavioralOneClickProfile(
+            mode="h1_derived_artifact_capture",
+            completion="behavioral_phase_only",
+            envelope_id=ENVELOPE_ID,
+            source_persona_id=SOURCE_PERSONA_ID,
+            peer_persona_id=PEER_PERSONA_ID,
+            prior_source_records=[{"url": "https://example.test/app"}],
+            prior_peer_records=[{"url": "https://example.test/app"}],
+        )
+    assert _h1_lineage_request().behavioral_one_click.is_behavioral_phase_only
+
+
+def test_h1_peer_target_url_is_limited_to_h1_leads_profile():
+    peer_url = "https://example.test/workplace/22222222222222222222/getting-started"
+    profile = BehavioralOneClickProfile(
+        mode="h1_derived_artifact_capture",
+        completion="behavioral_phase_only",
+        envelope_id=ENVELOPE_ID,
+        source_persona_id=SOURCE_PERSONA_ID,
+        peer_persona_id=PEER_PERSONA_ID,
+        peer_target_url=peer_url,
+    )
+    assert profile.peer_target_url == peer_url
+    with pytest.raises(ValidationError, match="requires H1 derived artifact capture"):
+        BehavioralOneClickProfile(
+            envelope_id=ENVELOPE_ID,
+            source_persona_id=SOURCE_PERSONA_ID,
+            peer_persona_id=PEER_PERSONA_ID,
+            peer_target_url=peer_url,
+        )
+
+
+@pytest.mark.asyncio
+async def test_h1_lineage_scan_routes_to_witness_and_surfaces_only_refs(
+    monkeypatch,
+):
+    from core.server.routers import foundry, scans
+
+    owner_url = "https://example.test/workplace/11111111111111111111/getting-started"
+    peer_url = "https://example.test/workplace/22222222222222222222/getting-started"
+    state = ApplicationState()
+    state.scan_state = {"session_id": "behavioral-direct-session"}
+    monkeypatch.setattr(ApplicationState, "_instance", state)
+    def scope_filter(url):
+        return url in {owner_url, peer_url}
+    monkeypatch.setattr(
+        scans, "_behavioral_scan_scope_authorizer", lambda _session: scope_filter
+    )
+    session = _Session()
+    observed_attempts = []
+    secret = "raw-secret-must-not-escape"
+    lineage = {
+        "status": "analyzed",
+        "capture_ref": "native_ordered_capture:" + "a" * 64,
+        "candidate_count": 1,
+        "candidates": [{
+            "candidate_id": "artifact_lineage_candidate:" + "b" * 64,
+            "required_source_refs": ["source_ref:" + "c" * 64],
+            "raw_value": secret,
+        }],
+        "executable": False,
+        "finding_authority": False,
+        "promotion_authority": False,
+        "raw_records": secret,
+    }
+
+    async def execute(request, _):
+        assert _ is True
+        assert request.witness_only is True
+        assert request.h1_program_handle == "example-program"
+        assert request.envelope_id == ENVELOPE_ID
+        assert request.source_persona_id == SOURCE_PERSONA_ID
+        assert request.peer_persona_id == PEER_PERSONA_ID
+        assert request.peer_target_url == peer_url
+        assert request._scan_scope_filter is scope_filter
+        assert request.prior_source_records is None
+        assert request.role_monotonicity is None
+        assert request.capability_effect is None
+        assert request.workflow_effect is None
+        assert request.concurrency_effect is None
+        assert request._scan_attempt_id not in request.model_dump_json()
+        observed_attempts.append(request._scan_attempt_id)
+        return {
+            "kind": "cross_principal_witness_only",
+            "status": "captured_no_proposal",
+            "finding": None,
+            "finding_confirmed": False,
+            "finding_authority": False,
+            "promotion_authority": False,
+            "native_artifact_lineage": lineage,
+            "capture_pair": {"raw_value": secret},
+            "finding_ref": "unverified-finding-ref",
+        }
+
+    monkeypatch.setattr(
+        foundry, "run_behavioral_authorization_from_url_endpoint", execute
+    )
+    request = _h1_lineage_request()
+    request.target = owner_url
+    request.behavioral_one_click.peer_target_url = peer_url
+    await _run_behavioral_one_click_phase(request, session=session)
+    await _run_behavioral_one_click_phase(request, session=session)
+
+    assert len(observed_attempts) == 2
+    assert observed_attempts[0] == observed_attempts[1]
+    assert len(observed_attempts[0]) == 32
+    assert session.findings.added == []
+    summary = state.scan_state["behavioral_one_click"]
+    assert summary["status"] == "completed_no_finding"
+    assert summary["finding_id"] is None
+    assert summary["native_artifact_lineage"] == {
+        "status": "analyzed",
+        "capture_ref": "native_ordered_capture:" + "a" * 64,
+        "candidate_count": 1,
+        "candidates": [{
+            "candidate_id": "artifact_lineage_candidate:" + "b" * 64,
+            "required_source_refs": ["source_ref:" + "c" * 64],
+        }],
+        "executable": False,
+        "finding_authority": False,
+        "promotion_authority": False,
+    }
+    assert secret not in str(summary)
+    assert session.behavioral_one_click_summary == summary
+
+
+@pytest.mark.asyncio
+async def test_h1_lineage_scan_rejects_finding_or_unredacted_source_ref(monkeypatch):
+    from core.server.routers import foundry
+
+    state = ApplicationState()
+    state.scan_state = {"session_id": "behavioral-direct-session"}
+    monkeypatch.setattr(ApplicationState, "_instance", state)
+    session = _Session()
+    result = {
+        "kind": "cross_principal_witness_only",
+        "status": "captured_no_proposal",
+        "finding": None,
+        "finding_confirmed": False,
+        "finding_authority": False,
+        "promotion_authority": False,
+        "native_artifact_lineage": {
+            "status": "analyzed",
+            "capture_ref": "native_ordered_capture:" + "a" * 64,
+            "candidate_count": 1,
+            "candidates": [{
+                "candidate_id": "artifact_lineage_candidate:" + "b" * 64,
+                "required_source_refs": ["raw-bearer-token"],
+            }],
+            "executable": False,
+            "finding_authority": False,
+            "promotion_authority": False,
+        },
+    }
+
+    async def execute(_request, _):
+        return result
+
+    monkeypatch.setattr(
+        foundry, "run_behavioral_authorization_from_url_endpoint", execute
+    )
+    with pytest.raises(SentinelError, match="valid witness"):
+        await _run_behavioral_one_click_phase(_h1_lineage_request(), session=session)
+    assert session.findings.added == []
+    assert state.scan_state["behavioral_one_click"]["status"] == "refused"
+
+    result["native_artifact_lineage"]["candidates"][0]["required_source_refs"] = [
+        "source_ref:" + "c" * 64
+    ]
+    result["finding"] = {"id": "unverified-finding"}
+    with pytest.raises(SentinelError, match="valid witness"):
+        await _run_behavioral_one_click_phase(_h1_lineage_request(), session=session)
+    assert session.findings.added == []
+
+
+@pytest.mark.asyncio
+async def test_h1_lineage_scan_retains_no_effect_capture_without_candidates(monkeypatch):
+    from core.server.routers import foundry
+
+    state = ApplicationState()
+    state.scan_state = {"session_id": "behavioral-direct-session"}
+    monkeypatch.setattr(ApplicationState, "_instance", state)
+    session = _Session()
+
+    async def execute(_request, _):
+        return {
+            "kind": "cross_principal_witness_only",
+            "status": "captured_no_proposal",
+            "finding": None,
+            "finding_confirmed": False,
+            "finding_authority": False,
+            "promotion_authority": False,
+            "native_artifact_lineage": {
+                "status": "analyzed",
+                "capture_ref": "native_ordered_capture:" + "a" * 64,
+                "candidate_count": 0,
+                "candidates": [],
+                "executable": False,
+                "finding_authority": False,
+                "promotion_authority": False,
+            },
+        }
+
+    monkeypatch.setattr(
+        foundry, "run_behavioral_authorization_from_url_endpoint", execute
+    )
+    await _run_behavioral_one_click_phase(_h1_lineage_request(), session=session)
+    summary = state.scan_state["behavioral_one_click"]
+    assert summary["status"] == "completed_no_finding"
+    assert summary["native_artifact_lineage"]["candidate_count"] == 0
+    assert summary["native_artifact_lineage"]["candidates"] == []
+    assert session.findings.added == []
 
 
 def test_anonymous_passive_profile_forbids_persona_identities():
@@ -383,6 +629,7 @@ def test_behavioral_phase_summary_is_bounded_and_redacted():
             "execution": {
                 "status": "completed",
                 "cleanup_steps_completed": 2,
+                "requests_sent": 7,
                 "raw_response": "must-not-escape",
             },
             "capture_pair": {"raw": "must-not-escape"},
@@ -411,6 +658,7 @@ def test_behavioral_phase_summary_is_bounded_and_redacted():
         "profile_mode": None,
         "observation_classification": None,
         "observation_count": None,
+        "requests_sent": 7,
         "adaptive_execution_status": None,
         "independent_proof_status": None,
         "reason": None,
@@ -1083,6 +1331,7 @@ async def test_behavioral_one_click_denial_fails_before_scan_traffic(
         "profile_mode": None,
         "observation_classification": None,
         "observation_count": None,
+        "requests_sent": None,
         "adaptive_execution_status": None,
         "independent_proof_status": None,
         "reason": "signed workflow missing",
@@ -1209,9 +1458,9 @@ async def test_anonymous_passive_scan_skips_reasoning_tools_and_verification(
 
     session_id = await begin_scan_logic(
         ScanRequest(
-            target="https://example.test/",
+            target="https://example.test/app",
             mode="bug_bounty",
-            scope=["example.test"],
+            scope=["https://example.test"],
             scope_strict=True,
             behavioral_one_click={
                 "mode": "anonymous_passive",
@@ -1225,6 +1474,36 @@ async def test_anonymous_passive_scan_skips_reasoning_tools_and_verification(
     assert state.scan_state["status"] == "completed"
     assert session.status == "completed"
     assert reasoning_called is False
+    registry = session.scope_context.registry
+    assert registry.resolve("https://example.test/app").verdict == ScopeDecision.ALLOW
+    assert registry.resolve("https://example.test/other").verdict == ScopeDecision.ALLOW
+    assert registry.resolve("http://example.test/other").verdict != ScopeDecision.ALLOW
+    assert registry.resolve("https://example.test:444/other").verdict != ScopeDecision.ALLOW
+    assert registry.resolve("https://outside.test/app").verdict != ScopeDecision.ALLOW
+
+
+@pytest.mark.parametrize(
+    "scope_line",
+    ["https://example.test/only", "https://user@example.test"],
+)
+@pytest.mark.asyncio
+async def test_manual_url_scope_does_not_become_origin_without_bare_host(
+    monkeypatch, scope_line,
+):
+    state = ApplicationState()
+    monkeypatch.setattr(ApplicationState, "_instance", state)
+    monkeypatch.setattr(
+        "core.base.session.ScanSession",
+        lambda _target: pytest.fail("out-of-scope target must not create a session"),
+    )
+
+    with pytest.raises(SentinelError, match="outside the declared scope"):
+        await begin_scan_logic(ScanRequest(
+            target="https://example.test/app",
+            mode="bug_bounty",
+            scope=[scope_line],
+            scope_strict=True,
+        ))
 
 
 @pytest.mark.parametrize(

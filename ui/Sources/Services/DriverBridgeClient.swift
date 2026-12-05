@@ -2,15 +2,53 @@ import CryptoKit
 import Foundation
 import Combine
 import AppKit
+import WebKit
 
 enum DriverCommandPersona {
     static func identifier(for command: String, args: [String: Any]) -> String? {
         switch command {
-        case "click", "fill", "wait_for", "extract", "screenshot", "get_cookies":
+        case "click", "fill", "wait_for", "extract", "screenshot", "get_cookies",
+             "scroll_into_view",
+             "persona_session_binding":
             return args["persona"] as? String
         default:
             return nil
         }
+    }
+}
+
+enum PendingWindowClosePolicy {
+    static func admits(
+        pendingWindowId: String, sessionId: String, windowSessionId: String,
+        isPending: Bool, isDefaultWindow: Bool,
+        registeredWindow: AnyObject?, sessionWindow: AnyObject?
+    ) -> Bool {
+        guard pendingWindowId.count == 32,
+              pendingWindowId.allSatisfy({ "0123456789abcdef".contains($0) }),
+              !sessionId.isEmpty, sessionId.count <= 512,
+              sessionId.unicodeScalars.allSatisfy({ $0.value >= 32 && $0.value != 127 }),
+              windowSessionId == sessionId,
+              isPending, !isDefaultWindow,
+              let registeredWindow, let sessionWindow else {
+            return false
+        }
+        return registeredWindow === sessionWindow
+    }
+}
+
+enum BackgroundScrollSessionPolicy {
+    static func admits(
+        sessionId: String, windowSessionId: String,
+        registeredWindow: AnyObject?, sessionWindow: AnyObject?,
+        defaultWindow: AnyObject?
+    ) -> Bool {
+        guard !sessionId.isEmpty, sessionId.count <= 512,
+              windowSessionId == sessionId,
+              let registeredWindow, let sessionWindow else {
+            return false
+        }
+        return registeredWindow === sessionWindow
+            && registeredWindow !== defaultWindow
     }
 }
 
@@ -43,6 +81,7 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
     // lower-role sessions). Keep those exact windows addressable without
     // changing the ordinary persona default used by capture and legacy replay.
     private var personaSessionWindows: [String: [String: GhostBrowserWindow]] = [:]
+    private var pendingVerificationWindowIds: Set<String> = []
     
     private override init() {
         super.init()
@@ -147,16 +186,38 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
                     result = try await launchBrowser(args: launchArgs)
                 case "navigate":
                     if let url = args["url"] as? String {
+                        guard args["h1_research_username"] == nil
+                            || args["h1_research_username"] is String else {
+                            throw NSError(
+                                domain: "SND", code: 400,
+                                userInfo: [NSLocalizedDescriptionKey:
+                                    "h1_research_username must be a string"]
+                            )
+                        }
                         result = try await navigate(
                             url: url,
                             personaId: args["persona"] as? String,
-                            labCorrelationId: args["lab_correlation_id"] as? String
+                            labCorrelationId: args["lab_correlation_id"] as? String,
+                            h1ResearchUsername:
+                                args["h1_research_username"] as? String
                         )
                     }
                 case "click":
                     if let selector = args["selector"] as? [String: String] {
                         result = try await click(selector: selector, personaId: personaId)
                     }
+                case "scroll_into_view":
+                    guard let personaId,
+                          let sessionId = dict["session_id"] as? String,
+                          let selector = args["selector"] as? [String: String] else {
+                        throw NSError(domain: "SND", code: 400, userInfo: [
+                            NSLocalizedDescriptionKey:
+                                "bound persona, native session, and selector are required"
+                        ])
+                    }
+                    result = try await scrollIntoView(
+                        selector: selector, personaId: personaId, sessionId: sessionId
+                    )
                 case "fill":
                     if let selector = args["selector"] as? [String: String],
                        let value = args["value"] as? String {
@@ -200,9 +261,28 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
                                 "lockdown_mode must be a boolean"]
                         )
                     }
+                    guard args["challenge_resource_profile"] == nil
+                        || args["challenge_resource_profile"] is String else {
+                        throw NSError(
+                            domain: "SND", code: 400,
+                            userInfo: [NSLocalizedDescriptionKey:
+                                "challenge_resource_profile must be a string"]
+                        )
+                    }
+                    guard args["challenge_page_url"] == nil
+                        || args["challenge_page_url"] is String else {
+                        throw NSError(
+                            domain: "SND", code: 400,
+                            userInfo: [NSLocalizedDescriptionKey:
+                                "challenge_page_url must be a string"]
+                        )
+                    }
                     try await getBrowser().restrictToOrigins(
                         origins,
-                        lockdownMode: args["lockdown_mode"] as? Bool ?? false
+                        lockdownMode: args["lockdown_mode"] as? Bool ?? false,
+                        challengeResourceProfile:
+                            args["challenge_resource_profile"] as? String,
+                        challengePageURL: args["challenge_page_url"] as? String
                     )
                     result = "ok"
                 case "start_network_capture":
@@ -219,10 +299,19 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
                             ]
                         )
                     }
+                    guard args["allow_websockets"] == nil
+                        || args["allow_websockets"] is Bool else {
+                        throw NSError(
+                            domain: "SND", code: 400,
+                            userInfo: [NSLocalizedDescriptionKey:
+                                "allow_websockets must be a boolean"]
+                        )
+                    }
                     result = try await startNetworkCapture(
                         personaId: args["persona"] as? String,
                         captureSessionId: captureSessionId,
-                        targetURL: targetURL
+                        targetURL: targetURL,
+                        allowWebSockets: args["allow_websockets"] as? Bool ?? true
                     )
                 case "stop_network_capture":
                     result = try await stopNetworkCapture(personaId: args["persona"] as? String)
@@ -238,10 +327,78 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
                         )
                     }
                     result = try validatePersonaWindows(personaIds: personaIds)
+                case "persona_session_binding":
+                    guard let personaId = args["persona"] as? String,
+                          !personaId.isEmpty else {
+                        throw NSError(
+                            domain: "SND",
+                            code: 400,
+                            userInfo: [
+                                NSLocalizedDescriptionKey:
+                                    "persona is required"
+                            ]
+                        )
+                    }
+                    result = try await personaSessionBinding(personaId: personaId)
                 case "script_resource_urls":
                     result = try await scriptResourceURLs(
                         personaId: args["persona"] as? String
                     )
+                case "krisp_stage_signup_diagnostic":
+                    result = try await getBrowser().krispStageSignupDiagnostic()
+                case "h1_signup_page_diagnostic":
+                    guard let pendingId = args["persona"] as? String,
+                          let expectedOrigin = args["expected_origin"] as? String,
+                          pendingVerificationWindowIds.contains(pendingId),
+                          let browser = personaWindows[pendingId],
+                          dict["session_id"] as? String == browser.eventSessionId,
+                          !browser.eventSessionId.isEmpty else {
+                        throw NSError(domain: "SND", code: 409, userInfo: [
+                            NSLocalizedDescriptionKey:
+                                "H1 signup diagnostic pending window binding changed"
+                        ])
+                    }
+                    result = try await browser.h1SignupPageDiagnostic(
+                        expectedOrigin: expectedOrigin
+                    )
+                case "h1_signup_readiness_snapshot":
+                    let browser = try getBrowser()
+                    guard let pageURL = args["page_url"] as? String,
+                          dict["session_id"] as? String == browser.eventSessionId,
+                          !browser.eventSessionId.isEmpty else {
+                        throw NSError(domain: "SND", code: 409, userInfo: [
+                            NSLocalizedDescriptionKey:
+                                "H1 signup readiness session changed"
+                        ])
+                    }
+                    result = try await browser.h1SignupReadinessSnapshot(
+                        expectedPageURL: pageURL
+                    )
+                case "krisp_stage_recaptcha_probe":
+                    let browser = try getBrowser()
+                    guard dict["session_id"] as? String == browser.eventSessionId,
+                          let siteKey = args["site_key"] as? String else {
+                        throw NSError(domain: "SND", code: 409, userInfo: [
+                            NSLocalizedDescriptionKey: "Krisp challenge probe session changed"
+                        ])
+                    }
+                    result = try await browser.krispStageRecaptchaProbe(siteKey: siteKey)
+                case "start_krisp_signup_wire_diagnostic":
+                    let browser = try getBrowser()
+                    guard dict["session_id"] as? String == browser.eventSessionId else {
+                        throw NSError(domain: "SND", code: 409, userInfo: [
+                            NSLocalizedDescriptionKey: "Krisp wire session changed"
+                        ])
+                    }
+                    result = try browser.startKrispSignupWireDiagnostic()
+                case "krisp_signup_wire_snapshot":
+                    let browser = try getBrowser()
+                    guard dict["session_id"] as? String == browser.eventSessionId else {
+                        throw NSError(domain: "SND", code: 409, userInfo: [
+                            NSLocalizedDescriptionKey: "Krisp wire session changed"
+                        ])
+                    }
+                    result = browser.krispSignupWireSnapshot()
                 case "interaction_controls":
                     result = try await interactionControls(
                         personaId: args["persona"] as? String
@@ -311,7 +468,47 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
                             ]
                         )
                     }
-                    result = try retainBrowser(for: personaId)
+                    guard args["pending_verification"] == nil
+                        || args["pending_verification"] is Bool else {
+                        throw NSError(
+                            domain: "SND", code: 400,
+                            userInfo: [NSLocalizedDescriptionKey:
+                                "pending_verification must be a boolean"]
+                        )
+                    }
+                    result = try retainBrowser(
+                        for: personaId,
+                        pendingVerification: args["pending_verification"] as? Bool ?? false
+                    )
+                case "rekey_pending_window":
+                    guard let pendingWindowId = args["pending_window_id"] as? String,
+                          let personaId = args["persona_id"] as? String,
+                          let sessionId = args["session_id"] as? String else {
+                        throw NSError(
+                            domain: "SND", code: 400,
+                            userInfo: [NSLocalizedDescriptionKey:
+                                "pending window, persona, and session are required"]
+                        )
+                    }
+                    result = try rekeyPendingWindow(
+                        pendingWindowId: pendingWindowId,
+                        personaId: personaId,
+                        sessionId: sessionId
+                    )
+                case "close_pending_window":
+                    guard let pendingWindowId = args["pending_window_id"] as? String,
+                          let sessionId = args["session_id"] as? String,
+                          dict["session_id"] as? String == sessionId else {
+                        throw NSError(
+                            domain: "SND", code: 400,
+                            userInfo: [NSLocalizedDescriptionKey:
+                                "exact pending window and native session are required"]
+                        )
+                    }
+                    result = try closePendingWindow(
+                        pendingWindowId: pendingWindowId,
+                        sessionId: sessionId
+                    )
                 case "close":
                     result = try await closeBrowser()
                 case "get_cookies":
@@ -394,8 +591,12 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
         )
         let wc = NSWindowController(window: window)
         window.eventSessionId = args["session_id"] as? String ?? ""
-        wc.showWindow(nil)
-        window.makeKeyAndOrderFront(nil)
+        if SentinelBackgroundAutomation.enabled {
+            window.orderBack(nil)
+        } else {
+            wc.showWindow(nil)
+            window.makeKeyAndOrderFront(nil)
+        }
         
         self.currentBrowserWindowController = wc
         return "ok"
@@ -425,16 +626,51 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
     
     @MainActor private func navigate(
         url: String, personaId: String? = nil,
-        labCorrelationId: String? = nil
+        labCorrelationId: String? = nil,
+        h1ResearchUsername: String? = nil
     ) async throws -> String {
         let b = try getBrowser(personaId: personaId)
-        try await b.navigate(url: url, labCorrelationId: labCorrelationId)
+        try await b.navigate(
+            url: url, labCorrelationId: labCorrelationId,
+            h1ResearchUsername: h1ResearchUsername
+        )
         return "ok"
     }
     
     @MainActor private func click(selector: [String: String], personaId: String?) async throws -> String {
         let b = try getBrowser(personaId: personaId)
         try await b.click(selector: selector)
+        return "ok"
+    }
+
+    @MainActor
+    private func scrollIntoView(
+        selector: [String: String], personaId: String, sessionId: String
+    ) async throws -> String {
+        guard SentinelBackgroundAutomation.enabled,
+              let window = personaWindows[personaId],
+              BackgroundScrollSessionPolicy.admits(
+                  sessionId: sessionId,
+                  windowSessionId: window.eventSessionId,
+                  registeredWindow: window,
+                  sessionWindow: personaSessionWindows[personaId]?[sessionId],
+                  defaultWindow: currentBrowserWindowController?.window
+              ) else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "Background scroll native session changed"
+            ])
+        }
+        let pageURL = try await window.currentUrl()
+        try await window.scrollIntoView(selector: selector)
+        let currentURL = try await window.currentUrl()
+        guard personaWindows[personaId] === window,
+              personaSessionWindows[personaId]?[sessionId] === window,
+              window.eventSessionId == sessionId,
+              currentURL == pageURL else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "Background scroll native window changed"
+            ])
+        }
         return "ok"
     }
     
@@ -475,13 +711,15 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
     private func startNetworkCapture(
         personaId: String? = nil,
         captureSessionId: String,
-        targetURL: String
+        targetURL: String,
+        allowWebSockets: Bool = true
     ) async throws -> String {
         let b = try getBrowser(personaId: personaId)
         try await b.startNetworkCapture(
             personaId: personaId,
             captureSessionId: captureSessionId,
-            targetURL: targetURL
+            targetURL: targetURL,
+            allowWebSockets: allowWebSockets
         )
         return "ok"
     }
@@ -518,6 +756,42 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
             )
         }
         return "ok"
+    }
+
+    @MainActor
+    private func personaSessionBinding(personaId: String) async throws -> [String: String] {
+        let window = try getBrowser(personaId: personaId)
+        let sessionId = window.eventSessionId
+        guard !sessionId.isEmpty,
+              personaSessionWindows[personaId]?[sessionId] === window else {
+            throw NSError(
+                domain: "SND",
+                code: 409,
+                userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "persona window has no registered native session"
+                ]
+            )
+        }
+        let currentURL = try await window.currentUrl()
+        guard !currentURL.isEmpty,
+              personaWindows[personaId] === window,
+              window.eventSessionId == sessionId,
+              personaSessionWindows[personaId]?[sessionId] === window else {
+            throw NSError(
+                domain: "SND",
+                code: 409,
+                userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "persona native session changed or has no current URL"
+                ]
+            )
+        }
+        return [
+            "persona_id": personaId,
+            "session_id": sessionId,
+            "current_url": currentURL,
+        ]
     }
 
     @MainActor
@@ -589,8 +863,22 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
     }
 
     @MainActor
-    private func retainBrowser(for personaId: String) throws -> String {
+    private func retainBrowser(
+        for personaId: String, pendingVerification: Bool = false
+    ) throws -> String {
         let window = try getBrowser()
+        if pendingVerification {
+            guard Self.isLowerHexIdentifier(personaId),
+                  personaWindows[personaId] == nil,
+                  personaSessionWindows[personaId] == nil,
+                  !window.eventSessionId.isEmpty else {
+                throw NSError(
+                    domain: "SND", code: 409,
+                    userInfo: [NSLocalizedDescriptionKey:
+                        "pending verification window cannot be retained"]
+                )
+            }
+        }
         if let existing = personaWindows[personaId], existing !== window {
             // Session-bound windows remain isolated and addressable by their
             // opaque SND identity. An unbound/manual window still has the old
@@ -608,11 +896,18 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
             }
             personaSessionWindows[personaId, default: [:]][sessionId] = window
         }
-        bindOwnershipWitness(to: window, personaId: personaId)
-        window.title = "SND Window - retained persona"
+        if pendingVerification {
+            pendingVerificationWindowIds.insert(personaId)
+        } else {
+            bindOwnershipWitness(to: window, personaId: personaId)
+        }
+        window.title = pendingVerification
+            ? "SND Window - account verification pending"
+            : "SND Window - retained persona"
         window.observeClose { [weak self, weak window] in
             guard let self, let window else { return }
             if self.personaWindows[personaId] === window {
+                self.pendingVerificationWindowIds.remove(personaId)
                 self.personaWindows.removeValue(forKey: personaId)
             }
             if !sessionId.isEmpty,
@@ -627,6 +922,93 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
         }
         currentBrowserWindowController = nil
         return "ok"
+    }
+
+    private static func isLowerHexIdentifier(_ value: String) -> Bool {
+        value.count == 32 && value.allSatisfy {
+            $0.isHexDigit && !$0.isUppercase
+        }
+    }
+
+    @MainActor
+    private func rekeyPendingWindow(
+        pendingWindowId: String, personaId: String, sessionId: String
+    ) throws -> [String: String] {
+        guard Self.isLowerHexIdentifier(pendingWindowId),
+              Self.isLowerHexIdentifier(personaId),
+              pendingWindowId != personaId,
+              !sessionId.isEmpty,
+              pendingVerificationWindowIds.contains(pendingWindowId),
+              let window = personaWindows[pendingWindowId],
+              window.eventSessionId == sessionId,
+              personaSessionWindows[pendingWindowId]?[sessionId] === window,
+              personaWindows[personaId] == nil,
+              personaSessionWindows[personaId] == nil else {
+            throw NSError(
+                domain: "SND", code: 409,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "pending verification window binding changed"]
+            )
+        }
+        // MainActor serializes the move. A second call cannot find the pending
+        // registry entry, and no request or navigation occurs here.
+        personaWindows[personaId] = window
+        personaSessionWindows[personaId] = [sessionId: window]
+        personaWindows.removeValue(forKey: pendingWindowId)
+        personaSessionWindows.removeValue(forKey: pendingWindowId)
+        pendingVerificationWindowIds.remove(pendingWindowId)
+        bindOwnershipWitness(to: window, personaId: personaId)
+        window.title = "SND Window - verified persona"
+        window.observeClose { [weak self, weak window] in
+            guard let self, let window else { return }
+            if self.personaWindows[personaId] === window {
+                self.personaWindows.removeValue(forKey: personaId)
+            }
+            if self.personaSessionWindows[personaId]?[sessionId] === window {
+                self.personaSessionWindows[personaId]?.removeValue(forKey: sessionId)
+                if self.personaSessionWindows[personaId]?.isEmpty == true {
+                    self.personaSessionWindows.removeValue(forKey: personaId)
+                }
+            }
+        }
+        return ["persona_id": personaId, "session_id": sessionId]
+    }
+
+    @MainActor
+    private func closePendingWindow(
+        pendingWindowId: String, sessionId: String
+    ) throws -> [String: Any] {
+        let window = personaWindows[pendingWindowId]
+        guard PendingWindowClosePolicy.admits(
+            pendingWindowId: pendingWindowId,
+            sessionId: sessionId,
+            windowSessionId: window?.eventSessionId ?? "",
+            isPending: pendingVerificationWindowIds.contains(pendingWindowId),
+            isDefaultWindow: currentBrowserWindowController?.window === window,
+            registeredWindow: window,
+            sessionWindow: personaSessionWindows[pendingWindowId]?[sessionId]
+        ), let window else {
+            throw NSError(
+                domain: "SND", code: 409,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "pending verification window binding changed"]
+            )
+        }
+        window.close()
+        guard !pendingVerificationWindowIds.contains(pendingWindowId),
+              personaWindows[pendingWindowId] == nil,
+              personaSessionWindows[pendingWindowId] == nil else {
+            throw NSError(
+                domain: "SND", code: 409,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "pending verification window did not retire"]
+            )
+        }
+        return [
+            "pending_window_id": pendingWindowId,
+            "session_id": sessionId,
+            "closed": true,
+        ]
     }
     
     @MainActor private func getCookies(personaId: String?) async throws -> [String: String] {
@@ -644,6 +1026,50 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
             sendError(reqId: reqId, error: "persona is required")
             return
         }
+        guard args["mender_stage_own_user_jwt"] == nil
+            || args["mender_stage_own_user_jwt"] is Bool else {
+            sendError(reqId: reqId, error: "mender_stage_own_user_jwt must be a boolean")
+            return
+        }
+        guard args["omit_credentials"] == nil
+            || args["omit_credentials"] is Bool else {
+            sendError(reqId: reqId, error: "omit_credentials must be a boolean")
+            return
+        }
+        guard args["identity_verification"] == nil
+            || args["identity_verification"] is Bool else {
+            sendError(reqId: reqId, error: "identity_verification must be a boolean")
+            return
+        }
+        guard args["provisioned_identity_verification"] == nil
+            || args["provisioned_identity_verification"] is Bool else {
+            sendError(reqId: reqId, error: "provisioned_identity_verification must be a boolean")
+            return
+        }
+        guard args["krisp_stage_user_profile_bearer"] == nil
+            || args["krisp_stage_user_profile_bearer"] is Bool else {
+            sendError(reqId: reqId, error: "krisp_stage_user_profile_bearer must be a boolean")
+            return
+        }
+        let menderStageOwnUserJWT =
+            args["mender_stage_own_user_jwt"] as? Bool ?? false
+        let omitCredentials = args["omit_credentials"] as? Bool ?? false
+        let identityVerification = args["identity_verification"] as? Bool ?? false
+        let provisionedIdentityVerification =
+            args["provisioned_identity_verification"] as? Bool ?? false
+        let krispStageUserProfileBearer =
+            args["krisp_stage_user_profile_bearer"] as? Bool ?? false
+        if identityVerification && provisionedIdentityVerification {
+            sendError(reqId: reqId, error: "identity verification modes are exclusive")
+            return
+        }
+        if krispStageUserProfileBearer && (
+            !identityVerification || provisionedIdentityVerification
+                || menderStageOwnUserJWT || omitCredentials
+        ) {
+            sendError(reqId: reqId, error: "Krisp identity replay mode refused")
+            return
+        }
         let window = requiredSessionId.flatMap {
             personaSessionWindows[persona]?[$0]
         } ?? (requiredSessionId == nil ? personaWindows[persona] : nil)
@@ -659,7 +1085,81 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
             )
             return
         }
-        guard let requestedURL = args["url"] as? String,
+        let requestedURL = args["url"] as? String ?? ""
+        let method = args["method"] as? String ?? "POST"
+        if identityVerification || provisionedIdentityVerification {
+            guard let requiredSessionId,
+                  personaWindows[persona] === window,
+                  personaSessionWindows[persona]?[requiredSessionId] === window,
+                  window.eventSessionId == requiredSessionId,
+                  method == "GET",
+                  MenderStageOwnUserJWTPolicy.hasNoRequestBody(args["body"]),
+                  let headers = args["headers"] as? [String: String],
+                  !headers.keys.contains(where: {
+                      ["authorization", "cookie"].contains($0.lowercased())
+                  }) else {
+                sendError(reqId: reqId, error: "identity verification context refused")
+                return
+            }
+            if identityVerification && !pendingVerificationWindowIds.contains(persona) {
+                sendError(reqId: reqId, error: "pending identity window is unavailable")
+                return
+            }
+            if provisionedIdentityVerification && pendingVerificationWindowIds.contains(persona) {
+                sendError(reqId: reqId, error: "provisioned identity window is pending")
+                return
+            }
+        }
+        if omitCredentials && (
+            !(identityVerification || provisionedIdentityVerification)
+                || menderStageOwnUserJWT || krispStageUserProfileBearer
+        ) {
+            sendError(reqId: reqId, error: "anonymous identity control refused")
+            return
+        }
+        if krispStageUserProfileBearer {
+            let headers = args["headers"] as? [String: String] ?? [:]
+            guard KrispStageUserProfileBearerPolicy.admitsRequest(
+                method: method,
+                url: requestedURL,
+                headers: headers,
+                pendingWindowId: persona,
+                requiredSessionId: requiredSessionId,
+                windowSessionId: window.eventSessionId,
+                pendingWindowRegistered: pendingVerificationWindowIds.contains(persona)
+                    && personaWindows[persona] === window,
+                windowAdmitted: window.allowsKrispStageUserProfileBearerReplay()
+            ) else {
+                sendError(reqId: reqId, error: "Krisp identity replay context refused")
+                return
+            }
+        }
+        if menderStageOwnUserJWT {
+            guard MenderStageOwnUserJWTPolicy.hasNoRequestBody(args["body"]) else {
+                sendError(reqId: reqId, error: "Mender identity replay must not have a body")
+                return
+            }
+            guard args["headers"] == nil || args["headers"] is [String: String] else {
+                sendError(reqId: reqId, error: "Mender identity replay headers are invalid")
+                return
+            }
+            let headers = args["headers"] as? [String: String] ?? [:]
+            guard MenderStageOwnUserJWTPolicy.admitsRequest(
+                method: method,
+                url: requestedURL,
+                headers: headers,
+                pendingWindowId: persona,
+                requiredSessionId: requiredSessionId,
+                windowSessionId: window.eventSessionId,
+                pendingWindowRegistered: pendingVerificationWindowIds.contains(persona)
+                    && personaWindows[persona] === window,
+                windowAdmitted: window.allowsMenderStageOwnUserJWTReplay()
+            ) else {
+                sendError(reqId: reqId, error: "Mender identity replay context refused")
+                return
+            }
+        }
+        guard !requestedURL.isEmpty,
               window.isAuthorizedRequestURL(requestedURL) else {
             sendError(
                 reqId: reqId,
@@ -669,25 +1169,36 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
         }
         
         var requestHeaders = args["headers"] as? [String: String] ?? [:]
+        let exactKrispIdentityRequest = identityVerification
+            && requestedURL == KrispStageUserProfileBearerPolicy.identityURL
+            && pendingVerificationWindowIds.contains(persona)
+            && window.allowsKrispStageUserProfileBearerReplay()
         if let requiredSessionId {
             requestHeaders = requestHeaders.filter {
                 $0.key.caseInsensitiveCompare(
                     "X-Sentinel-Native-Session-Ref"
                 ) != .orderedSame
             }
-            let digest = SHA256.hash(
-                data: Data(requiredSessionId.utf8)
-            ).map { String(format: "%02x", $0) }.joined()
-            requestHeaders["X-Sentinel-Native-Session-Ref"] =
-                "native_session:\(digest)"
+            if !exactKrispIdentityRequest {
+                let digest = SHA256.hash(
+                    data: Data(requiredSessionId.utf8)
+                ).map { String(format: "%02x", $0) }.joined()
+                requestHeaders["X-Sentinel-Native-Session-Ref"] =
+                    "native_session:\(digest)"
+            }
         }
 
         let params: [String: Any] = [
             "url":     requestedURL,
-            "method":  args["method"]  as? String ?? "POST",
+            "method":  method,
             "headers": requestHeaders,
             "body":    args["body"]    as? String as Any,
             "maxResponseChars": args["max_response_chars"] as? Int as Any,
+            "menderStageOwnUserJwt": menderStageOwnUserJWT,
+            "krispStageUserProfileBearer": krispStageUserProfileBearer,
+            "omitCredentials": omitCredentials,
+            "identityVerification": identityVerification,
+            "provisionedIdentityVerification": provisionedIdentityVerification,
             // Fetch cannot expose each redirect hop portably. Keep it manual;
             // Python must re-admit a destination before issuing another call.
             "redirectMode": "manual",
@@ -695,16 +1206,59 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
         
         let js = """
         const p = args;
+        const requestHeaders = {...p.headers};
+        let tokenForReturnGuard = null;
+        if (p.menderStageOwnUserJwt) {
+            if (window.location.origin !== 'https://staging.hosted.mender.io' ||
+                p.url !== 'https://staging.hosted.mender.io/api/management/v1/useradm/users/me') {
+                throw new Error('Mender identity replay page changed');
+            }
+            let stored = null;
+            try { stored = JSON.parse(window.localStorage.getItem('JWT') ?? ''); }
+            catch (_) {}
+            const token = stored?.token;
+            const expiresAt = stored?.expiresAt;
+            const isoExpiry = typeof expiresAt === 'string' &&
+                /^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,3})?Z$/.test(expiresAt);
+            const expiresMs = isoExpiry ? Date.parse(expiresAt) : NaN;
+            if (typeof token !== 'string' || token.length < 20 ||
+                /\\s/.test(token) || !Number.isFinite(expiresMs) ||
+                expiresMs <= Date.now()) {
+                throw new Error('Mender identity replay JWT unavailable or expired');
+            }
+            requestHeaders.Authorization = `Bearer ${token}`;
+            tokenForReturnGuard = token;
+        }
+        if (p.krispStageUserProfileBearer) {
+            if (window.location.origin !== 'https://stage.app.krisp.ai' ||
+                p.url !== 'https://stage.api.krisp.ai/v2/user/profile/2') {
+                throw new Error('Krisp identity replay page changed');
+            }
+            const token = window.localStorage.getItem('auth');
+            if (typeof token !== 'string' || token.length < 20 ||
+                token.length > 8192 || !/^[A-Za-z0-9._-]+$/.test(token)) {
+                throw new Error('Krisp identity replay token unavailable');
+            }
+            requestHeaders.Authorization = `Bearer ${token}`;
+            tokenForReturnGuard = token;
+        }
         const resp = await fetch(p.url, {
-            method: p.method, headers: p.headers,
+            method: p.method, headers: requestHeaders,
             body: (p.method === 'GET' || p.method === 'HEAD') ? undefined : p.body,
-            credentials: 'include',
+            credentials: p.omitCredentials || p.krispStageUserProfileBearer
+                ? 'omit' : 'include',
             redirect: 'manual'
         });
-        const cap = Number.isInteger(p.maxResponseChars) && p.maxResponseChars > 0
+        const requestedCap = Number.isInteger(p.maxResponseChars) && p.maxResponseChars > 0
             ? p.maxResponseChars : 2097152;
-        async function readBounded(response, limit) {
+        const privilegedIdentity = p.menderStageOwnUserJwt || p.krispStageUserProfileBearer;
+        const cap = privilegedIdentity
+            ? Math.min(requestedCap, 65536) : requestedCap;
+        async function readBounded(response, limit, requireStream) {
             if (!response.body || typeof response.body.getReader !== 'function') {
+                if (requireStream) {
+                    throw new Error('identity response is not stream bounded');
+                }
                 const raw = await response.text();
                 return {text: raw.slice(0, limit), truncated: raw.length > limit};
             }
@@ -733,7 +1287,52 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
             }
             return {text: text, truncated: truncated};
         }
-        const captured = await readBounded(resp, cap);
+        if (privilegedIdentity && resp.status !== 200) {
+            return {status: resp.status, body: '', body_truncated: false};
+        }
+        const captured = await readBounded(resp, cap, privilegedIdentity);
+        if (p.menderStageOwnUserJwt) {
+            if (captured.truncated ||
+                captured.text.includes(String.fromCharCode(92) + 'u') ||
+                (captured.text.match(/"email"\\s*:/g) ?? []).length !== 1) {
+                throw new Error('Mender identity response is ambiguous or oversized');
+            }
+            let ownUser = null;
+            try { ownUser = JSON.parse(captured.text); } catch (_) {}
+            if (!ownUser || typeof ownUser !== 'object' || Array.isArray(ownUser) ||
+                typeof ownUser.email !== 'string' ||
+                ownUser.email.length < 3 || ownUser.email.length > 320 ||
+                ownUser.email.trim() !== ownUser.email ||
+                ownUser.email.includes(tokenForReturnGuard)) {
+                throw new Error('Mender identity response lacks one email');
+            }
+            return {
+                status: resp.status,
+                body: JSON.stringify({email: ownUser.email}),
+                body_truncated: false
+            };
+        }
+        if (p.krispStageUserProfileBearer) {
+            if (captured.truncated ||
+                captured.text.includes(String.fromCharCode(92) + 'u') ||
+                (captured.text.match(/"email"\\s*:/g) ?? []).length !== 1) {
+                throw new Error('Krisp identity response is ambiguous or oversized');
+            }
+            let profile = null;
+            try { profile = JSON.parse(captured.text); } catch (_) {}
+            const email = profile?.data?.email;
+            if (!profile || typeof profile !== 'object' ||
+                Array.isArray(profile) || typeof email !== 'string' ||
+                email.length < 3 || email.length > 320 ||
+                email.trim() !== email || email.includes(tokenForReturnGuard)) {
+                throw new Error('Krisp identity response lacks profile email');
+            }
+            return {
+                status: resp.status,
+                body: JSON.stringify({email}),
+                body_truncated: false
+            };
+        }
         const h = {}; resp.headers.forEach((v, k) => h[k] = v);
         return {
             status: resp.status,
@@ -744,14 +1343,76 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
         """
         
         do {
-            let result = try await window.callAsyncJavaScript(js, arguments: ["args": params], in: .page)
+            let world: WKContentWorld = identityVerification
+                || provisionedIdentityVerification || menderStageOwnUserJWT
+                ? .defaultClient : .page
+            let result = try await window.callAsyncJavaScript(
+                js, arguments: ["args": params], in: world
+            )
+            if menderStageOwnUserJWT {
+                guard let requiredSessionId,
+                      pendingVerificationWindowIds.contains(persona),
+                      personaWindows[persona] === window,
+                      personaSessionWindows[persona]?[requiredSessionId] === window,
+                      window.eventSessionId == requiredSessionId,
+                      window.allowsMenderStageOwnUserJWTReplay() else {
+                    sendError(reqId: reqId, error: "Mender identity replay session changed")
+                    return
+                }
+            }
+            if krispStageUserProfileBearer {
+                guard let requiredSessionId,
+                      pendingVerificationWindowIds.contains(persona),
+                      personaWindows[persona] === window,
+                      personaSessionWindows[persona]?[requiredSessionId] === window,
+                      window.eventSessionId == requiredSessionId,
+                      window.allowsKrispStageUserProfileBearerReplay() else {
+                    sendError(reqId: reqId, error: "Krisp identity replay session changed")
+                    return
+                }
+            }
+            if identityVerification {
+                guard let requiredSessionId,
+                      pendingVerificationWindowIds.contains(persona),
+                      personaWindows[persona] === window,
+                      personaSessionWindows[persona]?[requiredSessionId] === window,
+                      window.eventSessionId == requiredSessionId else {
+                    sendError(reqId: reqId, error: "identity verification session changed")
+                    return
+                }
+            }
+            if provisionedIdentityVerification {
+                guard let requiredSessionId,
+                      !pendingVerificationWindowIds.contains(persona),
+                      personaWindows[persona] === window,
+                      personaSessionWindows[persona]?[requiredSessionId] === window,
+                      window.eventSessionId == requiredSessionId else {
+                    sendError(reqId: reqId, error: "provisioned identity session changed")
+                    return
+                }
+            }
             var response = (result as? [String: Any]) ?? [:]
             if requiredSessionId != nil {
                 response["session_id"] = window.eventSessionId
+                response["auth_mode"] = omitCredentials
+                    ? (provisionedIdentityVerification
+                        ? "provisioned_anonymous_cookie_omit" : "anonymous_cookie_omit")
+                    : provisionedIdentityVerification
+                        ? "provisioned_cookie_only"
+                        : menderStageOwnUserJWT
+                            ? MenderStageOwnUserJWTPolicy.authMode
+                            : krispStageUserProfileBearer
+                                ? KrispStageUserProfileBearerPolicy.authMode
+                                : "cookie_only"
             }
             sendResponse(reqId: reqId, result: response)
         } catch {
-            sendError(reqId: reqId, error: "\(error)")
+            sendError(
+                reqId: reqId,
+                error: menderStageOwnUserJWT || krispStageUserProfileBearer
+                    ? "identity replay failed inside the native window"
+                    : "\(error)"
+            )
         }
     }
 }

@@ -95,10 +95,17 @@ class SessionBoundReplayResponse:
     response: ReplayResponse
     persona: str = field(repr=False)
     session_id: str = field(repr=False)
+    auth_mode: str = "cookie_only"
 
     def __post_init__(self) -> None:
         if not isinstance(self.response, ReplayResponse):
             raise TypeError("session-bound replay response is invalid")
+        if self.auth_mode not in {
+            "cookie_only", "mender_stage_own_user_jwt", "anonymous_cookie_omit",
+            "provisioned_cookie_only", "provisioned_anonymous_cookie_omit",
+            "krisp_stage_user_profile_bearer",
+        }:
+            raise ValueError("session-bound replay auth mode is invalid")
         for name, value in (
             ("persona", self.persona),
             ("session_id", self.session_id),
@@ -653,11 +660,18 @@ class SNDReplayTransport:
         persona: str,
         session_id: str,
         req: ReplayRequest,
+        *,
+        mender_stage_own_user_jwt: bool = False,
+        omit_credentials: bool = False,
+        identity_verification: bool = False,
+        provisioned_identity_verification: bool = False,
+        krisp_stage_user_profile_bearer: bool = False,
     ) -> SessionBoundReplayResponse:
         """Replay only if the retained persona window has this exact session."""
 
         import uuid
         from core.net.egress import admit_egress
+        from core.foundry.h1_staged_signup import MENDER_STAGE_OWN_USER_URL
         from core.server.routers.driver import (
             DriverCommandError,
             node_manager,
@@ -671,26 +685,92 @@ class SNDReplayTransport:
                 or any(ord(character) < 32 for character in value)
             ):
                 raise ValueError(f"native replay {name} is invalid")
+        if type(mender_stage_own_user_jwt) is not bool:
+            raise ValueError("native Mender JWT mode must be a bool")
+        if type(omit_credentials) is not bool:
+            raise ValueError("native credential-omit mode must be a bool")
+        if type(identity_verification) is not bool:
+            raise ValueError("native identity-verification mode must be a bool")
+        if type(provisioned_identity_verification) is not bool:
+            raise ValueError("native provisioned identity mode must be a bool")
+        if type(krisp_stage_user_profile_bearer) is not bool:
+            raise ValueError("native Krisp identity mode must be a bool")
+        if provisioned_identity_verification and (
+            identity_verification or mender_stage_own_user_jwt
+            or krisp_stage_user_profile_bearer
+        ):
+            raise ValueError("native identity modes cannot be combined")
+        if krisp_stage_user_profile_bearer and (
+            not identity_verification
+            or mender_stage_own_user_jwt
+            or omit_credentials
+            or req.method != "GET"
+            or req.url != "https://stage.api.krisp.ai/v2/user/profile/2"
+            or req.body is not None
+            or req.headers != {}
+        ):
+            raise ValueError("native Krisp identity mode requires exact safe GET")
+        if identity_verification and (
+            req.method != "GET"
+            or req.body is not None
+            or any(name.casefold() in {"authorization", "cookie"}
+                   for name in req.headers)
+        ):
+            raise ValueError("native identity verification requires a bounded GET")
+        if omit_credentials and (
+            not (identity_verification or provisioned_identity_verification)
+            or mender_stage_own_user_jwt
+            or req.method != "GET"
+            or req.body is not None
+            or any(name.casefold() in {"authorization", "cookie"}
+                   for name in req.headers)
+        ):
+            raise ValueError("native credential-omit mode requires an unauthenticated GET")
+        if provisioned_identity_verification and (
+            req.method != "GET"
+            or req.body is not None
+            or any(name.casefold() in {"authorization", "cookie"}
+                   for name in req.headers)
+        ):
+            raise ValueError("native provisioned identity verification requires a bounded GET")
+        if mender_stage_own_user_jwt and (
+            req.method != "GET"
+            or req.url != MENDER_STAGE_OWN_USER_URL
+            or req.body is not None
+            or any(name.casefold() == "authorization" for name in req.headers)
+        ):
+            raise ValueError("native Mender JWT mode requires exact own-user read")
         admit_egress(req.url, self.scope_filter)
         if req.redirect_mode != "manual":
             raise ValueError(
                 "native replay cannot follow redirects without per-hop admission"
             )
 
+        args = {
+            "persona": persona,
+            "session_id": session_id,
+            "method": req.method,
+            "url": req.url,
+            "headers": req.headers,
+            "body": req.body,
+            "max_response_chars": req.max_response_chars,
+            "redirect_mode": "manual",
+        }
+        if mender_stage_own_user_jwt:
+            args["mender_stage_own_user_jwt"] = True
+        if omit_credentials:
+            args["omit_credentials"] = True
+        if identity_verification:
+            args["identity_verification"] = True
+        if provisioned_identity_verification:
+            args["provisioned_identity_verification"] = True
+        if krisp_stage_user_profile_bearer:
+            args["krisp_stage_user_profile_bearer"] = True
         result = await node_manager.send_command(
             {
                 "request_id": uuid.uuid4().hex,
                 "command": "session_replay",
-                "args": {
-                    "persona": persona,
-                    "session_id": session_id,
-                    "method": req.method,
-                    "url": req.url,
-                    "headers": req.headers,
-                    "body": req.body,
-                    "max_response_chars": req.max_response_chars,
-                    "redirect_mode": "manual",
-                },
+                "args": args,
             },
             timeout=self.timeout,
         ) or {}
@@ -702,6 +782,17 @@ class SNDReplayTransport:
             raise DriverCommandError(
                 "native session-bound replay attestation mismatch"
             )
+        expected_auth_mode = (
+            "krisp_stage_user_profile_bearer" if krisp_stage_user_profile_bearer
+            else "provisioned_anonymous_cookie_omit"
+            if provisioned_identity_verification and omit_credentials
+            else "provisioned_cookie_only" if provisioned_identity_verification
+            else "anonymous_cookie_omit" if omit_credentials
+            else "mender_stage_own_user_jwt" if mender_stage_own_user_jwt
+            else "cookie_only"
+        )
+        if result.get("auth_mode", "cookie_only") != expected_auth_mode:
+            raise DriverCommandError("native replay auth mode attestation mismatch")
         return SessionBoundReplayResponse(
             response=ReplayResponse(
                 status=int(result.get("status", 0) or 0),
@@ -711,4 +802,5 @@ class SNDReplayTransport:
             ),
             persona=persona,
             session_id=actual_session_id,
+            auth_mode=expected_auth_mode,
         )

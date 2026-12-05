@@ -1,0 +1,633 @@
+"""One reviewed synthetic Share creation, then one private-link page observation.
+
+The two stages spend separate durable receipts. The page GET may affect the
+target's view count, so it is budgeted as a possible mutation. Neither stage
+reads or decrypts the secret, verifies expiry, or grants finding authority.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import math
+import time
+from dataclasses import dataclass
+from typing import Any, Mapping
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, ConfigDict, Field
+
+from core.behavior.doppler_share_crypto import (
+    DopplerShareCryptoDenied,
+    create_synthetic_share,
+)
+from core.behavior.doppler_share_private_store import (
+    DopplerPrivatePendingPayloadStore,
+    DopplerPrivateResponseStore,
+    DopplerPrivateShareStore,
+    DopplerPrivateStoreError,
+)
+from core.behavior.normalize import stable_hash
+from core.behavior.receipts import (
+    BehavioralReceiptStore,
+    ReceiptStoreError,
+    redacted_receipt_context,
+    request_fingerprint,
+)
+from core.bounty.h1_active_admission import (
+    H1ActiveAdmissionError,
+    fetch_h1_active_snapshot,
+)
+from core.bounty.h1_client import HackerOneClient
+from core.bounty.h1_request_pacing import H1RequestPacer
+from core.foundry.authorization import AuthorizationDenied, get_envelope
+from core.net.http_factory import create_async_client
+from core.safety.action_classifier import OWNED_CREATE, PRIVILEGE_MUTATION, SAFE_READ
+from core.safety.proof_budget import ProofBudget
+from core.server.routers import h1_doppler_share_discovery as discovery
+from core.server.routers.auth import verify_sensitive_token
+
+
+router = APIRouter(tags=["foundry"])
+ORIGIN = discovery.ORIGIN
+HOME = discovery.HOME
+SEND = discovery.SEND
+WORKFLOW = "h1_doppler_share_trial_v1"
+# The first discovery receipt recorded a dispatched one-day share POST at
+# 2026-12-04 13:19:22 UTC without a retained link. This gate only leaves the
+# requested day to elapse; it does not verify target expiry or cleanup.
+_CREATE_NOT_BEFORE_EPOCH = 1796476800  # 2026-12-05 13:20:00 UTC
+_PROFILE_REF = stable_hash("h1_doppler_share_trial", {
+    "schema_version": 1,
+    "target_origin": ORIGIN,
+    "reviewed_form_ref": discovery._FORM_REF,
+    "create": "one synthetic encrypted share, one view, one day",
+    "receive_page": "one exact private-link GET, possible view consumption",
+    "first_secret_read": False,
+    "create_not_before_epoch": _CREATE_NOT_BEFORE_EPOCH,
+})
+_TARGET_REF = stable_hash("h1_doppler_share_target", ORIGIN)
+# The first share attempt has no retained link. Requiring its exact spent
+# receipt in this same data root prevents an empty/wrong root from treating
+# the fixed time gate as a fresh mutation budget.
+_PRIOR_DISCOVERY_FINGERPRINT = (
+    "8664c30a4ba4d22bd179150582e776843c673267beb74a98da2c0069d8cd8f2e"
+)
+_PRIOR_DISCOVERY_REVIEW_REF = (
+    "h1_active_review_sha256:"
+    "a8d1c6b094e1c256d522bac8500c3cbeed43a40a59edb968ef96a148d7bb8cd4"
+)
+_CREATE_WORKFLOW = f"{WORKFLOW}:create:{_PROFILE_REF}"
+_RECEIVE_WORKFLOW = f"{WORKFLOW}:receive_page:{_PROFILE_REF}"
+_CREATE_FINGERPRINT = request_fingerprint({
+    "schema_version": 1,
+    "kind": "h1_doppler_share_trial_create",
+    "reviewed_trial_ref": _PROFILE_REF,
+    "target_origin": ORIGIN,
+})
+_MAX_VIEW_PAGE_BYTES = 16 * 1024
+
+
+class DopplerTrialDenied(ValueError):
+    """The exact one-share trial boundary cannot be satisfied."""
+
+
+def _now() -> float:
+    return time.time()
+
+
+async def _pace_after_create(updated_at: float) -> None:
+    """Bridge two one-use stages without depending on process-local pacer state."""
+
+    now = time.time()
+    if (
+        type(updated_at) is not float or not math.isfinite(updated_at)
+        or not math.isfinite(now)
+    ):
+        raise DopplerTrialDenied("doppler_trial_create_clock_invalid")
+    remaining = updated_at + 1.0 - now
+    if remaining > 1.5:
+        raise DopplerTrialDenied("doppler_trial_create_clock_invalid")
+    if remaining > 0:
+        await asyncio.sleep(remaining)
+        if time.time() < updated_at + 1.0:
+            raise DopplerTrialDenied("doppler_trial_create_clock_invalid")
+
+
+class TrialCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    envelope_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    reviewed_trial_ref: str = Field(
+        pattern=r"^h1_doppler_share_trial:[0-9a-f]{64}$"
+    )
+
+
+class TrialReceivePageRequest(TrialCreateRequest):
+    private_capture_ref: str = Field(
+        pattern=r"^h1_doppler_share_capture:[0-9a-f]{64}$"
+    )
+
+
+@dataclass
+class _CreateState:
+    post_dispatched: bool = False
+    pending_payload_ref: str | None = None
+    private_response_ref: str | None = None
+    private_capture_ref: str | None = None
+
+
+@dataclass
+class _ReceiveState:
+    get_dispatched: bool = False
+    private_page_ref: str | None = None
+
+
+def _envelope(envelope_id: str, workflow: str, researcher: str) -> Any:
+    envelope = get_envelope(envelope_id)
+    if envelope is None:
+        raise DopplerTrialDenied("doppler_trial_envelope_unavailable")
+    envelope.authorize_action(target_origin=ORIGIN, workflow=workflow)
+    if (
+        envelope.target_handle != "doppler"
+        or envelope.researcher_identity != researcher
+        or envelope.authorized_origins != [ORIGIN]
+        or envelope.provisioned_persona_ids_by_origin
+        or envelope.signup_persona_ids_by_origin
+        or envelope.signup_recipe_ids_by_origin
+        or envelope.signup_recipe_ids_by_origin_and_persona
+        or envelope.h1_capture_urls_by_origin_and_persona
+    ):
+        raise DopplerTrialDenied("doppler_trial_accountless_authority_invalid")
+    return envelope
+
+
+def _create_terminal(state: _CreateState, review_ref: str) -> dict[str, Any]:
+    return {
+        "kind": "h1_doppler_share_trial_create_terminal",
+        "schema_version": 1,
+        "target_ref": _TARGET_REF,
+        "reviewed_trial_ref": _PROFILE_REF,
+        "h1_review_ref": review_ref,
+        "post_dispatched": state.post_dispatched,
+        "one_day_requested": state.post_dispatched,
+        "orphaned_owned_state_possible": state.post_dispatched,
+        "pending_payload_ref": state.pending_payload_ref,
+        "private_response_ref": state.private_response_ref,
+        "private_capture_ref": state.private_capture_ref,
+        "finding_authority": False,
+        "promotion_authority": False,
+    }
+
+
+def _receive_fingerprint(capture_ref: str) -> str:
+    return request_fingerprint({
+        "schema_version": 1,
+        "kind": "h1_doppler_share_trial_receive_page",
+        "reviewed_trial_ref": _PROFILE_REF,
+        "source_capture_ref": capture_ref,
+    })
+
+
+def _prior_discovery_elapsed(receipts: BehavioralReceiptStore) -> None:
+    prior = receipts.load(_PRIOR_DISCOVERY_FINGERPRINT)
+    if (
+        prior is None or prior.state != "aborted"
+        or prior.receipt_id != f"behavioral-{_PRIOR_DISCOVERY_FINGERPRINT}"
+        or prior.abort_reason != "h1_doppler_share_discovery_incomplete"
+        or not isinstance(prior.terminal_evidence, Mapping)
+        or prior.terminal_evidence != {
+            "kind": "h1_doppler_share_discovery_terminal",
+            "schema_version": 1,
+            "target_ref": _TARGET_REF,
+            "reviewed_form_ref": discovery._FORM_REF,
+            "h1_review_ref": _PRIOR_DISCOVERY_REVIEW_REF,
+            "post_dispatched": True,
+            "one_day_requested": True,
+            "orphaned_owned_state_possible": True,
+            "finding_authority": False,
+            "promotion_authority": False,
+        }
+    ):
+        raise DopplerTrialDenied("doppler_trial_prior_receipt_unavailable")
+    if _now() < prior.updated_at + 24 * 60 * 60:
+        raise DopplerTrialDenied("doppler_trial_prior_share_wait")
+
+
+def _receive_terminal(
+    state: _ReceiveState, capture_ref: str, review_ref: str,
+) -> dict[str, Any]:
+    return {
+        "kind": "h1_doppler_share_trial_receive_page_terminal",
+        "schema_version": 1,
+        "target_ref": _TARGET_REF,
+        "reviewed_trial_ref": _PROFILE_REF,
+        "source_capture_ref": capture_ref,
+        "h1_review_ref": review_ref,
+        "get_dispatched": state.get_dispatched,
+        "possible_view_consumption": state.get_dispatched,
+        "private_page_ref": state.private_page_ref,
+        "orphaned_owned_state_possible": True,
+        "finding_authority": False,
+        "promotion_authority": False,
+    }
+
+
+@router.get("/h1-doppler-share-trial/profile")
+async def doppler_share_trial_profile(
+    _: bool = Depends(verify_sensitive_token),
+) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "target_origin": ORIGIN,
+        "reviewed_trial_ref": _PROFILE_REF,
+        "reviewed_form_ref": discovery._FORM_REF,
+        "create_workflow": _CREATE_WORKFLOW,
+        "receive_page_workflow": _RECEIVE_WORKFLOW,
+        "maximum_create_stage_requests": 2,
+        "maximum_create_stage_mutations": 1,
+        "create_not_before_epoch": _CREATE_NOT_BEFORE_EPOCH,
+        "prior_share_cleanup_verified": False,
+        "ambiguous_response_recovery_implemented": False,
+        "maximum_receive_page_requests": 1,
+        "receive_page_may_consume_view": True,
+        "first_secret_read_verified": False,
+        "expiry_verified": False,
+        "cleanup_verified": False,
+        "finding_authority": False,
+        "promotion_authority": False,
+    }
+
+
+@router.post("/h1-doppler-share-trial/create")
+async def create_doppler_share_trial(
+    req: TrialCreateRequest,
+    _: bool = Depends(verify_sensitive_token),
+) -> dict[str, Any]:
+    if req.reviewed_trial_ref != _PROFILE_REF:
+        raise HTTPException(status_code=409, detail="doppler_trial_profile_changed")
+    if _now() < _CREATE_NOT_BEFORE_EPOCH:
+        raise HTTPException(status_code=409, detail="doppler_trial_prior_share_wait")
+    try:
+        h1_client = HackerOneClient()
+        envelope = _envelope(
+            req.envelope_id, _CREATE_WORKFLOW,
+            h1_client.credential_username(),
+        )
+        receipts = BehavioralReceiptStore()
+        receipts.preflight()
+        _prior_discovery_elapsed(receipts)
+        private_store = DopplerPrivateShareStore()
+        private_store.preflight()
+        pending_store = DopplerPrivatePendingPayloadStore()
+        pending_store.preflight()
+        response_store = DopplerPrivateResponseStore()
+        response_store.preflight()
+        snapshot = await asyncio.to_thread(
+            fetch_h1_active_snapshot, h1_client,
+            handle="doppler", target_url=HOME,
+        )
+        admission = snapshot.admit(envelope)
+        if snapshot.target_origin != ORIGIN or not all(
+            admission.allows(url) for url in (HOME, SEND)
+        ):
+            raise DopplerTrialDenied("doppler_trial_h1_scope_denied")
+        review_ref = snapshot.required_basis_marker
+        reservation = receipts.reserve(
+            _CREATE_FINGERPRINT,
+            context=redacted_receipt_context(
+                target_origin=ORIGIN, envelope_id=envelope.envelope_id,
+                source_persona_id="anonymous", peer_persona_id="anonymous",
+            ),
+        )
+        if not reservation.created or reservation.reservation_token is None:
+            raise DopplerTrialDenied("doppler_trial_create_receipt_spent")
+        state = _CreateState()
+        try:
+            budget = ProofBudget(
+                max_total_requests=2, max_requests_per_endpoint=1,
+                max_cross_object_reads=0, max_privilege_mutations=0,
+                max_creates=1, allow_delete=False,
+                allow_real_user_data_access=False,
+            )
+            pacer = H1RequestPacer(minimum_interval_seconds=1.0)
+
+            def allowed(url: str) -> bool:
+                return bool(
+                    url in {HOME, SEND} and admission.allows(url)
+                    and envelope.is_approved()
+                    and envelope.authorized_origins == [ORIGIN]
+                    and envelope.permits_workflow(_CREATE_WORKFLOW)
+                )
+
+            async with create_async_client(
+                verify=True, trust_env=False, timeout=httpx.Timeout(20.0),
+            ) as client:
+                status, home_body, home_headers = await discovery._bounded_request(
+                    client, method="GET", url=HOME, authorize=allowed,
+                    limit=discovery._MAX_HOME_BYTES, pacer=pacer,
+                    budget=budget, action_class=SAFE_READ,
+                )
+                if (
+                    status != 200
+                    or "text/html" not in home_headers.get("content-type", "").lower()
+                ):
+                    raise DopplerTrialDenied("doppler_trial_homepage_unconfirmed")
+                csrf, page_ref = discovery._parse_page(home_body)
+                payload = create_synthetic_share()
+                form_body = {
+                    **payload.form_fields(),
+                    "expire_views": "1", "expire_days": "1", "_csrf": csrf,
+                }
+                if not discovery._synthetic_share_create_allowed(
+                    body=form_body, payload=payload, csrf=csrf,
+                ):
+                    raise DopplerTrialDenied("doppler_trial_synthetic_create_denied")
+                wire = json.dumps(form_body, separators=(",", ":")).encode("utf-8")
+                if len(wire) > 4096:
+                    raise DopplerTrialDenied("doppler_trial_create_body_too_large")
+                pending = pending_store.save_pending_payload(
+                    receipt_id=reservation.receipt.receipt_id,
+                    envelope_id=envelope.envelope_id,
+                    reviewed_form_ref=discovery._FORM_REF,
+                    h1_review_ref=review_ref, payload=payload,
+                )
+                state.pending_payload_ref = pending.pending_ref
+                await pacer.before_request()
+                current = await asyncio.to_thread(
+                    fetch_h1_active_snapshot, h1_client,
+                    handle="doppler", target_url=SEND,
+                )
+                refreshed = current.admit(
+                    envelope, expected_review_digest=snapshot.review_digest,
+                )
+                if (
+                    current.target_origin != ORIGIN
+                    or current.required_basis_marker != review_ref
+                    or not all(refreshed.allows(url) for url in (HOME, SEND))
+                ):
+                    raise DopplerTrialDenied("doppler_trial_h1_review_changed")
+
+                def post_allowed(url: str) -> bool:
+                    return bool(url == SEND and allowed(url) and refreshed.allows(url))
+
+                post_status, post_body, post_headers = await discovery._bounded_request(
+                    client, method="POST", url=SEND, authorize=post_allowed,
+                    limit=discovery._MAX_POST_BYTES, pacer=pacer,
+                    budget=budget, action_class=OWNED_CREATE, body=wire,
+                    on_dispatch=lambda: setattr(state, "post_dispatched", True),
+                    pacer_slot_reserved=True,
+                )
+                diagnostic = response_store.save_response(
+                    receipt_id=reservation.receipt.receipt_id,
+                    envelope_id=envelope.envelope_id,
+                    reviewed_form_ref=discovery._FORM_REF,
+                    h1_review_ref=review_ref, status=post_status,
+                    headers=post_headers, body=post_body,
+                )
+                state.private_response_ref = diagnostic.diagnostic_ref
+                if not discovery._json_response_media_type(post_headers):
+                    raise DopplerTrialDenied("doppler_trial_create_media_type_unconfirmed")
+                link = discovery._creation_link(post_body, post_status, payload)
+                if not refreshed.allows(link.request_url):
+                    raise DopplerTrialDenied("doppler_trial_link_scope_unreviewed")
+                captured = private_store.save(
+                    receipt_id=reservation.receipt.receipt_id,
+                    envelope_id=envelope.envelope_id,
+                    reviewed_form_ref=discovery._FORM_REF,
+                    h1_review_ref=review_ref, payload=payload, link=link,
+                )
+                state.private_capture_ref = captured.capture_ref
+                outcome = {
+                    "kind": "h1_doppler_share_trial_create",
+                    "schema_version": 1,
+                    "status": "created_link_observed",
+                    "target_ref": _TARGET_REF,
+                    "reviewed_trial_ref": _PROFILE_REF,
+                    "reviewed_form_ref": discovery._FORM_REF,
+                    "h1_review_ref": review_ref,
+                    "page_ref": page_ref,
+                    "create_response_ref": stable_hash(
+                        "h1_doppler_share_response", {
+                            "receipt_id": reservation.receipt.receipt_id,
+                            "status": post_status,
+                            "response_sha256": hashlib.sha256(post_body).hexdigest(),
+                        },
+                    ),
+                    "private_capture_ref": captured.capture_ref,
+                    "pending_payload_ref": pending.pending_ref,
+                    "private_response_ref": diagnostic.diagnostic_ref,
+                    "application_request_count": 2,
+                    "mutation_request_count": 1,
+                    "one_view_requested": True,
+                    "one_day_requested": True,
+                    "expiry_verified": False,
+                    "cleanup_verified": False,
+                    "orphaned_owned_state_possible": True,
+                    "finding_authority": False,
+                    "promotion_authority": False,
+                }
+            completed = receipts.complete(
+                _CREATE_FINGERPRINT,
+                reservation_token=reservation.reservation_token,
+                outcome=outcome,
+            )
+        except BaseException:
+            try:
+                receipts.abort(
+                    _CREATE_FINGERPRINT,
+                    reservation_token=reservation.reservation_token,
+                    reason="h1_doppler_share_trial_create_incomplete",
+                    terminal_evidence=_create_terminal(state, review_ref),
+                )
+            except ReceiptStoreError:
+                pass
+            raise
+        if completed.outcome is None:
+            raise DopplerTrialDenied("doppler_trial_create_receipt_unavailable")
+        return {"receipt_id": completed.receipt_id, **completed.outcome}
+    except (
+        AuthorizationDenied, DopplerTrialDenied,
+        discovery.DopplerDiscoveryDenied, DopplerShareCryptoDenied,
+        DopplerPrivateStoreError, H1ActiveAdmissionError,
+        ReceiptStoreError, ValueError,
+    ) as exc:
+        detail = str(exc) if isinstance(exc, DopplerTrialDenied) else "doppler_trial_create_denied"
+        raise HTTPException(status_code=409, detail=detail) from exc
+
+
+@router.post("/h1-doppler-share-trial/receive-page")
+async def observe_doppler_share_receive_page(
+    req: TrialReceivePageRequest,
+    _: bool = Depends(verify_sensitive_token),
+) -> dict[str, Any]:
+    if req.reviewed_trial_ref != _PROFILE_REF:
+        raise HTTPException(status_code=409, detail="doppler_trial_profile_changed")
+    try:
+        h1_client = HackerOneClient()
+        envelope = _envelope(
+            req.envelope_id, _RECEIVE_WORKFLOW,
+            h1_client.credential_username(),
+        )
+        receipts = BehavioralReceiptStore()
+        receipts.preflight()
+        created = receipts.load(_CREATE_FINGERPRINT)
+        if (
+            created is None or created.state != "completed"
+            or not isinstance(created.outcome, Mapping)
+            or created.outcome.get("kind") != "h1_doppler_share_trial_create"
+            or created.outcome.get("reviewed_trial_ref") != _PROFILE_REF
+            or created.outcome.get("private_capture_ref") != req.private_capture_ref
+        ):
+            raise DopplerTrialDenied("doppler_trial_create_proof_unavailable")
+        private_store = DopplerPrivateShareStore()
+        capture = private_store.load(req.private_capture_ref)
+        if (
+            capture.receipt_id != created.receipt_id
+            or capture.reviewed_form_ref != discovery._FORM_REF
+            or capture.capture_ref != req.private_capture_ref
+            or capture.h1_review_ref != created.outcome.get("h1_review_ref")
+        ):
+            raise DopplerTrialDenied("doppler_trial_capture_binding_changed")
+        source_envelope = get_envelope(capture.envelope_id)
+        if (
+            source_envelope is None
+            or source_envelope.envelope_id != capture.envelope_id
+            or not source_envelope.signature_is_valid()
+            or source_envelope.target_handle != "doppler"
+            or source_envelope.authorized_origins != [ORIGIN]
+            or not source_envelope.permits_workflow(_CREATE_WORKFLOW)
+            or source_envelope.researcher_identity != envelope.researcher_identity
+        ):
+            raise DopplerTrialDenied("doppler_trial_researcher_binding_changed")
+        response_store = DopplerPrivateResponseStore()
+        response_store.preflight()
+        url = capture.link.request_url
+        snapshot = await asyncio.to_thread(
+            fetch_h1_active_snapshot, h1_client,
+            handle="doppler", target_url=url,
+        )
+        admission = snapshot.admit(envelope)
+        if snapshot.target_origin != ORIGIN or not admission.allows(url):
+            raise DopplerTrialDenied("doppler_trial_receive_scope_denied")
+        review_ref = snapshot.required_basis_marker
+        fingerprint = _receive_fingerprint(req.private_capture_ref)
+        reservation = receipts.reserve(
+            fingerprint,
+            context=redacted_receipt_context(
+                target_origin=ORIGIN, envelope_id=envelope.envelope_id,
+                source_persona_id="anonymous", peer_persona_id="anonymous",
+            ),
+        )
+        if not reservation.created or reservation.reservation_token is None:
+            raise DopplerTrialDenied("doppler_trial_receive_receipt_spent")
+        state = _ReceiveState()
+        try:
+            budget = ProofBudget(
+                max_total_requests=1, max_requests_per_endpoint=1,
+                max_cross_object_reads=0, max_privilege_mutations=1,
+                max_creates=0, allow_delete=False,
+                allow_real_user_data_access=False,
+            )
+            pacer = H1RequestPacer(minimum_interval_seconds=1.0)
+            await _pace_after_create(created.updated_at)
+            await pacer.before_request()
+            current = await asyncio.to_thread(
+                fetch_h1_active_snapshot, h1_client,
+                handle="doppler", target_url=url,
+            )
+            refreshed = current.admit(
+                envelope, expected_review_digest=snapshot.review_digest,
+            )
+            if (
+                current.target_origin != ORIGIN
+                or current.required_basis_marker != review_ref
+                or not refreshed.allows(url)
+            ):
+                raise DopplerTrialDenied("doppler_trial_receive_review_changed")
+
+            def allowed(target: str) -> bool:
+                return bool(
+                    target == url and admission.allows(target)
+                    and refreshed.allows(target)
+                    and envelope.is_approved()
+                    and envelope.authorized_origins == [ORIGIN]
+                    and envelope.permits_workflow(_RECEIVE_WORKFLOW)
+                )
+
+            async with create_async_client(
+                verify=True, trust_env=False, timeout=httpx.Timeout(20.0),
+            ) as client:
+                status, page_body, page_headers = await discovery._bounded_request(
+                    client, method="GET", url=url, authorize=allowed,
+                    limit=_MAX_VIEW_PAGE_BYTES, pacer=pacer,
+                    budget=budget, action_class=PRIVILEGE_MUTATION,
+                    on_dispatch=lambda: setattr(state, "get_dispatched", True),
+                    pacer_slot_reserved=True,
+                )
+            diagnostic = response_store.save_response(
+                receipt_id=reservation.receipt.receipt_id,
+                envelope_id=envelope.envelope_id,
+                reviewed_form_ref=discovery._FORM_REF,
+                h1_review_ref=review_ref, status=status,
+                headers=page_headers, body=page_body,
+            )
+            state.private_page_ref = diagnostic.diagnostic_ref
+            if (
+                status != 200
+                or "text/html" not in page_headers.get("content-type", "").lower()
+            ):
+                raise DopplerTrialDenied("doppler_trial_receive_page_unconfirmed")
+            outcome = {
+                "kind": "h1_doppler_share_trial_receive_page",
+                "schema_version": 1,
+                "status": "receive_page_observed",
+                "target_ref": _TARGET_REF,
+                "reviewed_trial_ref": _PROFILE_REF,
+                "source_capture_ref": req.private_capture_ref,
+                "h1_review_ref": review_ref,
+                "private_page_ref": diagnostic.diagnostic_ref,
+                "page_body_sha256": hashlib.sha256(page_body).hexdigest(),
+                "application_request_count": 1,
+                "possible_view_consumption": True,
+                "first_secret_read_verified": False,
+                "expiry_verified": False,
+                "cleanup_verified": False,
+                "finding_authority": False,
+                "promotion_authority": False,
+            }
+            completed = receipts.complete(
+                fingerprint,
+                reservation_token=reservation.reservation_token,
+                outcome=outcome,
+            )
+        except BaseException:
+            try:
+                receipts.abort(
+                    fingerprint,
+                    reservation_token=reservation.reservation_token,
+                    reason="h1_doppler_share_trial_receive_page_incomplete",
+                    terminal_evidence=_receive_terminal(
+                        state, req.private_capture_ref, review_ref,
+                    ),
+                )
+            except ReceiptStoreError:
+                pass
+            raise
+        if completed.outcome is None:
+            raise DopplerTrialDenied("doppler_trial_receive_receipt_unavailable")
+        return {"receipt_id": completed.receipt_id, **completed.outcome}
+    except (
+        AuthorizationDenied, DopplerTrialDenied,
+        discovery.DopplerDiscoveryDenied, DopplerPrivateStoreError,
+        H1ActiveAdmissionError, ReceiptStoreError, ValueError,
+    ) as exc:
+        detail = str(exc) if isinstance(exc, DopplerTrialDenied) else "doppler_trial_receive_denied"
+        raise HTTPException(status_code=409, detail=detail) from exc
+
+
+__all__ = [
+    "router", "TrialCreateRequest", "TrialReceivePageRequest",
+]

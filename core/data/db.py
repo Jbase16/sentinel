@@ -408,6 +408,118 @@ class Database:
         _require_explicit_session_id(session_data.get("id"))
         self.blackbox.fire_and_forget(self._save_session_impl, session_data)
 
+    async def insert_h1_assessment_session(
+        self, *, session_id: str, target_origin: str,
+        report_review: Dict[str, Any],
+    ) -> None:
+        """Commit a new H1 review row before its canonical finding can exist.
+
+        This path deliberately has no upsert: a colliding session must never
+        overwrite an existing report hold or other session metadata.
+        """
+
+        session_id = _require_explicit_session_id(session_id)
+        if (
+            len(session_id) > 128
+            or not isinstance(target_origin, str)
+            or not target_origin
+            or len(target_origin) > 2048
+            or not isinstance(report_review, dict)
+            or set(report_review) != {
+                "schema_version", "source", "review_digest",
+                "report_prohibitions_count", "report_hold",
+                "automatic_report_eligible", "automatic_submission_eligible",
+            }
+            or type(report_review.get("schema_version")) is not int
+            or report_review["schema_version"] != 1
+            or report_review.get("source") != "h1_active_scope"
+            or not isinstance(report_review.get("review_digest"), str)
+            or len(report_review["review_digest"]) != 64
+            or any(char not in "0123456789abcdef" for char in report_review["review_digest"])
+            or type(report_review.get("report_prohibitions_count")) is not int
+            or not 0 <= report_review["report_prohibitions_count"] <= 10_000
+            or type(report_review.get("report_hold")) is not bool
+            or report_review["report_hold"] != (report_review["report_prohibitions_count"] > 0)
+            or report_review.get("automatic_report_eligible") is not False
+            or report_review.get("automatic_submission_eligible") is not False
+        ):
+            raise ValueError("HackerOne assessment review row is invalid")
+        await self.init()
+        async with self._db_lock:
+            if self._db_connection is None:
+                raise RuntimeError("HackerOne assessment database is unavailable")
+            await self._db_connection.execute(
+                "INSERT INTO sessions "
+                "(id, target, status, logs, h1_report_review) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    session_id, target_origin, "assessment_reviewed", "[]",
+                    json.dumps(report_review, sort_keys=True, separators=(",", ":")),
+                ),
+            )
+            await self._db_connection.commit()
+
+    async def insert_h1_category_review(self, record: Dict[str, Any]) -> None:
+        """Append one signed finding-specific decision without rewriting the hold."""
+
+        from core.bounty.h1_category_review import (
+            validate_h1_category_review_record,
+        )
+
+        material = record.get("material") if isinstance(record, dict) else None
+        if not isinstance(material, dict):
+            raise ValueError("HackerOne category review is invalid")
+        session_id = material.get("session_id")
+        finding_id = material.get("finding_id")
+        review_ref = record.get("review_ref")
+        if (
+            not isinstance(session_id, str)
+            or not isinstance(finding_id, str)
+            or not isinstance(review_ref, str)
+        ):
+            raise ValueError("HackerOne category review is invalid")
+        serialized = json.dumps(record, sort_keys=True, separators=(",", ":"))
+        if len(serialized.encode("utf-8")) > 256_000:
+            raise ValueError("HackerOne category review exceeds the stored bound")
+        await self.init()
+        async with self._db_lock:
+            if self._db_connection is None:
+                raise RuntimeError("HackerOne category review database is unavailable")
+            row = await (
+                await self._db_connection.execute(
+                    "SELECT target, h1_report_review FROM sessions WHERE id = ?",
+                    (session_id,),
+                )
+            ).fetchone()
+            if row is None or row[0] != material.get("target_origin"):
+                raise ValueError("HackerOne category session is unavailable")
+            try:
+                session_review = json.loads(row[1])
+                if (
+                    type(session_review) is not dict
+                    or session_review.get("schema_version") != 1
+                    or session_review.get("source") != "h1_active_scope"
+                    or session_review.get("report_hold") is not True
+                ):
+                    raise ValueError("HackerOne category session review is invalid")
+                validate_h1_category_review_record(
+                    record,
+                    session_review_digest=session_review["review_digest"],
+                    session_prohibitions_count=session_review["report_prohibitions_count"],
+                    expected_session_id=session_id,
+                    expected_finding_id=finding_id,
+                    expected_finding_commitment=material["finding_commitment"],
+                    expected_original_envelope_id=material["original_envelope_id"],
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError("HackerOne category session review is invalid") from exc
+            await self._db_connection.execute(
+                "INSERT INTO h1_report_category_reviews "
+                "(session_id, finding_id, review_ref, review_json) VALUES (?, ?, ?, ?)",
+                (session_id, finding_id, review_ref, serialized),
+            )
+            await self._db_connection.commit()
+
     async def _save_session_impl(self, session_data: Dict[str, Any]):
         session_id = _require_explicit_session_id(session_data.get("id"))
         # end_time is intentionally part of the column set so that scan completion
@@ -416,14 +528,16 @@ class Database:
         # docs/CALIBRATION_RUN_004.md for the full history.
         await self._execute_internal(
             """
-            INSERT INTO sessions (id, target, status, start_time, end_time, logs)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO sessions (id, target, status, start_time, end_time, logs, behavioral_one_click, h1_report_review)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 target=excluded.target,
                 status=excluded.status,
                 start_time=excluded.start_time,
                 end_time=excluded.end_time,
-                logs=excluded.logs
+                logs=excluded.logs,
+                behavioral_one_click=excluded.behavioral_one_click,
+                h1_report_review=excluded.h1_report_review
         """,
             (
                 session_id,
@@ -432,6 +546,8 @@ class Database:
                 session_data.get("start_time"),
                 session_data.get("end_time"),
                 json.dumps(session_data.get("logs", [])),
+                json.dumps(session_data.get("behavioral_one_click")),
+                json.dumps(session_data.get("h1_report_review")),
             ),
         )
 
@@ -821,20 +937,34 @@ class Database:
         Returns:
             Dict with session data or None if not found
         """
-        query = "SELECT id, target, status, start_time, end_time, logs FROM sessions WHERE id = ?"
+        query = "SELECT id, target, status, start_time, end_time, logs, behavioral_one_click, h1_report_review FROM sessions WHERE id = ?"
         rows = await self.fetch_all(query, (session_id,))
 
         if not rows:
             return None
 
         row = rows[0]
+        try:
+            behavioral_summary = json.loads(row[6]) if row[6] else None
+        except (TypeError, ValueError):
+            behavioral_summary = None
+        try:
+            h1_report_review = json.loads(row[7]) if row[7] else None
+        except (TypeError, ValueError):
+            h1_report_review = {"report_hold": True, "reason": "invalid_stored_review"}
+        if h1_report_review is not None and not isinstance(h1_report_review, dict):
+            h1_report_review = {"report_hold": True, "reason": "invalid_stored_review"}
         return {
             'id': row[0],
             'target': row[1],
             'status': row[2],
             'start_time': row[3],
             'end_time': row[4],
-            'logs': row[5]
+            'logs': row[5],
+            'behavioral_one_click': (
+                behavioral_summary if isinstance(behavioral_summary, dict) else None
+            ),
+            'h1_report_review': h1_report_review,
         }
 
     # ----------------------------

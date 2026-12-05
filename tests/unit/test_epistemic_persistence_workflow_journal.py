@@ -631,8 +631,8 @@ def test_workflow_journal_has_only_ledger_and_promotion_service_consumers():
         for path in (root / "core").rglob("*.py")
         if any(name in path.read_text() for name in names)
     }
-    # R5E9f-c adds the sole production journal adapter; Foundry calls that
-    # service rather than importing the journal's mutation methods directly.
+    # The promotion service remains the sole production journal adapter;
+    # Foundry calls it rather than importing journal mutation methods.
     assert hits == {
         "core/behavior/workflow_effect_promotion.py",
         "core/epistemic/ledger.py",
@@ -644,7 +644,12 @@ def test_workflow_journal_has_only_ledger_and_promotion_service_consumers():
     )[0]
     outer = foundry.split("async def run_behavioral_authorization_from_url_endpoint(", 1)[1]
     assert "WorkflowEffectPromotionService" in inner
-    assert "WorkflowEffectPromotionService" not in outer
+    # The outer route rehydrates status on duplicate receipts. Reservation and
+    # promotion remain in the inner route, which owns the source receipt.
+    assert "WorkflowEffectPromotionService" in outer
+    assert "workflow_effect_promotion_service.status(" in outer
+    assert "workflow_effect_promotion_service.reserve_execution(" not in outer
+    assert "workflow_effect_promotion_service.promote(" not in outer
     source = (root / "core/epistemic/persistence.py").read_text()
     assert "workflow_effect_evidence" not in source
     assert "_validate_active_proof" not in source

@@ -51,6 +51,8 @@ public class HelixAppState: ObservableObject {
 
     /// Scan start time (for timer display)
     @Published var scanStartTime: Date? = nil
+    @Published var scanStartError: String? = nil
+    @Published var foundryNavigationRequested = false
 
     /// Log items
     @Published var apiLogItems: [LogItem] = []
@@ -831,10 +833,14 @@ public class HelixAppState: ObservableObject {
         scopeStrict: Bool = false,
         bountyHandle: String? = nil,
         bountyJSON: [String: Any]? = nil,
+        h1ScopeReviewEnvelopeId: String? = nil,
+        authorizationEnvelopeId: String? = nil,
+        signupExecutionEnvelopeId: String? = nil,
         identityHeaders: [String: String]? = nil,
         behavioralOneClick: BehavioralOneClickProfile? = nil
     ) {
         print("[AppState] startScan invoked target=\(target) mode=\(mode.rawValue)")
+        scanStartError = nil
         Task {
             do {
                 print("[AppState] About to call apiClient.startScan...")
@@ -848,6 +854,9 @@ public class HelixAppState: ObservableObject {
                     scopeStrict: scopeStrict,
                     bountyHandle: bountyHandle,
                     bountyJSON: bountyJSON,
+                    h1ScopeReviewEnvelopeId: h1ScopeReviewEnvelopeId,
+                    authorizationEnvelopeId: authorizationEnvelopeId,
+                    signupExecutionEnvelopeId: signupExecutionEnvelopeId,
                     identityHeaders: identityHeaders,
                     behavioralOneClick: behavioralOneClick
                 )
@@ -863,6 +872,7 @@ public class HelixAppState: ObservableObject {
                     }
                 }
             } catch {
+                scanStartError = error.localizedDescription
                 print("[AppState] Failed to start scan")
                 print("  error type: \(type(of: error))")
                 print("  error: \(error)")

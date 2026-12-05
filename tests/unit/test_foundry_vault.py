@@ -14,6 +14,7 @@ Plus persona CRUD, readiness checks, and round-trip serialization.
 """
 from __future__ import annotations
 
+import json
 import os
 import stat
 
@@ -89,6 +90,26 @@ class TestSecretHygiene:
         # Owner read/write only — no group/other access.
         assert mode == 0o600, f"persona file mode is {oct(mode)}, expected 0600"
 
+    def test_persona_dir_is_private_on_creation_and_repaired_before_write(
+        self, vault, tmp_path,
+    ):
+        vault.add_persona(label="a", email="a@x", password="pw")
+        directory = tmp_path / "personas"
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+        directory.chmod(0o755)
+        vault.add_persona(label="b", email="b@x", password="pw")
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+
+    def test_persona_dir_symlink_is_rejected(self, monkeypatch, tmp_path):
+        target = tmp_path / "target"
+        target.mkdir()
+        link = tmp_path / "personas"
+        link.symlink_to(target, target_is_directory=True)
+        monkeypatch.setenv("SENTINELFORGE_PERSONA_VAULT", str(link))
+        with pytest.raises(OSError):
+            PersonaVault().add_persona(label="a", email="a@x", password="pw")
+        assert not list(target.iterdir())
+
     def test_to_dict_can_exclude_secrets(self):
         p = ResearchPersona(
             persona_id="x", label="a", email="a@x", password="pw",
@@ -128,6 +149,147 @@ class TestAudit:
         # New vault instance, same dir — audit log persists.
         v2 = PersonaVault()
         assert len(v2.audit_records(persona_id=p.persona_id)) == 1
+
+    def test_correction_preserves_original_and_releases_only_its_account_slot(
+        self, vault,
+    ):
+        persona = vault.add_persona(label="alice", email="a@x")
+        capped = PersonaVault(max_accounts_per_service=1)
+        original = capped.record_account_creation(
+            persona_id=persona.persona_id, service_handle="airtable",
+            recipe_id="recipe-1",
+        )
+        with pytest.raises(RateLimitExceeded):
+            capped.check_rate_limit(persona.persona_id, "airtable")
+
+        evidence_ref = "sha256:" + "a" * 64
+        correction = capped.correct_account_creation(
+            record_id=original.record_id,
+            persona_id=persona.persona_id,
+            service_handle="airtable",
+            evidence_ref=evidence_ref,
+        )
+        assert correction.outcome == "correction"
+        assert correction.correction_of == original.record_id
+        assert correction.evidence_ref == evidence_ref
+        assert correction.recipe_id == original.recipe_id
+        audit = PersonaVault(max_accounts_per_service=1).audit_records(
+            persona_id=persona.persona_id
+        )
+        assert [record.outcome for record in audit] == ["success", "correction"]
+        assert audit[0] == original
+        assert audit[1] == correction
+        assert capped.active_account_successes(
+            persona_id=persona.persona_id, service_handle="airtable",
+        ) == []
+        assert capped.account_count_in_window(persona.persona_id, "airtable") == 0
+        capped.check_rate_limit(persona.persona_id, "airtable")
+
+        capped.record_account_creation(
+            persona_id=persona.persona_id, service_handle="airtable",
+        )
+        assert len(capped.active_account_successes(
+            persona_id=persona.persona_id, service_handle="airtable",
+        )) == 1
+        assert capped.account_count_in_window(persona.persona_id, "airtable") == 1
+        with pytest.raises(RateLimitExceeded):
+            capped.check_rate_limit(persona.persona_id, "airtable")
+
+    def test_correction_refuses_wrong_record_alias_service_evidence_and_duplicate(
+        self, vault,
+    ):
+        alice = vault.add_persona(label="alice", email="shared@x")
+        alias = vault.add_persona(label="alias", email="shared@x")
+        success = vault.record_account_creation(
+            persona_id=alice.persona_id, service_handle="airtable",
+        )
+        failure = vault.record_account_creation(
+            persona_id=alice.persona_id, service_handle="airtable",
+            outcome="failed",
+        )
+        evidence_ref = "sha256:" + "b" * 64
+        invalid = (
+            {"record_id": "0" * 32},
+            {"record_id": failure.record_id},
+            {"persona_id": alias.persona_id},
+            {"service_handle": "affirm"},
+            {"evidence_ref": "unreviewed"},
+        )
+        for change in invalid:
+            with pytest.raises(ValueError):
+                vault.correct_account_creation(**({
+                    "record_id": success.record_id,
+                    "persona_id": alice.persona_id,
+                    "service_handle": "airtable",
+                    "evidence_ref": evidence_ref,
+                } | change))
+        assert len(vault.audit_records()) == 2
+        vault.correct_account_creation(
+            record_id=success.record_id,
+            persona_id=alice.persona_id,
+            service_handle="airtable",
+            evidence_ref=evidence_ref,
+        )
+        with pytest.raises(ValueError, match="already corrected"):
+            vault.correct_account_creation(
+                record_id=success.record_id,
+                persona_id=alice.persona_id,
+                service_handle="airtable",
+                evidence_ref=evidence_ref,
+            )
+        assert len(vault.audit_records()) == 3
+        assert vault.account_count_in_window(alias.persona_id, "airtable") == 0
+
+    def test_malformed_correction_cannot_reduce_account_count(self, vault, tmp_path):
+        persona = vault.add_persona(label="alice", email="a@x")
+        original = vault.record_account_creation(
+            persona_id=persona.persona_id, service_handle="airtable",
+        )
+        invalid = AccountCreationRecord(
+            record_id="c" * 32,
+            persona_id=persona.persona_id,
+            service_handle="airtable",
+            recipe_id=None,
+            outcome="correction",
+            correction_of=original.record_id,
+            evidence_ref="not-a-digest",
+        )
+        with ((tmp_path / "personas") / "audit.jsonl").open("a") as audit:
+            audit.write(json.dumps(invalid.to_dict()) + "\n")
+        assert vault.account_count_in_window(persona.persona_id, "airtable") == 1
+        with pytest.raises(ValueError, match="outcome"):
+            vault.record_account_creation(
+                persona_id=persona.persona_id,
+                service_handle="airtable",
+                outcome="correction",
+            )
+
+    def test_unmatched_correction_rows_do_not_release_account_slot(
+        self, vault, tmp_path,
+    ):
+        persona = vault.add_persona(label="alice", email="a@x")
+        original = vault.record_account_creation(
+            persona_id=persona.persona_id, service_handle="airtable",
+            recipe_id="recipe-1",
+        )
+        audit_path = (tmp_path / "personas") / "audit.jsonl"
+        for recipe_id, created_at in (
+            ("different-recipe", original.created_at + 1),
+            (original.recipe_id, original.created_at - 1),
+        ):
+            invalid = AccountCreationRecord(
+                record_id="c" * 32,
+                persona_id=persona.persona_id,
+                service_handle="airtable",
+                recipe_id=recipe_id,
+                outcome="correction",
+                created_at=created_at,
+                correction_of=original.record_id,
+                evidence_ref="sha256:" + "a" * 64,
+            )
+            with audit_path.open("a") as audit:
+                audit.write(json.dumps(invalid.to_dict()) + "\n")
+        assert vault.account_count_in_window(persona.persona_id, "airtable") == 1
 
 
 # ───────────────────────── rate limiting ─────────────────────────

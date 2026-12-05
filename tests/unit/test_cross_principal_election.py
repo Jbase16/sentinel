@@ -13,6 +13,7 @@ from pydantic import ValidationError
 
 from core.base.context import ScopeContext
 from core.base.scope import AssetType, ScopeDecision, ScopeRegistry, ScopeRule
+from core.bounty.h1_active_admission import H1ActiveAdmission
 from core.behavior.cross_principal_election import (
     ElectionDenied,
     authorized_witness_election,
@@ -28,6 +29,8 @@ from core.behavior.receipts import (
     redacted_outcome,
 )
 from core.foundry.authorization import create_envelope
+from core.foundry.recipe import RecipeStep, SignupRecipe, StepKind
+from core.foundry.recipe_store import save_recipe
 from core.foundry.vault import PersonaVault
 from core.net.egress import scope_context_authorizer
 from core.server.routers.driver import PersonaCaptureArtifact
@@ -167,7 +170,7 @@ def test_tampered_identity_binding_and_unsigned_signup_decline(sources):
 
 
 @pytest.mark.asyncio
-async def test_zero_provisioned_signed_signup_declines_before_election_traffic(
+async def test_zero_provisioned_signed_signup_prepares_owner_before_capture(
     sources, monkeypatch
 ):
     from core.server import cross_principal_scan as scan
@@ -177,32 +180,103 @@ async def test_zero_provisioned_signed_signup_declines_before_election_traffic(
     envelope = _envelope(
         signup=(alice.persona_id, bob.persona_id), recipe_id="d" * 32,
     )
-    with pytest.raises(ElectionDenied, match="insufficient_provisioned_accounts"):
-        resolve_account_sources(envelope, target_origin=ORIGIN, vault=vault)
+    selected = resolve_account_sources(envelope, target_origin=ORIGIN, vault=vault)
+    assert not selected.provisioned
+    assert [persona.persona_id for persona in selected.signup] == [
+        alice.persona_id, bob.persona_id,
+    ]
+    actions = []
+    indicated = False
 
-    async def forbidden(*_args, **_kwargs):
-        raise AssertionError("zero provisioned accounts must not start election traffic")
+    async def signup(persona, **_kwargs):
+        actions.append(("signup", persona.persona_id))
 
-    monkeypatch.setattr(scan, "_ensure_signup_window", forbidden)
-    monkeypatch.setattr(scan, "capture_persona_once", forbidden)
-    monkeypatch.setattr(foundry, "run_behavioral_authorization_from_url_endpoint", forbidden)
-    session = _session()
-    result = await scan.run_cross_principal_election(
-        ScanRequest(
-            target=f"{ORIGIN}/rest/basket/1", mode="bug_bounty",
-            authorization_envelope_id=envelope.envelope_id,
-        ),
-        session=session,
+    async def capture(*, target_url, persona_id):
+        actions.append(("capture", persona_id))
+        return _capture(persona_id, _record(persona_id, owner=indicated))
+
+    async def witness(request, _):
+        actions.append(("witness", request.source_persona_id, request.peer_persona_id))
+        return {
+            "kind": "cross_principal_witness_only", "status": "constructed",
+            "witness_run_id": stable_hash("behavioral_shadow_run", {"signup": True}),
+            "proposal_count": 1,
+            "proposal_refs": [stable_hash("authorization_proposal", {"signup": True})],
+            "finding": None,
+            **{flag: False for flag in FLAGS},
+            "orchestration_receipt": {
+                "receipt_id": "behavioral-" + "a" * 64,
+                "state": "completed",
+            },
+        }
+
+    monkeypatch.setattr(scan, "_ensure_signup_window", signup)
+    monkeypatch.setattr(scan, "capture_persona_once", capture)
+    monkeypatch.setattr(foundry, "run_behavioral_authorization_from_url_endpoint", witness)
+    request = ScanRequest(
+        target=f"{ORIGIN}/rest/basket/1", mode="bug_bounty",
+        authorization_envelope_id=envelope.envelope_id,
     )
-    assert result["status"] == "declined"
-    assert result["reason"] == "insufficient_provisioned_accounts"
-    assert result["trace"] == []
-    assert "receipt_id" not in result
+    session = _session()
+    declined = await scan.run_cross_principal_election(request, session=session)
+    assert declined["reason"] == "ownership_indication_unavailable"
+    assert actions == [("signup", alice.persona_id), ("capture", alice.persona_id)]
     assert "cross_principal_election" not in session.knowledge
+
+    actions.clear()
+    indicated = True
+    result = await scan.run_cross_principal_election(request, session=_session())
+    assert result["status"] == "witness_constructed"
+    assert result["account_source"] == "signup"
+    assert actions == [
+        ("signup", alice.persona_id),
+        ("capture", alice.persona_id),
+        ("signup", bob.persona_id),
+        ("witness", alice.persona_id, bob.persona_id),
+    ]
     assert all(result[flag] is False for flag in FLAGS)
 
 
+@pytest.mark.asyncio
+async def test_legacy_h1_scope_cannot_start_unreviewed_signup(
+    sources, monkeypatch,
+):
+    from core.server import cross_principal_scan as scan
+
+    _, alice, bob, _ = sources
+    envelope = _envelope(
+        signup=(alice.persona_id, bob.persona_id), recipe_id="d" * 32,
+    )
+
+    async def forbidden(*_args, **_kwargs):
+        raise AssertionError("legacy H1 input must not reach account or target traffic")
+
+    monkeypatch.setattr(scan, "_ensure_signup_window", forbidden)
+    monkeypatch.setattr(scan, "capture_persona_once", forbidden)
+    result = await scan.run_cross_principal_election(
+        ScanRequest(
+            target=ORIGIN + "/rest/basket/1", mode="bug_bounty",
+            authorization_envelope_id=envelope.envelope_id,
+            bounty_json={
+                "handle": "pilot", "in_scope": [{
+                    "asset_identifier": ORIGIN, "asset_type": "URL",
+                    "eligible_for_bounty": True,
+                }], "out_of_scope": [],
+            },
+        ),
+        session=_session(),
+    )
+    assert result["status"] == "declined"
+    assert result["reason"] == "h1_signup_scan_review_unavailable"
+    assert result["trace"] == ["account_sources_authorized"]
+
+
 def test_scan_request_keeps_election_separate_from_manual_personas():
+    with pytest.raises(ValidationError, match="signup execution envelope requires"):
+        ScanRequest(
+            target=ORIGIN, mode="bug_bounty",
+            signup_execution_envelope_id="1" * 32,
+        )
     with pytest.raises(ValidationError):
         ScanRequest(
             target=ORIGIN, mode="standard",
@@ -535,6 +609,7 @@ async def test_reused_val_witness_cannot_elect_with_signup_peer(
 ):
     from core.server import cross_principal_scan as scan
     from core.server.routers import foundry
+    from core.server.routers.driver import PersonaSessionBinding
 
     _, alice, bob, _ = sources
     origin = "https://app.sentinel-lab.test:8443"
@@ -547,6 +622,10 @@ async def test_reused_val_witness_cannot_elect_with_signup_peer(
 
     async def signup_window(*_args, **_kwargs):
         return None
+
+    async def provisioned_binding(persona_id):
+        assert persona_id == alice.persona_id
+        return PersonaSessionBinding(persona_id, "provisioned-session", origin)
 
     async def capture(*, target_url, persona_id, lab_correlation_id):
         assert lab_correlation_id.startswith("lab:")
@@ -571,6 +650,7 @@ async def test_reused_val_witness_cannot_elect_with_signup_peer(
         }
 
     monkeypatch.setattr(scan, "_ensure_signup_window", signup_window)
+    monkeypatch.setattr(scan, "persona_session_binding", provisioned_binding)
     monkeypatch.setattr(scan, "capture_persona_once", capture)
     monkeypatch.setattr(foundry, "run_behavioral_authorization_from_url_endpoint", witness)
     session = _session()
@@ -1078,6 +1158,7 @@ async def test_paired_capture_without_proposal_does_not_elect(sources, monkeypat
 async def test_signup_peer_only_after_provisioned_indication(sources, monkeypatch):
     from core.server import cross_principal_scan as scan
     from core.server.routers import foundry
+    from core.server.routers.driver import PersonaSessionBinding
 
     _, alice, bob, _ = sources
     envelope = _envelope(
@@ -1090,6 +1171,10 @@ async def test_signup_peer_only_after_provisioned_indication(sources, monkeypatc
 
     async def signup(persona, **kwargs):
         actions.append(("signup", persona.persona_id))
+
+    async def provisioned_binding(persona_id):
+        assert persona_id == alice.persona_id
+        return PersonaSessionBinding(persona_id, "provisioned-session", ORIGIN)
 
     async def capture(*, target_url, persona_id):
         actions.append(("capture", persona_id))
@@ -1112,6 +1197,7 @@ async def test_signup_peer_only_after_provisioned_indication(sources, monkeypatc
         }
 
     monkeypatch.setattr(scan, "_ensure_signup_window", signup)
+    monkeypatch.setattr(scan, "persona_session_binding", provisioned_binding)
     monkeypatch.setattr(scan, "capture_persona_once", capture)
     monkeypatch.setattr(foundry, "run_behavioral_authorization_from_url_endpoint", witness)
     req = ScanRequest(
@@ -1132,6 +1218,129 @@ async def test_signup_peer_only_after_provisioned_indication(sources, monkeypatc
         ("signup", bob.persona_id),
         ("witness", alice.persona_id, bob.persona_id),
     ]
+
+
+@pytest.mark.asyncio
+async def test_missing_provisioned_window_falls_back_to_two_signed_signups(
+    sources, monkeypatch,
+):
+    from core.server import cross_principal_scan as scan
+    from core.server.routers import foundry
+    from core.server.routers.driver import PersonaWindowUnavailable
+
+    _, alice, bob, carol = sources
+    envelope = _envelope(
+        provisioned=(alice.persona_id,),
+        signup=(bob.persona_id, carol.persona_id),
+        recipe_id="d" * 32, max_accounts_per_service=3,
+        authorization_basis="h1_active_review_sha256:" + "a" * 64,
+    )
+    admission = H1ActiveAdmission(
+        handle="election-target", target_origin=ORIGIN,
+        review_digest="a" * 64, scope_digest="b" * 64,
+        program_digest="c" * 64, exclusions_digest="d" * 64,
+        authorization_envelope_id=envelope.envelope_id,
+        authorization_signature=envelope.attestation_signature,
+        _authorization=envelope,
+        _allows=lambda url: url == ORIGIN or url.startswith(ORIGIN + "/"),
+    )
+    registry = ScopeRegistry(bounty_mode=True)
+    registry.add_rule(ScopeRule(
+        asset_type=AssetType.ORIGIN, target=ORIGIN,
+        decision=ScopeDecision.ALLOW,
+    ))
+    session = _session(registry)
+    session.scope_context.h1_active_admission = admission
+    actions = []
+
+    async def unavailable(_persona_id):
+        raise PersonaWindowUnavailable("window closed")
+
+    async def signup(persona, **_kwargs):
+        actions.append(("signup", persona.persona_id))
+        return "signup-session"
+
+    async def capture(**kwargs):
+        actions.append(("capture", kwargs["persona_id"]))
+        return PersonaCaptureArtifact(
+            persona_id=kwargs["persona_id"], path="/unused/capture",
+            records=(_record(kwargs["persona_id"]),),
+            captured_bytes=120, limit_reached=False,
+            page_url=f"{ORIGIN}/rest/basket/1",
+            session_id="signup-session",
+        )
+
+    async def witness(request, _):
+        actions.append(("witness", request.source_persona_id,
+                        request.peer_persona_id))
+        return {
+            "kind": "cross_principal_witness_only", "status": "constructed",
+            "witness_run_id": "witness-run", "proposal_count": 1,
+            "proposal_refs": ["proposal-1"], "finding": None,
+            **{flag: False for flag in FLAGS},
+            "orchestration_receipt": {
+                "receipt_id": "behavioral-" + "e" * 64,
+                "state": "completed", "reused": False,
+            },
+        }
+
+    monkeypatch.setattr(scan, "persona_session_binding", unavailable)
+    monkeypatch.setattr(scan, "_ensure_signup_window", signup)
+    monkeypatch.setattr(scan, "capture_persona_once", capture)
+    monkeypatch.setattr(foundry, "run_behavioral_authorization_from_url_endpoint", witness)
+    result = await scan.run_cross_principal_election(
+        ScanRequest(
+            target=f"{ORIGIN}/rest/basket/1", mode="bug_bounty",
+            bounty_handle="election-target",
+            authorization_envelope_id=envelope.envelope_id,
+        ),
+        session=session,
+    )
+    assert result["status"] == "witness_constructed", result.get("reason")
+    assert result["account_source"] == "signup"
+    assert actions == [
+        ("signup", bob.persona_id),
+        ("capture", bob.persona_id),
+        ("signup", carol.persona_id),
+        ("witness", bob.persona_id, carol.persona_id),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_missing_provisioned_window_cannot_consume_lone_signup(
+    sources, monkeypatch,
+):
+    from core.server import cross_principal_scan as scan
+    from core.server.routers.driver import PersonaWindowUnavailable
+
+    _, alice, bob, _ = sources
+    envelope = _envelope(
+        provisioned=(alice.persona_id,), signup=(bob.persona_id,),
+        recipe_id="d" * 32,
+    )
+    session = _session()
+    calls = []
+
+    async def unavailable(_persona_id):
+        raise PersonaWindowUnavailable("window closed")
+
+    async def no_target(*_args, **_kwargs):
+        calls.append("target")
+        raise AssertionError("unusable pair sent target traffic")
+
+    monkeypatch.setattr(scan, "persona_session_binding", unavailable)
+    monkeypatch.setattr(scan, "_ensure_signup_window", no_target)
+    monkeypatch.setattr(scan, "capture_persona_once", no_target)
+    result = await scan.run_cross_principal_election(
+        ScanRequest(
+            target=f"{ORIGIN}/rest/basket/1", mode="bug_bounty",
+            authorization_envelope_id=envelope.envelope_id,
+        ),
+        session=session,
+    )
+    assert result["status"] == "declined"
+    assert result["reason"] == "insufficient_available_owned_worlds"
+    assert calls == []
 
 
 @pytest.mark.asyncio
@@ -1160,6 +1369,7 @@ async def test_signup_uses_bound_recipe_and_service_account_budget(sources, monk
 
     monkeypatch.setattr(scan, "get_orchestrator", lambda: Orchestrator())
     monkeypatch.setattr(scan, "validate_persona_windows", no_window_check)
+    monkeypatch.setattr(scan, "requires_h1_signup_review", lambda *_args: False)
     monkeypatch.setattr(
         scan, "load_recipe",
         lambda _id: SimpleNamespace(origin="https://outside.test", service_handle="signup-service"),
@@ -1181,7 +1391,7 @@ async def test_signup_uses_bound_recipe_and_service_account_budget(sources, monk
     assert started == [(
         "d" * 32, alice.persona_id, envelope.envelope_id, ORIGIN,
     )]
-    vault.record_account_creation(
+    alice_success = vault.record_account_creation(
         persona_id=alice.persona_id,
         service_handle="signup-service",
         recipe_id="d" * 32,
@@ -1197,6 +1407,102 @@ async def test_signup_uses_bound_recipe_and_service_account_budget(sources, monk
             recipe_id="d" * 32, vault=vault,
         )
     assert len(started) == 1
+    vault.correct_account_creation(
+        record_id=alice_success.record_id,
+        persona_id=alice.persona_id,
+        service_handle="signup-service",
+        evidence_ref="sha256:" + "a" * 64,
+    )
+    await scan._ensure_signup_window(
+        alice, envelope=envelope, target_origin=ORIGIN,
+        recipe_id="d" * 32, vault=vault,
+    )
+    assert len(started) == 2
+    await scan._ensure_signup_window(
+        bob, envelope=envelope, target_origin=ORIGIN,
+        recipe_id="d" * 32, vault=vault,
+    )
+    assert len(started) == 3
+
+
+@pytest.mark.asyncio
+async def test_h1_signup_first_uses_separate_reviewed_execution_envelope(
+    sources, monkeypatch, tmp_path,
+):
+    from core.server import cross_principal_scan as scan
+    from core.server.routers import foundry
+    from core.foundry.signup import SignupJobState
+
+    vault, alice, bob, _ = sources
+    monkeypatch.setenv("SENTINELFORGE_RECIPE_STORE", str(tmp_path / "recipes"))
+    recipe = SignupRecipe(
+        service_handle="signup-service", name="reviewed H1 signup",
+        origin=ORIGIN, recipe_id="d" * 32,
+        steps=[RecipeStep(kind=StepKind.NAVIGATE, url=ORIGIN + "/signup")],
+    )
+    save_recipe(recipe)
+    marker = "h1_active_review_sha256:" + "a" * 64
+    election = _envelope(
+        signup=(alice.persona_id, bob.persona_id), recipe_id=recipe.recipe_id,
+        target_handle="pilot", authorization_basis=marker,
+    )
+    admission = H1ActiveAdmission(
+        handle="pilot", target_origin=ORIGIN, review_digest="a" * 64,
+        scope_digest="b" * 64, program_digest="c" * 64,
+        exclusions_digest="d" * 64,
+        authorization_envelope_id=election.envelope_id,
+        authorization_signature=election.attestation_signature,
+        _authorization=election, _allows=lambda url: url == ORIGIN,
+    )
+    calls = []
+
+    async def start(req, _):
+        calls.append((req.recipe_id, req.persona_id, req.envelope_id))
+        return {"job_id": "new-h1-job"}
+
+    class Orchestrator:
+        def list_jobs(self):
+            return []
+
+        async def wait_for_job(self, job_id):
+            assert job_id == "new-h1-job"
+            return SimpleNamespace(state=SignupJobState.UNVERIFIED, job_id=job_id)
+
+    monkeypatch.setattr(foundry, "start_signup_endpoint", start)
+    monkeypatch.setattr(scan, "get_orchestrator", lambda: Orchestrator())
+    with pytest.raises(ElectionDenied, match="h1_signup_execution_authorization_unavailable"):
+        await scan._ensure_signup_window(
+            alice, envelope=election, target_origin=ORIGIN,
+            recipe_id=recipe.recipe_id, vault=vault, h1_admission=admission,
+        )
+    assert calls == []
+
+    wrong = _envelope(
+        signup=(alice.persona_id, bob.persona_id), recipe_id=recipe.recipe_id,
+        target_handle="other", authorization_basis=marker,
+        allowed_workflows=[recipe.service_handle],
+    )
+    with pytest.raises(ElectionDenied, match="signup_execution_authorization_mismatch"):
+        await scan._ensure_signup_window(
+            alice, envelope=election, target_origin=ORIGIN,
+            recipe_id=recipe.recipe_id, vault=vault, h1_admission=admission,
+            signup_execution_envelope_id=wrong.envelope_id,
+        )
+    assert calls == []
+
+    execution = _envelope(
+        signup=(alice.persona_id, bob.persona_id), recipe_id=recipe.recipe_id,
+        target_handle="pilot", authorization_basis=marker,
+        allowed_workflows=[recipe.service_handle],
+    )
+    with pytest.raises(ElectionDenied, match="signup_account_verification_pending") as pending:
+        await scan._ensure_signup_window(
+            alice, envelope=election, target_origin=ORIGIN,
+            recipe_id=recipe.recipe_id, vault=vault, h1_admission=admission,
+            signup_execution_envelope_id=execution.envelope_id,
+        )
+    assert pending.value.job_id == "new-h1-job"
+    assert calls == [(recipe.recipe_id, alice.persona_id, execution.envelope_id)]
 
 
 @pytest.mark.asyncio
@@ -1260,9 +1566,81 @@ async def test_witness_route_receipt_is_authority_free_and_gate_requires_it(sour
     assert not authorized_witness_election(marker, target_url=ORIGIN)
 
 
+@pytest.mark.asyncio
+async def test_signup_first_witness_requires_account_success_before_receipt(
+    sources, monkeypatch, tmp_path,
+):
+    from core.server.routers import driver, foundry
+
+    vault, alice, bob, _ = sources
+    monkeypatch.setenv("SENTINELFORGE_RECIPE_STORE", str(tmp_path / "recipes"))
+    recipe = SignupRecipe(
+        service_handle="signup-service", name="owned signup",
+        origin=ORIGIN, recipe_id="d" * 32,
+        steps=[RecipeStep(kind=StepKind.NAVIGATE, url=ORIGIN + "/signup")],
+    )
+    save_recipe(recipe)
+    vault.record_account_creation(
+        persona_id=alice.persona_id,
+        service_handle=recipe.service_handle,
+        recipe_id=recipe.recipe_id,
+    )
+
+    async def no_window_check(_ids):
+        return None
+
+    async def captures(**_kwargs):
+        return (
+            _capture(alice.persona_id, _record(alice.persona_id)),
+            _capture(bob.persona_id, _record(bob.persona_id, resource_id=2, owner_value=8)),
+            (),
+        )
+
+    monkeypatch.setattr(driver, "ensure_capture_available", lambda: None)
+    monkeypatch.setattr(driver, "validate_persona_windows", no_window_check)
+    monkeypatch.setattr(driver, "capture_persona_pair", captures)
+
+    async def witness(envelope):
+        result = await foundry.run_behavioral_authorization_from_url_endpoint(
+            foundry.RunBehavioralAuthorizationFromURLRequest(
+                target_url=ORIGIN + "/rest/basket/1",
+                envelope_id=envelope.envelope_id,
+                source_persona_id=alice.persona_id,
+                peer_persona_id=bob.persona_id,
+                witness_only=True,
+            ),
+            _=True,
+        )
+        return {"cross_principal_election": {
+            "envelope_id": envelope.envelope_id,
+            "persona_ids": [alice.persona_id, bob.persona_id],
+            "receipt_id": result["orchestration_receipt"]["receipt_id"],
+            "witness_run_id": result["witness_run_id"],
+        }}
+
+    first = _envelope(
+        signup=(alice.persona_id, bob.persona_id), recipe_id=recipe.recipe_id,
+    )
+    old_marker = await witness(first)
+    assert not authorized_witness_election(old_marker, target_url=ORIGIN)
+
+    vault.record_account_creation(
+        persona_id=bob.persona_id,
+        service_handle=recipe.service_handle,
+        recipe_id=recipe.recipe_id,
+    )
+    assert not authorized_witness_election(old_marker, target_url=ORIGIN)
+
+    fresh = _envelope(
+        signup=(alice.persona_id, bob.persona_id), recipe_id=recipe.recipe_id,
+    )
+    current_marker = await witness(fresh)
+    assert authorized_witness_election(current_marker, target_url=ORIGIN)
+
+
 @pytest.mark.parametrize("source_binding", ("signup_only", "signup_first"))
-def test_old_signup_first_marker_cannot_authorize_witness(
-    sources, monkeypatch, source_binding
+def test_signup_first_marker_without_receipt_cannot_authorize_witness(
+    sources, source_binding
 ):
     _, alice, bob, _ = sources
     envelope = _envelope(
@@ -1273,10 +1651,6 @@ def test_old_signup_first_marker_cannot_authorize_witness(
         recipe_id="d" * 32,
     )
 
-    def forbidden_receipt(*_args):
-        raise AssertionError("signup-first marker must be refused before receipt load")
-
-    monkeypatch.setattr(BehavioralReceiptStore, "load", forbidden_receipt)
     marker = {
         "cross_principal_election": {
             "envelope_id": envelope.envelope_id,

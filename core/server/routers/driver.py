@@ -13,14 +13,17 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import stat
+import sys
 import time
 import uuid
-from dataclasses import dataclass
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -32,7 +35,14 @@ from core.server.routers.realtime import validate_websocket_connection
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(tags=["driver"])
+@asynccontextmanager
+async def _driver_lifespan(_router: APIRouter):
+    # Automated raw captures have no reader after a process restart.
+    _sweep_orphaned_automated_captures()
+    yield
+
+
+router = APIRouter(tags=["driver"], lifespan=_driver_lifespan)
 
 
 class DriverBridgeError(RuntimeError):
@@ -162,6 +172,10 @@ _NATIVE_OWNERSHIP_PROOF_REF = re.compile(
     r"^native_ownership_witness:[0-9a-f]{64}$"
 )
 _PAIR_CAPTURE_LOCK = asyncio.Lock()
+_AUTOMATED_CAPTURE_NAME = re.compile(
+    r"capture-(?:pair|single)-(?P<pid>[1-9][0-9]{0,9})-"
+    r"[0-9a-f]{16}-[0-9a-f]{32}\.jsonl\Z"
+)
 
 
 @dataclass(frozen=True)
@@ -173,6 +187,7 @@ class PersonaCaptureArtifact:
     limit_reached: bool
     controls: Tuple[Dict[str, Any], ...] = ()
     page_url: str = ""
+    session_id: str = field(default="", repr=False)
 
     def summary(self) -> Dict[str, Any]:
         return {
@@ -180,6 +195,21 @@ class PersonaCaptureArtifact:
             "bytes": self.captured_bytes,
             "limit_reached": self.limit_reached,
         }
+
+
+@dataclass(frozen=True, repr=False)
+class PersonaSessionBinding:
+    """One registered native window, without an account-identity claim."""
+
+    persona_id: str
+    session_id: str = field(repr=False)
+    current_url: str = field(repr=False)
+
+    def __repr__(self) -> str:
+        return (
+            f"PersonaSessionBinding(persona_id={self.persona_id!r}, "
+            "session_id=<redacted>, current_url=<redacted>)"
+        )
 
 
 def _capture_store() -> Path:
@@ -190,6 +220,88 @@ def _capture_store() -> Path:
     if data_dir:
         return Path(data_dir) / "captures"
     return Path.home() / ".sentinelforge" / "captures"
+
+
+def _remove_automated_capture_file(path: str) -> None:
+    """Remove only an owned pair/single raw capture from this capture store."""
+
+    root = _capture_store()
+    candidate = Path(path)
+    if (
+        candidate.parent != root
+        or _AUTOMATED_CAPTURE_NAME.fullmatch(candidate.name) is None
+        or root.is_symlink()
+    ):
+        raise RuntimeError("automated capture cleanup path is invalid")
+    try:
+        root_info = root.stat()
+        file_info = candidate.lstat()
+    except FileNotFoundError:
+        return
+    if (
+        not stat.S_ISDIR(root_info.st_mode)
+        or root_info.st_uid != os.geteuid()
+        or not stat.S_ISREG(file_info.st_mode)
+        or file_info.st_uid != os.geteuid()
+        or stat.S_IMODE(file_info.st_mode) != 0o600
+    ):
+        raise RuntimeError("automated capture cleanup attributes are invalid")
+    candidate.unlink()
+
+
+def _remove_automated_capture_files(paths: Sequence[str]) -> None:
+    first_error: OSError | RuntimeError | None = None
+    for path in paths:
+        try:
+            _remove_automated_capture_file(path)
+        except (OSError, RuntimeError) as exc:
+            logger.error("[snd-bridge] automated capture cleanup failed: %s", exc)
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        raise RuntimeError("automated capture cleanup failed") from first_error
+
+
+def _cleanup_automated_capture_files(paths: Sequence[str]) -> None:
+    """Preserve a capture failure when disk cleanup also fails."""
+
+    original_error = sys.exc_info()[1]
+    try:
+        _remove_automated_capture_files(paths)
+    except (OSError, RuntimeError):
+        if original_error is None:
+            raise
+        original_error.add_note("automated raw capture cleanup also failed")
+        logger.exception("[snd-bridge] cleanup failed after capture error")
+
+
+def _process_is_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (OSError, OverflowError):
+        # Permission denial or an ambiguous process state must retain the file.
+        return True
+    return True
+
+
+def _sweep_orphaned_automated_captures() -> None:
+    """Discard automated captures only after their creating process exits."""
+
+    root = _capture_store()
+    if not root.exists():
+        return
+    if root.is_symlink():
+        raise RuntimeError("capture store cannot be a symlink")
+    info = root.stat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+        raise RuntimeError("capture store ownership is invalid")
+    _remove_automated_capture_files([
+        str(candidate) for candidate in root.iterdir()
+        if (match := _AUTOMATED_CAPTURE_NAME.fullmatch(candidate.name))
+        and not _process_is_alive(int(match.group("pid")))
+    ])
 
 
 def _allocate_capture_file(persona_id: Optional[str]) -> str:
@@ -203,7 +315,12 @@ def _allocate_capture_file(persona_id: Optional[str]) -> str:
     os.chmod(root, 0o700)
 
     persona_ref = hashlib.sha256((persona_id or "generic").encode()).hexdigest()[:16]
-    path = root / f"capture-{persona_ref}-{uuid.uuid4().hex}.jsonl"
+    owner_kind = (ACTIVE_CAPTURE_OWNER_ID or "").split(":", 1)[0]
+    automated = (
+        f"{owner_kind}-{os.getpid()}-"
+        if owner_kind in {"pair", "single"} else ""
+    )
+    path = root / f"capture-{automated}{persona_ref}-{uuid.uuid4().hex}.jsonl"
     flags = (
         os.O_WRONLY
         | os.O_CREAT
@@ -305,6 +422,40 @@ def validate_retained_peer_url(target_url: str, peer_url: str) -> str:
         or target_id == peer_id
     ):
         raise ValueError("retained peer URL must differ only in its object identifier")
+    return peer_url
+
+
+def validate_h1_owned_peer_url(target_url: str, peer_url: str) -> str:
+    """Require the same owned-object route with one differing identifier."""
+
+    target = urlsplit(validate_capture_url(target_url))
+    peer_url = validate_capture_url(peer_url)
+    peer = urlsplit(peer_url)
+    if (
+        (target.scheme.lower(), (target.hostname or "").lower(), target.port)
+        != (peer.scheme.lower(), (peer.hostname or "").lower(), peer.port)
+        or target.query or peer.query or target.fragment or peer.fragment
+        or target.username is not None or peer.username is not None
+        or target.password is not None or peer.password is not None
+    ):
+        raise ValueError("H1 owned peer URL must share the target origin and route")
+    source_parts = target.path.split("/")
+    peer_parts = peer.path.split("/")
+    differences = [
+        (source, other) for source, other in zip(source_parts, peer_parts)
+        if source != other
+    ]
+    if (
+        len(source_parts) != len(peer_parts)
+        or len(source_parts) < 3
+        or len(differences) != 1
+        or not all(
+            re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value)
+            and any(character.isdigit() for character in value)
+            for value in differences[0]
+        )
+    ):
+        raise ValueError("H1 owned peer URL must differ in one object identifier")
     return peer_url
 
 
@@ -591,6 +742,113 @@ async def validate_persona_windows(persona_ids: Sequence[str]) -> None:
         raise PersonaWindowUnavailable(str(exc)) from exc
 
 
+async def persona_session_binding(persona_id: str) -> PersonaSessionBinding:
+    """Read the current registered window/session pair for exact native replay.
+
+    The returned session ID is a window binding for ``send_bound``. It does
+    not establish which application account is signed into that window.
+    """
+
+    validated = _validated_persona_id(persona_id) or ""
+    await validate_persona_windows((validated,))
+    try:
+        result = await node_manager.send_command({
+            "request_id": uuid.uuid4().hex,
+            "command": "persona_session_binding",
+            "args": {"persona": validated},
+        }, timeout=5.0)
+    except DriverCommandError as exc:
+        raise PersonaWindowUnavailable("persona native session unavailable") from exc
+    if not isinstance(result, dict) or set(result) != {
+        "persona_id", "session_id", "current_url",
+    }:
+        raise PersonaWindowUnavailable("persona native session binding invalid")
+    session_id = result["session_id"]
+    if (
+        result["persona_id"] != validated
+        or not isinstance(session_id, str)
+        or not 1 <= len(session_id) <= 512
+        or not session_id.strip()
+        or any(ord(character) < 32 or ord(character) == 127 for character in session_id)
+    ):
+        raise PersonaWindowUnavailable("persona native session binding invalid")
+    try:
+        current_url = validate_capture_url(result["current_url"])
+    except (TypeError, ValueError) as exc:
+        raise PersonaWindowUnavailable("persona native session binding invalid") from exc
+    return PersonaSessionBinding(validated, session_id, current_url)
+
+
+async def rekey_pending_persona_window(
+    pending_window_id: str, persona_id: str, session_id: str,
+) -> None:
+    """Move one explicitly pending native window after independent identity proof."""
+
+    pending = _validated_persona_id(pending_window_id) or ""
+    persona = _validated_persona_id(persona_id) or ""
+    if (
+        pending == persona
+        or not isinstance(session_id, str)
+        or not 1 <= len(session_id) <= 512
+        or not session_id.strip()
+        or any(ord(character) < 32 or ord(character) == 127 for character in session_id)
+    ):
+        raise ValueError("pending persona rekey binding is invalid")
+    await _wait_for_node()
+    try:
+        result = await node_manager.send_command({
+            "request_id": uuid.uuid4().hex,
+            "command": "rekey_pending_window",
+            "args": {
+                "pending_window_id": pending,
+                "persona_id": persona,
+                "session_id": session_id,
+            },
+        }, timeout=5.0)
+    except DriverCommandError as exc:
+        raise PersonaWindowUnavailable("pending persona rekey unavailable") from exc
+    if not isinstance(result, dict) or result != {
+        "persona_id": persona, "session_id": session_id,
+    }:
+        raise PersonaWindowUnavailable("pending persona rekey attestation invalid")
+
+
+async def close_pending_persona_window(
+    pending_window_id: str, session_id: str,
+) -> None:
+    """Close only an exact, still-pending native window and confirm retirement."""
+
+    pending = _validated_persona_id(pending_window_id) or ""
+    if (
+        not isinstance(session_id, str)
+        or not 1 <= len(session_id) <= 512
+        or not session_id.strip()
+        or any(ord(character) < 32 or ord(character) == 127 for character in session_id)
+    ):
+        raise ValueError("pending persona close binding is invalid")
+    await _wait_for_node()
+    try:
+        result = await node_manager.send_command({
+            "request_id": uuid.uuid4().hex,
+            "command": "close_pending_window",
+            "session_id": session_id,
+            "args": {
+                "pending_window_id": pending,
+                "session_id": session_id,
+            },
+        }, timeout=5.0)
+    except DriverCommandError as exc:
+        raise PersonaWindowUnavailable("pending persona close unavailable") from exc
+    if (
+        not isinstance(result, dict)
+        or set(result) != {"pending_window_id", "session_id", "closed"}
+        or result["pending_window_id"] != pending
+        or result["session_id"] != session_id
+        or result["closed"] is not True
+    ):
+        raise PersonaWindowUnavailable("pending persona close attestation invalid")
+
+
 async def capture_persona_interaction_snapshot(
     persona_id: str,
 ) -> Tuple[str, Tuple[Dict[str, Any], ...]]:
@@ -606,12 +864,16 @@ async def capture_persona_interaction_snapshot(
 async def _begin_owned_capture(
     *, owner_id: str, target_url: str, persona_id: Optional[str],
     lab_correlation_id: Optional[str] = None,
+    allow_websockets: bool = True,
+    navigate: bool = True,
 ) -> str:
     global ACTIVE_CAPTURE_PATH, ACTIVE_CAPTURE_PERSONA_ID, ACTIVE_CAPTURE_SESSION_ID
     if ACTIVE_CAPTURE_OWNER_ID != owner_id:
         raise RuntimeError("capture owner lost exclusive access")
     if ACTIVE_CAPTURE_PATH is not None:
         raise RuntimeError("capture owner already has an active persona")
+    if type(navigate) is not bool or (not navigate and persona_id is None):
+        raise ValueError("non-navigating capture requires a persona window")
     if lab_correlation_id is not None and re.fullmatch(
         r"lab:[0-9a-f]{32}", lab_correlation_id
     ) is None:
@@ -650,21 +912,23 @@ async def _begin_owned_capture(
                 **({"persona": persona_id} if persona_id else {}),
                 "capture_session": capture_session_id,
                 "target_url": target_url,
+                "allow_websockets": allow_websockets,
             },
         })
         capture_hook_started = True
 
-        await node_manager.send_command({
-            "command": "navigate",
-            "request_id": str(uuid.uuid4()),
-            "args": {
-                "url": target_url,
-                **({"persona": persona_id} if persona_id else {}),
-                **({"lab_correlation_id": lab_correlation_id}
-                   if lab_correlation_id else {}),
-            }
-        })
-    except Exception as exc:
+        if navigate:
+            await node_manager.send_command({
+                "command": "navigate",
+                "request_id": str(uuid.uuid4()),
+                "args": {
+                    "url": target_url,
+                    **({"persona": persona_id} if persona_id else {}),
+                    **({"lab_correlation_id": lab_correlation_id}
+                       if lab_correlation_id else {}),
+                }
+            })
+    except BaseException as exc:
         ACTIVE_CAPTURE_PATH = None
         ACTIVE_CAPTURE_PERSONA_ID = None
         ACTIVE_CAPTURE_SESSION_ID = None
@@ -683,6 +947,8 @@ async def _begin_owned_capture(
         except OSError:
             pass
         logger.error("[snd-bridge] persona capture start failed: %s", exc)
+        if not isinstance(exc, Exception):
+            raise
         raise RuntimeError(f"failed to start persona capture: {exc}") from exc
     return capture_file
 
@@ -1298,20 +1564,53 @@ async def capture_persona_pair(
     prefer_target_url: bool = False,
     retained_peer_url: Optional[str] = None,
     lab_correlation_id: Optional[str] = None,
+    bind_native_sessions: bool = False,
+    allow_websockets: bool = True,
+    h1_owned_peer_url: bool = False,
+    expected_native_session_ids: Optional[Mapping[str, str]] = None,
+    on_artifact: Optional[Callable[[PersonaCaptureArtifact], None]] = None,
 ) -> Tuple[PersonaCaptureArtifact, PersonaCaptureArtifact, Tuple[str, ...]]:
     target_url = validate_capture_url(target_url)
+    if h1_owned_peer_url and (not bind_native_sessions or allow_websockets):
+        raise ValueError("H1 owned peer capture requires bound HTTP sessions")
     if retained_peer_url is not None:
-        retained_peer_url = validate_retained_peer_url(target_url, retained_peer_url)
+        retained_peer_url = (
+            validate_h1_owned_peer_url(target_url, retained_peer_url)
+            if h1_owned_peer_url else
+            validate_retained_peer_url(target_url, retained_peer_url)
+        )
     source_persona_id = _validated_persona_id(source_persona_id) or ""
     peer_persona_id = _validated_persona_id(peer_persona_id) or ""
     if source_persona_id == peer_persona_id:
         raise ValueError("two distinct persona windows are required")
+    if expected_native_session_ids is not None and (
+        not bind_native_sessions
+        or not isinstance(expected_native_session_ids, Mapping)
+        or set(expected_native_session_ids) != {source_persona_id, peer_persona_id}
+        or any(
+            not isinstance(session_id, str)
+            or not 1 <= len(session_id) <= 512
+            or not session_id.strip()
+            or any(ord(character) < 32 or ord(character) == 127
+                   for character in session_id)
+            for session_id in expected_native_session_ids.values()
+        )
+    ):
+        raise ValueError("expected native sessions must bind both personas")
     async with _PAIR_CAPTURE_LOCK:
         owner_id = f"pair:{uuid.uuid4().hex}"
         _claim_capture_owner(owner_id)
         artifacts: List[PersonaCaptureArtifact] = []
+        capture_paths: List[str] = []
         try:
             await validate_persona_windows((source_persona_id, peer_persona_id))
+            if expected_native_session_ids is not None:
+                for persona_id in (source_persona_id, peer_persona_id):
+                    binding = await persona_session_binding(persona_id)
+                    if binding.session_id != expected_native_session_ids[persona_id]:
+                        raise PersonaWindowUnavailable(
+                            "expected native session changed before capture"
+                        )
             if retained_peer_url is not None:
                 if await _persona_current_url(peer_persona_id) != retained_peer_url:
                     raise PersonaWindowUnavailable("retained peer URL changed before capture")
@@ -1323,6 +1622,18 @@ async def capture_persona_pair(
                 )
             )
             for persona_id in (source_persona_id, peer_persona_id):
+                session_before = (
+                    await persona_session_binding(persona_id)
+                    if bind_native_sessions else None
+                )
+                if (
+                    expected_native_session_ids is not None
+                    and session_before.session_id
+                    != expected_native_session_ids[persona_id]
+                ):
+                    raise PersonaWindowUnavailable(
+                        "expected native session changed before capture"
+                    )
                 persona_capture_url = (
                     retained_peer_url
                     if retained_peer_url is not None and persona_id == peer_persona_id
@@ -1336,12 +1647,34 @@ async def capture_persona_pair(
                     target_url=persona_capture_url,
                     persona_id=persona_id,
                     lab_correlation_id=lab_correlation_id,
+                    allow_websockets=allow_websockets,
                 )
+                capture_paths.append(path)
                 await _wait_for_capture_quiescence()
                 summary = await _finish_owned_capture(
                     owner_id=owner_id,
                     release_owner=False,
                 )
+                session_after = (
+                    await persona_session_binding(persona_id)
+                    if bind_native_sessions else None
+                )
+                if (
+                    session_before is not None
+                    and session_after is not None
+                    and session_before.session_id != session_after.session_id
+                ):
+                    raise PersonaWindowUnavailable(
+                        "persona native session changed during capture"
+                    )
+                if (
+                    expected_native_session_ids is not None
+                    and session_after.session_id
+                    != expected_native_session_ids[persona_id]
+                ):
+                    raise PersonaWindowUnavailable(
+                        "expected native session changed during capture"
+                    )
                 records = _load_capture_records(path, persona_id=persona_id)
                 controls = await _persona_interaction_controls(persona_id)
                 page_url = await _persona_current_url(persona_id)
@@ -1359,7 +1692,7 @@ async def capture_persona_pair(
                     raise RuntimeError(
                         "persona capture redirected outside the target origin"
                     )
-                artifacts.append(PersonaCaptureArtifact(
+                artifact = PersonaCaptureArtifact(
                     persona_id=persona_id,
                     path=path,
                     records=records,
@@ -1367,7 +1700,14 @@ async def capture_persona_pair(
                     limit_reached=bool(summary["limit_reached"]),
                     controls=controls,
                     page_url=page_url,
-                ))
+                    session_id=(
+                        session_before.session_id
+                        if session_before is not None else ""
+                    ),
+                )
+                artifacts.append(artifact)
+                if on_artifact is not None:
+                    on_artifact(artifact)
             script_urls = await _persona_script_urls(source_persona_id)
         finally:
             if ACTIVE_CAPTURE_OWNER_ID == owner_id and ACTIVE_CAPTURE_PATH is not None:
@@ -1376,6 +1716,7 @@ async def capture_persona_pair(
                 except Exception:
                     logger.exception("[snd-bridge] failed to finalize paired capture")
             _release_capture_owner(owner_id)
+            _cleanup_automated_capture_files(capture_paths)
     if len(artifacts) != 2:
         raise RuntimeError("paired capture did not produce two isolated artifacts")
     if retained_peer_url is None:
@@ -1394,6 +1735,8 @@ async def capture_persona_pair(
 async def capture_persona_once(
     *, target_url: str, persona_id: str,
     lab_correlation_id: Optional[str] = None,
+    bind_native_sessions: bool = False,
+    allow_websockets: bool = True,
 ) -> PersonaCaptureArtifact:
     """Capture one already authenticated owned window for passive election."""
     target_url = validate_capture_url(target_url)
@@ -1401,19 +1744,37 @@ async def capture_persona_once(
     async with _PAIR_CAPTURE_LOCK:
         owner_id = f"single:{uuid.uuid4().hex}"
         _claim_capture_owner(owner_id)
+        path: Optional[str] = None
         try:
             await validate_persona_windows((persona_id,))
+            session_before = (
+                await persona_session_binding(persona_id)
+                if bind_native_sessions else None
+            )
             path = await _begin_owned_capture(
                 owner_id=owner_id,
                 target_url=target_url,
                 persona_id=persona_id,
                 lab_correlation_id=lab_correlation_id,
+                allow_websockets=allow_websockets,
             )
             await _wait_for_capture_quiescence()
             summary = await _finish_owned_capture(
                 owner_id=owner_id,
                 release_owner=False,
             )
+            session_after = (
+                await persona_session_binding(persona_id)
+                if bind_native_sessions else None
+            )
+            if (
+                session_before is not None
+                and session_after is not None
+                and session_before.session_id != session_after.session_id
+            ):
+                raise PersonaWindowUnavailable(
+                    "persona native session changed during capture"
+                )
             records = _load_capture_records(path, persona_id=persona_id)
             page_url = await _persona_current_url(persona_id)
             target = urlsplit(target_url)
@@ -1436,6 +1797,10 @@ async def capture_persona_once(
                 limit_reached=bool(summary["limit_reached"]),
                 controls=await _persona_interaction_controls(persona_id),
                 page_url=page_url,
+                session_id=(
+                    session_before.session_id
+                    if session_before is not None else ""
+                ),
             )
         finally:
             if ACTIVE_CAPTURE_OWNER_ID == owner_id and ACTIVE_CAPTURE_PATH is not None:
@@ -1444,6 +1809,90 @@ async def capture_persona_once(
                 except Exception:
                     logger.exception("failed to finalize single-persona capture")
             _release_capture_owner(owner_id)
+            if path is not None:
+                _cleanup_automated_capture_files((path,))
+
+
+async def capture_persona_observation(
+    *, target_url: str, persona_id: str, dwell_seconds: float = 1.0,
+    on_started: Optional[Callable[[], None]] = None,
+) -> PersonaCaptureArtifact:
+    """Observe one existing native persona window without navigating it."""
+
+    target_url = validate_capture_url(target_url)
+    persona_id = _validated_persona_id(persona_id) or ""
+    if (
+        type(dwell_seconds) not in (int, float)
+        or not math.isfinite(dwell_seconds)
+        or not 0.1 <= dwell_seconds <= 30.0
+        or (on_started is not None and not callable(on_started))
+    ):
+        raise ValueError("observation dwell or start callback is invalid")
+    target_parts = urlsplit(target_url)
+    target_origin = (
+        target_parts.scheme.lower(), (target_parts.hostname or "").lower(),
+        target_parts.port,
+    )
+
+    def same_origin(url: Any) -> bool:
+        if not isinstance(url, str):
+            return False
+        try:
+            parts = urlsplit(validate_capture_url(url))
+        except ValueError:
+            return False
+        return (
+            parts.scheme.lower(), (parts.hostname or "").lower(), parts.port,
+        ) == target_origin
+
+    async with _PAIR_CAPTURE_LOCK:
+        owner_id = f"single:{uuid.uuid4().hex}"
+        _claim_capture_owner(owner_id)
+        path: Optional[str] = None
+        try:
+            session_before = await persona_session_binding(persona_id)
+            if not same_origin(session_before.current_url):
+                raise PersonaWindowUnavailable("persona observation left target origin")
+            path = await _begin_owned_capture(
+                owner_id=owner_id, target_url=target_url,
+                persona_id=persona_id, allow_websockets=False, navigate=False,
+            )
+            if on_started is not None:
+                on_started()
+            await asyncio.sleep(dwell_seconds)
+            summary = await _finish_owned_capture(
+                owner_id=owner_id, release_owner=False,
+            )
+            session_after = await persona_session_binding(persona_id)
+            if session_before.session_id != session_after.session_id:
+                raise PersonaWindowUnavailable(
+                    "persona native session changed during observation"
+                )
+            if not same_origin(session_after.current_url):
+                raise PersonaWindowUnavailable("persona observation left target origin")
+            if summary["limit_reached"]:
+                raise RuntimeError("persona observation reached capture limit")
+            records = _load_capture_records(path, persona_id=persona_id)
+            if not all(same_origin(record.get("url")) for record in records):
+                raise RuntimeError("persona observation recorded off-origin traffic")
+            return PersonaCaptureArtifact(
+                persona_id=persona_id,
+                path=path,
+                records=records,
+                captured_bytes=int(summary["bytes"]),
+                limit_reached=False,
+                page_url=session_after.current_url,
+                session_id=session_before.session_id,
+            )
+        finally:
+            if ACTIVE_CAPTURE_OWNER_ID == owner_id and ACTIVE_CAPTURE_PATH is not None:
+                try:
+                    await _finish_owned_capture(owner_id=owner_id, release_owner=False)
+                except Exception:
+                    logger.exception("failed to finalize persona observation")
+            _release_capture_owner(owner_id)
+            if path is not None:
+                _cleanup_automated_capture_files((path,))
 
 
 @router.post("/start_capture")

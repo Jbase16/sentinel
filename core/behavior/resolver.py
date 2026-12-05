@@ -666,7 +666,10 @@ class SingleStepObligationResolver:
             FreshOmissionConfirmationAdmission
         ] = None,
         expected_plan: Optional[ClosedLoopResolverPlan] = None,
+        require_independent_witness: bool = False,
     ) -> ClosedLoopResolverRun:
+        if not isinstance(require_independent_witness, bool):
+            raise ClosedLoopResolverDenied("independent_witness_requirement_is_invalid")
         plan = self.plan(
             shadow_run,
             fresh_boundary_executor=fresh_boundary_executor,
@@ -720,6 +723,7 @@ class SingleStepObligationResolver:
                 plan.selected.proposal,
                 source_records,
                 peer_records,
+                require_independent_witness=require_independent_witness,
             )
         return ClosedLoopResolverRun(execution.status, plan, execution)
 

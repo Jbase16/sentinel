@@ -27,7 +27,10 @@ def scope_context_authorizer(context: Any) -> ScopeAuthorizer:
     def authorize(url: str) -> bool:
         try:
             decision = context.registry.resolve(url)
-            return decision.verdict == ScopeDecision.ALLOW
+            if decision.verdict != ScopeDecision.ALLOW:
+                return False
+            active_admission = getattr(context, "h1_active_admission", None)
+            return active_admission is None or active_admission.allows(url)
         except Exception:
             return False
 

@@ -77,7 +77,9 @@ final class SingleInstanceCoordinator {
             return false
         }
 
-        existing.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+        if !SentinelBackgroundAutomation.enabled {
+            existing.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+        }
         return true
     }
 }
@@ -87,6 +89,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private(set) var isPrimaryInstance = false
 
     func applicationWillFinishLaunching(_ notification: Notification) {
+        if SentinelBackgroundAutomation.enabled {
+            NSApp.setActivationPolicy(.accessory)
+        }
         isPrimaryInstance = SingleInstanceCoordinator.shared.acquire()
         guard isPrimaryInstance else {
             DispatchQueue.main.async {
@@ -99,6 +104,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// Function applicationDidFinishLaunching.
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard isPrimaryInstance else { return }
+
+        if SentinelBackgroundAutomation.enabled {
+            // Opt-in native acceptance keeps every app window behind the
+            // operator's current workspace. Browser actions use DOM events
+            // and never fall back to foreground hardware input in this mode.
+            NSApp.setActivationPolicy(.accessory)
+            for window in NSApp.windows {
+                window.orderBack(nil)
+            }
+            _ = DriverBridgeClient.shared
+            return
+        }
 
         // Force the app to be a "regular" foreground app
         NSApp.setActivationPolicy(.regular)
@@ -156,6 +173,11 @@ struct SentinelApp: App {
 
                     // Auto-boot the Neural Core when the window opens
                     backendManager.start()
+                    if SentinelBackgroundAutomation.enabled {
+                        for window in NSApp.windows {
+                            window.orderBack(nil)
+                        }
+                    }
                 }
         }
         .windowResizability(.contentSize)

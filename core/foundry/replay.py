@@ -29,13 +29,15 @@ Safety:
   * Rate limit checked BEFORE the first network action when a vault is
     provided. A signup that would breach the per-(persona, service)
     cap is refused without touching the wire.
-  * Every run records an audit entry (success/failed/abandoned) when a
-    vault is provided.
+  * Ordinary runs record an account audit entry when a vault is provided.
+    Reviewed H1 signup reserves and settles its attempt in the orchestrator;
+    replay completion alone cannot record account success there.
 """
 from __future__ import annotations
 
 import asyncio
 import base64
+import hmac
 import logging
 import time
 import uuid
@@ -45,7 +47,6 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Protocol
 from urllib.parse import urlparse
 
 from core.foundry.recipe import (
-    BindingKind,
     ChallengeKind,
     RecipeStep,
     SignupRecipe,
@@ -263,6 +264,8 @@ class RecipeReplayer:
         *,
         challenge_handler: ChallengeHandler,
         generator=None,
+        audit_account_creation: bool = True,
+        on_account_creation_submit: Optional[Callable[[int], Awaitable[None]]] = None,
     ) -> ReplayOutcome:
         """Execute `recipe` with `persona`'s values, awaiting the human
         at each anti-bot wall. Returns a ReplayOutcome.
@@ -315,6 +318,14 @@ class RecipeReplayer:
 
         try:
             for i, step in enumerate(recipe.steps):
+                if (
+                    on_account_creation_submit is not None
+                    and step.kind is StepKind.CLICK
+                    and step.metadata.get("account_creation_submit") is True
+                ):
+                    # Persist dispatch intent before the browser can send a
+                    # signup POST. A failed click may have reached the server.
+                    await on_account_creation_submit(i)
                 await self._execute_step(
                     step, i, recipe, persona_id, binding_dict, extracted,
                     allowed, challenge_handler, generator, outcome,
@@ -341,7 +352,7 @@ class RecipeReplayer:
         outcome.elapsed_ms = (time.time() - started) * 1000.0
 
         # Audit.
-        if self._vault is not None:
+        if self._vault is not None and audit_account_creation:
             audit_outcome = {
                 ReplayState.COMPLETED: "success",
                 ReplayState.ABORTED: "abandoned",
@@ -413,7 +424,24 @@ class RecipeReplayer:
 
         elif k is StepKind.EXTRACT:
             val = await self._driver.extract(step.selector, step.extract_mode)
-            extracted[step.extract_as] = val
+            if step.metadata.get("assert_persona_email") is True:
+                expected = binding_dict.get("email")
+                if (
+                    not isinstance(val, str)
+                    or not isinstance(expected, str)
+                    or not 0 < len(val) <= 256
+                    or not hmac.compare_digest(
+                        val.strip().casefold().encode("utf-8"),
+                        expected.strip().casefold().encode("utf-8"),
+                    )
+                ):
+                    raise RecipeReplayError(
+                        f"step {index} confirmation email differs from persona"
+                    )
+                # The equality check is the artifact; do not retain the
+                # displayed address in the replay's extracted values.
+            else:
+                extracted[step.extract_as] = val
 
         elif k is StepKind.CHALLENGE:
             expected_boundary = str(step.metadata.get("boundary_url", "")).strip()

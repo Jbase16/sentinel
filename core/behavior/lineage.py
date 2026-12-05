@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+from bisect import bisect_left
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple
@@ -56,6 +57,10 @@ _PATH_ACTION_TERMS = frozenset(
 )
 _SENSITIVE_CAPABILITY = re.compile(
     r"(?:^|[_.:-])(?:credential|key|secret|session|token)(?:$|[_.:-])",
+    re.IGNORECASE,
+)
+_DERIVED_ARTIFACT_FIELD = re.compile(
+    r"(?:^|[_.:-])(?:capability|handle|invite|key|link|token|url)(?:$|[_.:-])",
     re.IGNORECASE,
 )
 
@@ -145,6 +150,125 @@ class LineageBinding:
             "consumer_locator": self.consumer_locator.to_dict(),
             "sensitive": self.sensitive,
         }
+
+
+@dataclass(frozen=True, repr=False)
+class ArtifactLineageCandidate:
+    """Exact observed artifact reuse, without an authority or execution claim.
+
+    Producer and consumer field names may differ (for example ``invite_token``
+    in a response and an opaque path segment in a later request). The value is
+    matched only inside the in-memory capture and never exposed in this record.
+    """
+
+    candidate_id: str
+    artifact_ref: str
+    producer_capability: Capability
+    consumer_capability: Capability
+    producer_world_ref: str
+    consumer_world_ref: str
+    producer_operation_id: str
+    consumer_operation_id: str
+    producer_source_ref: str
+    consumer_source_ref: str
+    producer_locator: ValueLocator
+    consumer_locator: ValueLocator
+    executable: bool = False
+    finding_authority: bool = False
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        artifact_ref: str,
+        producer: "_Occurrence",
+        consumer: "_Occurrence",
+    ) -> "ArtifactLineageCandidate":
+        values = {
+            "artifact_ref": artifact_ref,
+            "producer_capability": producer.capability.to_dict(),
+            "consumer_capability": consumer.capability.to_dict(),
+            "producer_world_ref": producer.world_ref,
+            "consumer_world_ref": consumer.world_ref,
+            "producer_operation_id": producer.operation_id,
+            "consumer_operation_id": consumer.operation_id,
+            "producer_source_ref": producer.source_ref,
+            "consumer_source_ref": consumer.source_ref,
+            "producer_locator": producer.locator.to_dict(),
+            "consumer_locator": consumer.locator.to_dict(),
+        }
+        return cls(
+            candidate_id=stable_hash("artifact_lineage_candidate", values),
+            artifact_ref=artifact_ref,
+            producer_capability=producer.capability,
+            consumer_capability=consumer.capability,
+            producer_world_ref=producer.world_ref,
+            consumer_world_ref=consumer.world_ref,
+            producer_operation_id=producer.operation_id,
+            consumer_operation_id=consumer.operation_id,
+            producer_source_ref=producer.source_ref,
+            consumer_source_ref=consumer.source_ref,
+            producer_locator=producer.locator,
+            consumer_locator=consumer.locator,
+        )
+
+    def __post_init__(self) -> None:
+        values = {
+            "artifact_ref": self.artifact_ref,
+            "producer_capability": self.producer_capability.to_dict(),
+            "consumer_capability": self.consumer_capability.to_dict(),
+            "producer_world_ref": self.producer_world_ref,
+            "consumer_world_ref": self.consumer_world_ref,
+            "producer_operation_id": self.producer_operation_id,
+            "consumer_operation_id": self.consumer_operation_id,
+            "producer_source_ref": self.producer_source_ref,
+            "consumer_source_ref": self.consumer_source_ref,
+            "producer_locator": self.producer_locator.to_dict(),
+            "consumer_locator": self.consumer_locator.to_dict(),
+        }
+        if (
+            self.candidate_id != stable_hash("artifact_lineage_candidate", values)
+            or re.fullmatch(r"derived_artifact:[0-9a-f]{64}", self.artifact_ref) is None
+            or self.producer_source_ref == self.consumer_source_ref
+            or self.executable
+            or self.finding_authority
+        ):
+            raise ValueError("artifact lineage candidate is invalid")
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "schema_version": 1,
+            "mode": ANALYSIS_ONLY_MODE,
+            "executable": self.executable,
+            "finding_authority": self.finding_authority,
+            "candidate_id": self.candidate_id,
+            "artifact_ref": self.artifact_ref,
+            "producer_capability_ref": stable_hash(
+                "artifact_capability", self.producer_capability.to_dict()
+            ),
+            "consumer_capability_ref": stable_hash(
+                "artifact_capability", self.consumer_capability.to_dict()
+            ),
+            "producer_world_ref": self.producer_world_ref,
+            "consumer_world_ref": self.consumer_world_ref,
+            "producer_operation_id": self.producer_operation_id,
+            "consumer_operation_id": self.consumer_operation_id,
+            "producer_source_ref": self.producer_source_ref,
+            "consumer_source_ref": self.consumer_source_ref,
+            "producer_locator_ref": stable_hash(
+                "artifact_locator", self.producer_locator.to_dict()
+            ),
+            "consumer_locator_ref": stable_hash(
+                "artifact_locator", self.consumer_locator.to_dict()
+            ),
+        }
+
+    def __repr__(self) -> str:
+        return (
+            "ArtifactLineageCandidate("
+            f"candidate_id={self.candidate_id!r}, artifact_ref={self.artifact_ref!r}, "
+            "raw_field_metadata=REDACTED)"
+        )
 
 
 @dataclass(frozen=True)
@@ -331,8 +455,17 @@ def _body_value(record: Mapping[str, Any], field: str) -> Any:
     stripped = raw.lstrip()
     if not stripped.startswith(("{", "[")):
         return None
+
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate captured JSON key")
+            result[key] = value
+        return result
+
     try:
-        return json.loads(raw)
+        return json.loads(raw, object_pairs_hook=unique)
     except (TypeError, ValueError):
         return None
 
@@ -355,7 +488,10 @@ def _json_occurrences(
         for key, child in value.items():
             next_semantic = (*semantic_path, str(key))
             next_pointer = (*pointer_path, key)
-            capability = value_capability_for_field_path(next_semantic)
+            try:
+                capability = value_capability_for_field_path(next_semantic)
+            except ValueError:
+                capability = None
             raw_value = _raw_text(child, limits=limits)
             if capability is not None and raw_value is not None:
                 output.append(
@@ -424,7 +560,12 @@ def _request_url_occurrences(
             continue
         if not (_DYNAMIC_PATH_VALUE.fullmatch(raw_value) or parent.lower().endswith("s")):
             continue
-        capability = value_capability_for_field_path((parent, "id"))
+        try:
+            capability = value_capability_for_field_path((parent, "id"))
+        except ValueError:
+            # A preceding path segment can itself be an opaque server value.
+            # It is not a semantic parent name and must not abort the capture.
+            continue
         bounded = _raw_text(raw_value, limits=limits)
         if capability is None or bounded is None:
             continue
@@ -600,28 +741,40 @@ class ValueLineageLedger:
                     response_status=exchange.response_status,
                 )
             )
-            occurrences.extend(
-                _request_url_occurrences(
-                    record,
-                    world_ref=world_ref,
-                    operation_id=exchange.action_id,
-                    source_ref=source_ref,
-                    record_index=index,
-                    limits=self.lineage_limits,
-                )
+            request_truncated = bool(
+                record.get("request_truncated") or record.get("request_body_truncated")
             )
-            occurrences.extend(
-                _request_body_occurrences(
-                    record,
-                    world_ref=world_ref,
-                    operation_id=exchange.action_id,
-                    source_ref=source_ref,
-                    record_index=index,
-                    limits=self.lineage_limits,
-                )
+            response_truncated = bool(
+                record.get("response_truncated") or record.get("response_body_truncated")
             )
+            if not request_truncated:
+                occurrences.extend(
+                    _request_url_occurrences(
+                        record,
+                        world_ref=world_ref,
+                        operation_id=exchange.action_id,
+                        source_ref=source_ref,
+                        record_index=index,
+                        limits=self.lineage_limits,
+                    )
+                )
+                occurrences.extend(
+                    _request_body_occurrences(
+                        record,
+                        world_ref=world_ref,
+                        operation_id=exchange.action_id,
+                        source_ref=source_ref,
+                        record_index=index,
+                        limits=self.lineage_limits,
+                    )
+                )
             response = _body_value(record, "response_body")
-            if 200 <= exchange.response_status < 300 and isinstance(response, (Mapping, list)):
+            if (
+                not request_truncated
+                and not response_truncated
+                and 200 <= exchange.response_status < 300
+                and isinstance(response, (Mapping, list))
+            ):
                 occurrences.extend(
                     _json_occurrences(
                         response,
@@ -663,22 +816,32 @@ class ValueLineageLedger:
         self._occurrences = {item.key: item for item in occurrences}
         producers = [item for item in occurrences if item.direction == "producer"]
         consumers = [item for item in occurrences if item.direction == "consumer"]
+        producers_by_binding: Dict[
+            tuple[str, Capability, str], list[_Occurrence]
+        ] = {}
+        for producer in producers:
+            producers_by_binding.setdefault(
+                (producer.world_ref, producer.capability, producer.value_hash), []
+            ).append(producer)
+        binding_indices = {
+            key: [item.record_index for item in values]
+            for key, values in producers_by_binding.items()
+        }
         bindings: list[LineageBinding] = []
         ambiguous = 0
+        ambiguous_sources: set[str] = set()
         for consumer in consumers:
-            matches = [
-                producer
-                for producer in producers
-                if producer.world_ref == consumer.world_ref
-                and producer.capability == consumer.capability
-                and producer.value_hash == consumer.value_hash
-                and producer.record_index < consumer.record_index
-            ]
-            if len(matches) != 1:
-                if len(matches) > 1:
+            key = (consumer.world_ref, consumer.capability, consumer.value_hash)
+            candidates = producers_by_binding.get(key, [])
+            preceding = bisect_left(
+                binding_indices.get(key, []), consumer.record_index
+            )
+            if preceding != 1:
+                if preceding > 1:
                     ambiguous += 1
+                    ambiguous_sources.add(consumer.source_ref)
                 continue
-            producer = matches[0]
+            producer = candidates[0]
             descriptor = {
                 "capability": consumer.capability.key,
                 "value_hash": consumer.value_hash,
@@ -707,6 +870,93 @@ class ValueLineageLedger:
                 raise ValueError("lineage exceeds max_bindings")
         self.bindings = tuple(sorted(bindings, key=lambda item: item.binding_id))
         self.ambiguous_consumers = ambiguous
+
+        # A capability name is too weak to identify a derived token or handle:
+        # the producer may return ``invite_token`` while the next request puts
+        # that value in an ``invite_id`` path segment, possibly in another
+        # owned world. Record exact-value matches as leads only. Audience,
+        # tenant, use, and effect constraints must be evaluated separately.
+        artifact_producers = [
+            item
+            for item in producers
+            if len(item.raw_value) >= 16
+            and _DERIVED_ARTIFACT_FIELD.search(item.capability.name)
+        ]
+        artifact_producers_by_value: Dict[str, list[_Occurrence]] = {}
+        for producer in artifact_producers:
+            artifact_producers_by_value.setdefault(
+                producer.value_hash, []
+            ).append(producer)
+        artifact_indices = {
+            key: [item.record_index for item in values]
+            for key, values in artifact_producers_by_value.items()
+        }
+        artifact_candidates: list[ArtifactLineageCandidate] = []
+        for consumer in consumers:
+            candidates = artifact_producers_by_value.get(consumer.value_hash, [])
+            preceding = bisect_left(
+                artifact_indices.get(consumer.value_hash, []),
+                consumer.record_index,
+            )
+            if preceding != 1:
+                if preceding > 1:
+                    ambiguous_sources.add(consumer.source_ref)
+                continue
+            producer = candidates[0]
+            artifact_candidates.append(
+                ArtifactLineageCandidate.build(
+                    artifact_ref=stable_hash(
+                        "derived_artifact",
+                        {
+                            "capture_digest": self.capture_digest,
+                            "value_hash": producer.value_hash,
+                        },
+                    ),
+                    producer=producer,
+                    consumer=consumer,
+                )
+            )
+            if len(artifact_candidates) > self.lineage_limits.max_bindings:
+                raise ValueError("artifact lineage exceeds max_bindings")
+        self.artifact_candidates = tuple(
+            sorted(artifact_candidates, key=lambda item: item.candidate_id)
+        )
+        self._ambiguous_consumer_sources = frozenset(ambiguous_sources)
+
+    def artifact_required_sources(
+        self, candidate: ArtifactLineageCandidate
+    ) -> Tuple[str, ...]:
+        """Trace an exact artifact back through recorded value producers only.
+
+        This is a capture-local dependency closure, not an executable recipe.
+        Ambiguous inputs on a selected step refuse the chain instead of silently
+        choosing one producer. Missing, unobserved setup remains unknown.
+        """
+
+        if (
+            not isinstance(candidate, ArtifactLineageCandidate)
+            or candidate not in self.artifact_candidates
+        ):
+            raise RehydrationDenied("artifact candidate is not bound to this capture")
+        by_consumer: Dict[str, set[str]] = {}
+        for edge in (*self.bindings, *self.artifact_candidates):
+            by_consumer.setdefault(edge.consumer_source_ref, set()).add(
+                edge.producer_source_ref
+            )
+        required: set[str] = set()
+        frontier = [candidate.consumer_source_ref]
+        while frontier:
+            source_ref = frontier.pop()
+            if source_ref in required:
+                continue
+            if source_ref in self._ambiguous_consumer_sources:
+                raise RehydrationDenied("artifact prerequisite capture is ambiguous")
+            required.add(source_ref)
+            frontier.extend(by_consumer.get(source_ref, set()) - required)
+        return tuple(
+            item.source_ref for item in self.observations
+            if item.source_ref in required
+        )
 
     def observations_for(
         self,
@@ -774,6 +1024,9 @@ class ValueLineageLedger:
             "operations": len(self.operations),
             "observations": [item.to_dict() for item in self.observations],
             "bindings": [item.to_dict() for item in self.bindings],
+            "artifact_candidates": [
+                item.to_dict() for item in self.artifact_candidates
+            ],
             "ambiguous_consumers": self.ambiguous_consumers,
         }
 
@@ -788,6 +1041,8 @@ class ValueLineageLedger:
         observation: OperationObservation,
     ) -> EphemeralRehydratedStep:
         record = self._record(observation.source_ref)
+        if record.get("request_truncated") or record.get("request_body_truncated"):
+            raise RehydrationDenied("rehydration request capture is truncated")
         if _request_digest(record, self.capture_digest) != observation.request_digest:
             raise RehydrationDenied("rehydration request template changed")
         raw_headers = record.get("headers") or record.get("request_headers") or {}
@@ -817,6 +1072,65 @@ class ValueLineageLedger:
         if occurrence is None:
             raise RehydrationDenied("rehydration locator is stale or unsupported")
         return occurrence
+
+    def rehydrate_artifact_consumer(
+        self,
+        candidate: ArtifactLineageCandidate,
+    ) -> EphemeralRehydratedStep:
+        """Return the exact captured consumer request, without execution authority.
+
+        The candidate must come from this ledger's in-memory exact-value match.
+        Raw request material remains private to the returned ephemeral step and
+        is never present in its repr or redacted summary.
+        """
+
+        if (
+            not isinstance(candidate, ArtifactLineageCandidate)
+            or candidate not in self.artifact_candidates
+        ):
+            raise RehydrationDenied("artifact candidate is not bound to this capture")
+        producer_key = (
+            candidate.producer_source_ref,
+            "producer",
+            candidate.producer_capability.key,
+            candidate.producer_locator.kind.value,
+            candidate.producer_locator.pointer,
+        )
+        consumer_key = (
+            candidate.consumer_source_ref,
+            "consumer",
+            candidate.consumer_capability.key,
+            candidate.consumer_locator.kind.value,
+            candidate.consumer_locator.pointer,
+        )
+        producer = self._occurrences.get(producer_key)
+        consumer = self._occurrences.get(consumer_key)
+        expected_ref = stable_hash(
+            "derived_artifact",
+            {
+                "capture_digest": self.capture_digest,
+                "value_hash": producer.value_hash if producer is not None else None,
+            },
+        )
+        if (
+            producer is None
+            or consumer is None
+            or producer.value_hash != consumer.value_hash
+            or producer.raw_value != consumer.raw_value
+            or candidate.artifact_ref != expected_ref
+            or producer.record_index >= consumer.record_index
+        ):
+            raise RehydrationDenied("artifact lineage changed after capture")
+        observations = [
+            item
+            for item in self.observations
+            if item.source_ref == candidate.consumer_source_ref
+            and item.operation_id == candidate.consumer_operation_id
+            and item.world_ref == candidate.consumer_world_ref
+        ]
+        if len(observations) != 1:
+            raise RehydrationDenied("artifact consumer observation is unavailable")
+        return self._rehydrate_observation(observations[0])
 
 
 def _recipe_payload(
@@ -1008,6 +1322,7 @@ class PlanRehydrator:
 __all__ = [
     "EphemeralRehydratedStep",
     "LineageBinding",
+    "ArtifactLineageCandidate",
     "LineageLimits",
     "LocatorKind",
     "OperationObservation",

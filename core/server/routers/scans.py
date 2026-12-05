@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -15,6 +17,7 @@ from core.server.state import get_state
 from core.server.routers.auth import verify_sensitive_token, verify_token
 from core.errors import SentinelError, ErrorCode, ToolError
 from core.data.db import Database
+from core.bounty.h1_attribution import required_per_request_header
 from core.safety.proof_mode import ProofMode
 from core.wraith.active_proof import OwnedLabManifest
 
@@ -33,11 +36,13 @@ class BehavioralOneClickProfile(BaseModel):
         "workflow_effect",
         "concurrency_effect",
         "anonymous_passive",
+        "h1_derived_artifact_capture",
     ] = "paired_persona"
     completion: Literal["continue_scan", "behavioral_phase_only"] = "continue_scan"
     envelope_id: str = Field(..., pattern=r"^[0-9a-f]{32}$")
     source_persona_id: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     peer_persona_id: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    peer_target_url: Optional[str] = Field(default=None, min_length=8, max_length=4096)
     prior_source_records: Optional[List[Dict[str, Any]]] = Field(
         default=None,
         min_length=1,
@@ -76,6 +81,7 @@ class BehavioralOneClickProfile(BaseModel):
             if (
                 self.source_persona_id is not None
                 or self.peer_persona_id is not None
+                or self.peer_target_url is not None
                 or self.prior_source_records is not None
                 or self.prior_peer_records is not None
                 or self.role_monotonicity is not None
@@ -92,6 +98,27 @@ class BehavioralOneClickProfile(BaseModel):
             raise ValueError("paired-persona one-click requires both persona identities")
         if self.source_persona_id == self.peer_persona_id:
             raise ValueError("behavioral one-click personas must be distinct")
+        if self.mode == "h1_derived_artifact_capture":
+            if self.completion != "behavioral_phase_only":
+                raise ValueError(
+                    "H1 derived artifact capture requires behavioral_phase_only completion"
+                )
+            if any(
+                value is not None
+                for value in (
+                    self.prior_source_records,
+                    self.prior_peer_records,
+                    self.role_monotonicity,
+                    self.capability_effect,
+                    self.workflow_effect,
+                    self.concurrency_effect,
+                )
+            ):
+                raise ValueError(
+                    "H1 derived artifact capture forbids prior and active profiles"
+                )
+        elif self.peer_target_url is not None:
+            raise ValueError("peer target URL requires H1 derived artifact capture")
         if (self.prior_source_records is None) != (
             self.prior_peer_records is None
         ):
@@ -150,6 +177,10 @@ class BehavioralOneClickProfile(BaseModel):
     @property
     def is_anonymous_passive(self) -> bool:
         return self.mode == "anonymous_passive"
+
+    @property
+    def is_h1_derived_artifact_capture(self) -> bool:
+        return self.mode == "h1_derived_artifact_capture"
 
     @property
     def is_behavioral_phase_only(self) -> bool:
@@ -235,6 +266,14 @@ def _bounded_behavioral_phase_summary(
     ):
         observation_count = None
 
+    requests_sent = execution.get("requests_sent")
+    if (
+        isinstance(requests_sent, bool)
+        or not isinstance(requests_sent, int)
+        or not 0 <= requests_sent <= 100_000
+    ):
+        requests_sent = None
+
     return {
         "status": phase_status,
         "result_status": bounded_string(result.get("status"), limit=64),
@@ -271,6 +310,7 @@ def _bounded_behavioral_phase_summary(
             limit=96,
         ),
         "observation_count": observation_count,
+        "requests_sent": requests_sent,
         "adaptive_execution_status": bounded_string(
             adaptive.get("status"),
             limit=64,
@@ -280,6 +320,74 @@ def _bounded_behavioral_phase_summary(
             limit=64,
         ),
         "reason": bounded_string(reason),
+    }
+
+
+def _bounded_h1_artifact_lineage(result: Dict[str, Any]) -> Dict[str, Any]:
+    """Expose only hashed lead references from a nonexecuting H1 witness."""
+
+    lineage = result.get("native_artifact_lineage")
+    if not isinstance(lineage, dict):
+        raise ValueError("H1 witness did not return artifact lineage")
+    status = lineage.get("status")
+    capture_ref = lineage.get("capture_ref")
+    candidates = lineage.get("candidates")
+    candidate_count = lineage.get("candidate_count")
+    if (
+        status not in {"analyzed", "skipped"}
+        or not isinstance(candidates, list)
+        or type(candidate_count) is not int
+        or candidate_count != len(candidates)
+        or candidate_count > 128
+        or lineage.get("executable") is not False
+        or lineage.get("finding_authority") is not False
+        or lineage.get("promotion_authority") is not False
+    ):
+        raise ValueError("H1 witness returned invalid artifact lineage")
+    if status == "analyzed":
+        if (
+            not isinstance(capture_ref, str)
+            or re.fullmatch(r"native_ordered_capture:[0-9a-f]{64}", capture_ref) is None
+        ):
+            raise ValueError("H1 witness returned invalid capture reference")
+    elif capture_ref is not None or candidates:
+        raise ValueError("H1 witness returned an invalid skipped capture")
+
+    public_candidates = []
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            raise ValueError("H1 witness returned invalid candidate")
+        candidate_id = candidate.get("candidate_id")
+        if (
+            not isinstance(candidate_id, str)
+            or re.fullmatch(r"artifact_lineage_candidate:[0-9a-f]{64}", candidate_id)
+            is None
+        ):
+            raise ValueError("H1 witness returned invalid candidate reference")
+        required_sources = candidate.get("required_source_refs")
+        if required_sources is not None and (
+            not isinstance(required_sources, list)
+            or not required_sources
+            or len(required_sources) > 4_096
+            or any(
+                not isinstance(ref, str)
+                or re.fullmatch(r"source_ref:[0-9a-f]{64}", ref) is None
+                for ref in required_sources
+            )
+        ):
+            raise ValueError("H1 witness returned invalid source references")
+        public_candidates.append({
+            "candidate_id": candidate_id,
+            "required_source_refs": required_sources,
+        })
+    return {
+        "status": status,
+        "capture_ref": capture_ref,
+        "candidate_count": candidate_count,
+        "candidates": public_candidates,
+        "executable": False,
+        "finding_authority": False,
+        "promotion_authority": False,
     }
 
 
@@ -366,6 +474,7 @@ def _record_behavioral_phase_summary(
     ):
         return
     scan_state["behavioral_one_click"] = summary
+    session.behavioral_one_click_summary = dict(summary)
 
 
 class ScanRequest(BaseModel):
@@ -379,6 +488,17 @@ class ScanRequest(BaseModel):
     # Optional signed source of owned identities for autonomous, witness-only
     # cross-principal election. The request does not name either persona.
     authorization_envelope_id: Optional[str] = Field(
+        default=None, pattern=r"^[0-9a-f]{32}$"
+    )
+    # A staged signup may require its own narrower signed H1 execution
+    # envelope. The election envelope still binds the selected personas and
+    # exact recipe; this ID alone grants no account or scan authority.
+    signup_execution_envelope_id: Optional[str] = Field(
+        default=None, pattern=r"^[0-9a-f]{32}$"
+    )
+    # A reviewed H1 scope snapshot may authorize an ordinary scan without
+    # electing paired native personas or changing its execution profile.
+    h1_scope_review_envelope_id: Optional[str] = Field(
         default=None, pattern=r"^[0-9a-f]{32}$"
     )
     # Optional per-scan knowledge configuration used by internal verification tools.
@@ -551,10 +671,52 @@ class ScanRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_behavioral_one_click_mode(self) -> "ScanRequest":
+        if self.bounty_handle and self.bounty_json:
+            raise ValueError("Choose a HackerOne handle or normalized scope JSON, not both")
+        if self.bounty_json is not None:
+            if "data" in self.bounty_json and "in_scope" not in self.bounty_json:
+                raise ValueError(
+                    "Raw HackerOne API JSON is unsupported; use the program handle "
+                    "or normalized scope JSON with handle, in_scope, and out_of_scope"
+                )
+            handle = self.bounty_json.get("handle")
+            if not isinstance(handle, str) or not handle.strip():
+                raise ValueError("Normalized HackerOne scope requires a program handle")
+            for category in ("in_scope", "out_of_scope"):
+                assets = self.bounty_json.get(category)
+                if not isinstance(assets, list):
+                    raise ValueError(f"Normalized HackerOne scope requires a {category} list")
+                for index, asset in enumerate(assets):
+                    if not isinstance(asset, dict):
+                        raise ValueError(f"{category}[{index}] must be an asset object")
+                    if not isinstance(asset.get("asset_identifier"), str) or not asset["asset_identifier"].strip():
+                        raise ValueError(f"{category}[{index}] requires asset_identifier")
+                    if not isinstance(asset.get("asset_type"), str) or not asset["asset_type"].strip():
+                        raise ValueError(f"{category}[{index}] requires asset_type")
+                    if "eligible_for_bounty" in asset and type(asset["eligible_for_bounty"]) is not bool:
+                        raise ValueError(f"{category}[{index}] has invalid eligible_for_bounty")
+                    if "eligible_for_submission" in asset and (
+                        type(asset["eligible_for_submission"]) is not bool
+                        or asset["eligible_for_submission"] != (category == "in_scope")
+                    ):
+                        raise ValueError(f"{category}[{index}] conflicts with eligible_for_submission")
+                    if "instruction" in asset and asset["instruction"] is not None and not isinstance(asset["instruction"], str):
+                        raise ValueError(f"{category}[{index}] has invalid instruction")
+        if self.h1_scope_review_envelope_id is not None:
+            if not (self.bounty_handle or self.bounty_json):
+                raise ValueError("H1 scope review requires a HackerOne scope source")
+            if self.behavioral_one_click is not None or self.authorization_envelope_id is not None:
+                raise ValueError("H1 scope review envelope is for ordinary scans only")
         if self.behavioral_one_click is not None and self.mode != "bug_bounty":
             raise ValueError(
                 "behavioral_one_click requires bug_bounty scan mode"
             )
+        if (
+            self.behavioral_one_click is not None
+            and self.behavioral_one_click.is_h1_derived_artifact_capture
+            and not self.bounty_handle
+        ):
+            raise ValueError("H1 derived artifact capture requires a live program handle")
         if self.authorization_envelope_id is not None:
             if self.mode not in {"bug_bounty", "owned_lab"}:
                 raise ValueError(
@@ -564,6 +726,10 @@ class ScanRequest(BaseModel):
                 raise ValueError(
                     "autonomous election cannot share a scan with explicit persona profiles"
                 )
+        elif self.signup_execution_envelope_id is not None:
+            raise ValueError(
+                "signup execution envelope requires autonomous election"
+            )
         return self
 
 
@@ -572,6 +738,46 @@ def _should_run_active_verification(mode: str, *, passive_only: bool) -> bool:
 
     normalized = str(mode or "").strip().lower()
     return normalized in {"bug_bounty", "bounty", "owned_lab"} and not passive_only
+
+
+def _behavioral_scan_scope_authorizer(session: Any):
+    """Intersect the live scan registry with its structured H1 snapshot."""
+
+    scope_context = getattr(session, "scope_context", None)
+    if scope_context is None:
+        return None
+    from core.base.scope import ScopeDecision
+    from core.net.egress import scope_context_authorizer
+
+    h1_path_scope = getattr(session, "h1_path_scope", None)
+    if h1_path_scope is not None:
+        from core.net.egress import same_origin_authorizer
+
+        target_origin = same_origin_authorizer(session.target)
+
+        def authorize_path(url: str) -> bool:
+            try:
+                return target_origin(url) and h1_path_scope.resolve(url).allowed
+            except Exception:
+                return False
+
+        return authorize_path
+
+    scan_authorizer = scope_context_authorizer(scope_context)
+    h1_registry = getattr(session, "h1_scope_registry", None)
+    if h1_registry is None:
+        return scan_authorizer
+
+    def authorize(url: str) -> bool:
+        try:
+            return (
+                scan_authorizer(url)
+                and h1_registry.resolve(url).verdict == ScopeDecision.ALLOW
+            )
+        except Exception:
+            return False
+
+    return authorize
 
 
 def _resolve_business_logic_proof_mode(
@@ -606,11 +812,16 @@ async def _run_anonymous_passive_one_click_phase(
     from core.behavior.passive_visibility import (
         AnonymousPassiveVisibilityBoundary,
         PassiveHTTPResponse,
+        PassiveVisibilityConfig,
         PassiveVisibilityDenied,
     )
     from core.foundry.authorization import get_envelope
     from core.net.adapter import SentinelHTTPClient
     from core.net.http_factory import create_async_client
+
+    rate = scope_context.policy.max_rps_per_host
+    if type(rate) not in (int, float) or rate <= 0:
+        raise HTTPException(status_code=409, detail="passive_visibility_rate_limit_invalid")
 
     envelope = get_envelope(profile.envelope_id)
     if envelope is None:
@@ -618,23 +829,59 @@ async def _run_anonymous_passive_one_click_phase(
             status_code=404,
             detail=f"envelope {profile.envelope_id!r} not found",
         )
+    if envelope.h1_capture_urls_by_origin_and_persona:
+        raise HTTPException(
+            status_code=409, detail="H1 capture URL binding requires H1 leads mode",
+        )
+
+    scan_authorizer = _behavioral_scan_scope_authorizer(session)
+    config = PassiveVisibilityConfig()
+    last_request_started: float | None = None
+    transport_requests_sent = 0
 
     async def fetch(url: str) -> PassiveHTTPResponse:
+        nonlocal last_request_started, transport_requests_sent
         underlying = create_async_client(follow_redirects=False)
         client = SentinelHTTPClient(scope_context, underlying_client=underlying)
+        if scan_authorizer is not None:
+            client.broker.authorize = scan_authorizer
+        current_url = url
+        request_count = 0
         try:
-            response = await client.get(
-                url,
-                headers={
-                    "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
-                    "Cache-Control": "no-cache",
-                },
-            )
-            return PassiveHTTPResponse(
-                status=response.status_code,
-                headers={key.lower(): value for key, value in response.headers.items()},
-                body=response.text,
-            )
+            for hop in range(6):
+                if transport_requests_sent >= config.max_total_requests:
+                    raise PassiveVisibilityDenied("passive_visibility_request_budget_exhausted")
+                # Link collection and redirects are sequential. Honor the
+                # per-host policy for each actual transport request.
+                if last_request_started is not None:
+                    await asyncio.sleep(max(0.0, last_request_started + 1.0 / rate - time.monotonic()))
+                last_request_started = time.monotonic()
+                transport_requests_sent += 1
+                request_count += 1
+                response = await client.get(
+                    current_url,
+                    headers={
+                        "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+                        "Cache-Control": "no-cache",
+                    },
+                )
+                location = response.headers.get("location")
+                if response.status_code in {301, 302, 303, 307, 308} and location:
+                    if hop == 5:
+                        raise PassiveVisibilityDenied("passive_visibility_redirect_limit_reached")
+                    destination = urljoin(current_url, location)
+                    if scan_authorizer is None or not scan_authorizer(destination):
+                        raise PassiveVisibilityDenied("passive_visibility_redirect_out_of_scope")
+                    current_url = destination
+                    continue
+                return PassiveHTTPResponse(
+                    status=response.status_code,
+                    headers={key.lower(): value for key, value in response.headers.items()},
+                    body=response.text,
+                    final_url=current_url,
+                    request_count=request_count,
+                )
+            raise PassiveVisibilityDenied("passive_visibility_redirect_limit_reached")
         finally:
             await client.aclose()
 
@@ -643,6 +890,12 @@ async def _run_anonymous_passive_one_click_phase(
             target_url=req.target,
             authorization=envelope,
             fetch=fetch,
+            config=config,
+            admit_url=(
+                scan_authorizer
+                if getattr(session, "h1_path_scope", None) is not None
+                else None
+            ),
         ).observe()
     except PassiveVisibilityDenied as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -1005,7 +1258,7 @@ async def _run_behavioral_one_click_phase(
         return None
 
     ordinary_orchestration_config = None
-    if not profile.is_anonymous_passive:
+    if not profile.is_anonymous_passive and not profile.is_h1_derived_artifact_capture:
         from core.server.ordinary_orchestration import (
             OrdinaryClickOrchestrationConfig,
         )
@@ -1054,6 +1307,12 @@ async def _run_behavioral_one_click_phase(
                 envelope_id=profile.envelope_id,
                 source_persona_id=profile.source_persona_id,
                 peer_persona_id=profile.peer_persona_id,
+                peer_target_url=profile.peer_target_url,
+                witness_only=profile.is_h1_derived_artifact_capture,
+                h1_program_handle=(
+                    req.bounty_handle
+                    if profile.is_h1_derived_artifact_capture else None
+                ),
                 prior_source_records=profile.prior_source_records,
                 prior_peer_records=profile.prior_peer_records,
                 role_monotonicity=profile.role_monotonicity,
@@ -1062,6 +1321,13 @@ async def _run_behavioral_one_click_phase(
                 concurrency_effect=profile.concurrency_effect,
             )
             foundry_request._assessment_session_id = session.id
+            if profile.is_h1_derived_artifact_capture:
+                foundry_request._scan_attempt_id = hashlib.sha256(
+                    f"h1_native_capture_scan:{session.id}".encode("utf-8")
+                ).hexdigest()[:32]
+            foundry_request._scan_scope_filter = (
+                _behavioral_scan_scope_authorizer(session)
+            )
             if ordinary_orchestration_enabled:
                 from core.server.ordinary_orchestration import (
                     OrdinaryClickFamily,
@@ -1189,6 +1455,32 @@ async def _run_behavioral_one_click_phase(
             details={"phase": "behavioral_one_click"},
         )
 
+    h1_artifact_lineage = None
+    if profile.is_h1_derived_artifact_capture:
+        try:
+            if (
+                result.get("kind") != "cross_principal_witness_only"
+                or result.get("finding") is not None
+                or result.get("finding_confirmed") is not False
+                or result.get("finding_authority") is not False
+                or result.get("promotion_authority") is not False
+            ):
+                raise ValueError("H1 capture returned an invalid witness result")
+            h1_artifact_lineage = _bounded_h1_artifact_lineage(result)
+        except ValueError as exc:
+            _record_behavioral_phase_summary(
+                session,
+                _bounded_behavioral_phase_summary(
+                    phase_status="refused",
+                    reason=str(exc),
+                ),
+            )
+            raise SentinelError(
+                ErrorCode.AUTH_PERMISSION_DENIED,
+                "H1 derived artifact capture did not return a valid witness",
+                details={"phase": "behavioral_one_click"},
+            ) from exc
+
     if ordinary_orchestration_enabled:
         phase_status = result.get("status")
         if phase_status not in {
@@ -1300,15 +1592,22 @@ async def _run_behavioral_one_click_phase(
         phase_status = "aborted"
     else:
         phase_status = "completed_no_finding"
-    _record_behavioral_phase_summary(
-        session,
-        _bounded_behavioral_phase_summary(
-            phase_status=phase_status,
-            result=result,
-            finding=finding,
-            expected_session_id=session.id,
-        ),
+    summary = _bounded_behavioral_phase_summary(
+        phase_status=phase_status,
+        result=result,
+        finding=finding,
+        expected_session_id=session.id,
     )
+    if h1_artifact_lineage is not None:
+        summary.update({
+            "finding_id": None,
+            "finding_type": None,
+            "promotion_state": None,
+            "canonical_observation_id": None,
+            "canonical_finding_id": None,
+        })
+        summary["native_artifact_lineage"] = h1_artifact_lineage
+    _record_behavioral_phase_summary(session, summary)
     return result
 
 def _log_sink_sync(msg: str) -> None:
@@ -1404,6 +1703,7 @@ async def begin_scan_logic(req: ScanRequest) -> str:
         from core.cortex.capability_tiers import ExecutionMode
         
         registry = ScopeRegistry()
+        manual_denies = []
         
         # 1. Parse manual scope lines
         if req.scope:
@@ -1425,14 +1725,52 @@ async def begin_scan_logic(req: ScanRequest) -> str:
                     asset_type = AssetType.CIDR
                 elif "://" in target_str:
                     asset_type = AssetType.URL
+                    # A scheme-qualified host with no path is an origin scope,
+                    # so its same-origin application paths remain reachable.
+                    # An explicit path stays an exact URL allowance.
+                    try:
+                        parsed_scope = urlparse(target_str)
+                        if (
+                            parsed_scope.scheme in {"http", "https"}
+                            and parsed_scope.netloc
+                            and not parsed_scope.path
+                            and not parsed_scope.params
+                            and not parsed_scope.query
+                            and not parsed_scope.fragment
+                            and parsed_scope.username is None
+                            and parsed_scope.password is None
+                        ):
+                            asset_type = AssetType.ORIGIN
+                    except ValueError:
+                        pass
                 elif "/" in target_str:
                     asset_type = AssetType.PATH
                 else:
                     asset_type = AssetType.DOMAIN
                     
-                registry.add_rule(ScopeRule(asset_type=asset_type, target=target_str, decision=decision))
+                manual_rule = ScopeRule(
+                    asset_type=asset_type, target=target_str, decision=decision
+                )
+                registry.add_rule(manual_rule)
+                if decision == ScopeDecision.DENY:
+                    manual_denies.append(manual_rule)
         
-        # 2. Parse HackerOne integrations
+        # 2. Parse HackerOne integrations. When H1 is present, manual allows
+        # cannot widen its structured scope; manual denies can still narrow it.
+        h1_registry = None
+        h1_snapshot = None
+        h1_program_snapshot = None
+        h1_dto = None
+        h1_active_snapshot = None
+        h1_active_admission = None
+        active_h1_scan = bool(
+            req.bounty_handle
+            and req.mode == "bug_bounty"
+            and not (
+                req.behavioral_one_click is not None
+                and req.behavioral_one_click.is_anonymous_passive
+            )
+        )
         if req.bounty_json:
             from core.bounty.h1_client import HackerOneClient, parse_to_registry, H1ScopeDTO, H1ScopeElement
             # Convert dict to DTO
@@ -1441,34 +1779,130 @@ async def begin_scan_logic(req: ScanRequest) -> str:
                 dto.in_scope.append(H1ScopeElement(
                     asset_identifier=item.get("asset_identifier", ""),
                     asset_type=item.get("asset_type", "URL"),
-                    eligible_for_bounty=item.get("eligible_for_submission", True),
+                    eligible_for_bounty=item.get("eligible_for_bounty", False),
                     instruction=item.get("instruction", "")
                 ))
             for item in req.bounty_json.get("out_of_scope", []):
                 dto.out_of_scope.append(H1ScopeElement(
                     asset_identifier=item.get("asset_identifier", ""),
                     asset_type=item.get("asset_type", "URL"),
-                    eligible_for_bounty=False,
+                    eligible_for_bounty=item.get("eligible_for_bounty", False),
                     instruction=item.get("instruction", "")
                 ))
-            parse_to_registry(dto, registry)
+            h1_dto = dto
             
         elif req.bounty_handle:
             from core.bounty.h1_client import HackerOneClient, parse_to_registry
+            from core.bounty.h1_active_admission import (
+                H1ActiveAdmissionError, fetch_h1_active_snapshot,
+            )
             client = HackerOneClient()
             try:
-                dto = client.fetch_via_api(req.bounty_handle)
+                if active_h1_scan:
+                    h1_active_snapshot = fetch_h1_active_snapshot(
+                        client, handle=req.bounty_handle, target_url=req.target,
+                    )
+                    dto = h1_active_snapshot.dto
+                    h1_program_snapshot = h1_active_snapshot.program
+                else:
+                    dto = client.fetch_via_api(req.bounty_handle)
+                    h1_program_snapshot = client.fetch_program_via_api(req.bounty_handle)
+            except H1ActiveAdmissionError as exc:
+                reason = str(exc)
+                message = {
+                    "h1_active_program_closed": "HackerOne program is not open for submissions",
+                    "h1_active_native_path_scope_unsupported": (
+                        "HackerOne path-specific assets require path-aware admission "
+                        "across every scan phase"
+                    ),
+                    "h1_active_unmodeled_scope_exclusion": (
+                        "HackerOne scope has an unmodeled asset exclusion"
+                    ),
+                    "h1_active_report_category_exclusion_invalid": (
+                        "HackerOne report-category exclusions are incomplete"
+                    ),
+                    "h1_active_target_not_bounty_eligible": (
+                        "Target is outside bounty-eligible HackerOne scope"
+                    ),
+                }.get(reason, "Unable to load current HackerOne active admission")
+                raise SentinelError(
+                    ErrorCode.SCAN_TARGET_INVALID,
+                    message,
+                    details={
+                        "integration": "hackerone",
+                        "program_handle": req.bounty_handle,
+                        "reason": reason,
+                    },
+                ) from exc
             except ValueError as exc:
                 raise SentinelError(
                     ErrorCode.SCAN_TARGET_INVALID,
-                    "Unable to load HackerOne program scope",
+                    "Unable to load HackerOne program scope and conduct",
                     details={
                         "integration": "hackerone",
                         "program_handle": req.bounty_handle,
                         "reason": str(exc),
                     },
                 ) from exc
-            parse_to_registry(dto, registry)
+            h1_dto = dto
+
+        if h1_dto is not None:
+            h1_registry = ScopeRegistry(bounty_mode=True)
+            native_origin_urls = h1_active_snapshot is not None
+            h1_snapshot = parse_to_registry(
+                h1_dto, h1_registry, native_origin_urls=native_origin_urls,
+            )
+            registry = ScopeRegistry()
+            parse_to_registry(
+                h1_dto, registry, native_origin_urls=native_origin_urls,
+            )
+            for manual_rule in manual_denies:
+                registry.add_rule(manual_rule)
+
+        # The anonymous phase-only boundary uses first-party GETs through an
+        # admitted broker. It can apply exact H1 URL rules on every request;
+        # ordinary tools and native WebKit capture cannot yet do so.
+        h1_path_scope = None
+        h1_path_decision = None
+        path_limited_passive = bool(
+            h1_snapshot is not None
+            and h1_snapshot.has_path_specific_assets
+            and h1_program_snapshot is not None
+            and req.behavioral_one_click is not None
+            and req.behavioral_one_click.is_anonymous_passive
+        )
+        if path_limited_passive:
+            if req.scope:
+                raise SentinelError(
+                    ErrorCode.SCAN_TARGET_INVALID,
+                    "Path-limited passive H1 scans require the fetched program scope alone",
+                    details={"target": req.target, "integration": "hackerone"},
+                )
+            from core.bounty.h1_path_scope import H1PathScope, H1PathScopeError
+
+            try:
+                h1_path_scope = H1PathScope(h1_dto)
+                h1_path_decision = h1_path_scope.resolve(req.target)
+            except H1PathScopeError as exc:
+                raise SentinelError(
+                    ErrorCode.SCAN_TARGET_INVALID,
+                    "HackerOne path scope cannot be enforced for this passive scan",
+                    details={
+                        "target": req.target,
+                        "integration": "hackerone",
+                        "reason": str(exc),
+                    },
+                ) from exc
+            if not h1_path_decision.allowed:
+                raise SentinelError(
+                    ErrorCode.SCAN_TARGET_INVALID,
+                    "Target is outside the HackerOne HTTP path scope",
+                    details={
+                        "target": req.target,
+                        "integration": "hackerone",
+                        "reason": h1_path_decision.reason_code,
+                    },
+                )
 
         # A scan without a separate program scope is still bound to the sealed
         # primary target. Explicit URLs authorize one canonical origin; a bare
@@ -1593,7 +2027,10 @@ async def begin_scan_logic(req: ScanRequest) -> str:
         # Fail-fast: the primary target itself must be in scope.
         check_decision = registry.resolve(req.target)
         is_bounty = emode == ExecutionMode.BOUNTY
-        if check_decision.verdict == ScopeDecision.DENY or (check_decision.verdict == ScopeDecision.UNKNOWN and (is_bounty or scope_strict_effective)):
+        if not path_limited_passive and (
+            check_decision.verdict == ScopeDecision.DENY
+            or (check_decision.verdict == ScopeDecision.UNKNOWN and (is_bounty or scope_strict_effective))
+        ):
             # reason_code may be a plain str or an enum depending on the resolver
             # path — don't assume `.value` (an unguarded access here turned a clean
             # "out of scope" 400 into an unhandled 500).
@@ -1607,10 +2044,231 @@ async def begin_scan_logic(req: ScanRequest) -> str:
                 details={"target": req.target, "verdict": _verdict},
             )
 
+        h1_decision = h1_registry.resolve(req.target) if h1_registry else None
+        if (
+            not path_limited_passive
+            and h1_decision is not None
+            and h1_decision.verdict != ScopeDecision.ALLOW
+        ):
+            raise SentinelError(
+                ErrorCode.SCAN_TARGET_INVALID,
+                "Target is outside the HackerOne structured scope",
+                details={"target": req.target, "integration": "hackerone"},
+            )
+        if (
+            h1_snapshot is not None
+            and h1_snapshot.has_path_specific_assets
+            and not path_limited_passive
+            and h1_active_snapshot is None
+        ):
+            raise SentinelError(
+                ErrorCode.SCAN_TARGET_INVALID,
+                "HackerOne path-specific assets require path-aware admission "
+                "across every scan phase; this scope is currently unsupported",
+                details={"target": req.target, "integration": "hackerone"},
+            )
+        if (
+            h1_snapshot is not None
+            and h1_snapshot.has_unmodeled_exclusions
+            and h1_active_snapshot is None
+        ):
+            raise SentinelError(
+                ErrorCode.SCAN_TARGET_INVALID,
+                "HackerOne scope has an unmodeled asset exclusion; "
+                "HTTP admission is refused until its boundary is understood",
+                details={"target": req.target, "integration": "hackerone"},
+            )
+        if h1_program_snapshot is not None and not h1_program_snapshot.accepts_submissions:
+            raise SentinelError(
+                ErrorCode.SCAN_TARGET_INVALID,
+                "HackerOne program is not open for submissions",
+                details={
+                    "integration": "hackerone",
+                    "program_handle": h1_program_snapshot.handle,
+                    "submission_state": h1_program_snapshot.submission_state,
+                    "program_digest": h1_program_snapshot.digest,
+                },
+            )
+
+        native_behavioral = (
+            req.authorization_envelope_id is not None
+            or (
+                req.behavioral_one_click is not None
+                and not req.behavioral_one_click.is_anonymous_passive
+            )
+        )
+        if native_behavioral and (
+            not registry.permits_unrestricted_origin(req.target)
+            or (
+                h1_registry is not None
+                and h1_active_snapshot is None
+                and not h1_registry.permits_unrestricted_origin(req.target)
+            )
+        ):
+            raise SentinelError(
+                ErrorCode.SCAN_TARGET_INVALID,
+                "Native behavioral capture requires unrestricted origin scope",
+                details={"target": req.target, "integration": "hackerone" if h1_registry else None},
+            )
+
+        if h1_snapshot is not None and (
+            h1_snapshot.has_instructions
+            or h1_program_snapshot is not None
+            or req.behavioral_one_click is not None
+            or req.authorization_envelope_id is not None
+            or req.h1_scope_review_envelope_id is not None
+        ):
+            from core.foundry.authorization import get_envelope
+
+            envelope_id = (
+                req.behavioral_one_click.envelope_id
+                if req.behavioral_one_click is not None
+                else (
+                    req.authorization_envelope_id
+                    or req.h1_scope_review_envelope_id
+                )
+            )
+            envelope = get_envelope(envelope_id)
+            scope_marker = f"h1_scope_sha256:{h1_snapshot.digest}"
+            if h1_program_snapshot is not None:
+                if h1_active_snapshot is not None:
+                    review_marker = h1_active_snapshot.required_basis_marker
+                else:
+                    review_digest = hashlib.sha256(json.dumps(
+                        {
+                            "scope_digest": h1_snapshot.digest,
+                            "program_digest": h1_program_snapshot.digest,
+                        },
+                        sort_keys=True, separators=(",", ":"),
+                    ).encode("utf-8")).hexdigest()
+                    review_marker = f"h1_review_sha256:{review_digest}"
+            else:
+                review_marker = scope_marker
+            requires_scope_review = (
+                h1_snapshot.has_instructions
+                or h1_program_snapshot is not None
+                or req.h1_scope_review_envelope_id is not None
+            )
+            if (
+                envelope is None
+                or (envelope_id is not None and envelope.envelope_id != envelope_id)
+                or not envelope.is_approved()
+                or envelope.target_handle != h1_snapshot.handle
+                or not envelope.authorizes_origin(req.target)
+                or (
+                    requires_scope_review
+                    and review_marker not in envelope.authorization_basis.split()
+                )
+            ):
+                raise SentinelError(
+                    ErrorCode.SCAN_TARGET_INVALID,
+                    "HackerOne scope or asset instructions lack a matching "
+                    "reviewed authorization envelope",
+                    details={
+                        "integration": "hackerone",
+                        "program_handle": h1_snapshot.handle,
+                        "scope_digest": h1_snapshot.digest,
+                        "program_digest": (
+                            h1_program_snapshot.digest
+                            if h1_program_snapshot is not None else None
+                        ),
+                        "submission_state": (
+                            h1_program_snapshot.submission_state
+                            if h1_program_snapshot is not None else None
+                        ),
+                        "required_basis_marker": (
+                            review_marker if requires_scope_review else None
+                        ),
+                    },
+                )
+            if h1_active_snapshot is not None:
+                h1_active_admission = h1_active_snapshot.admit(envelope)
+
         # Resource-owning session objects are created only after synchronous
         # admission succeeds. Rejected requests must not attach root log
         # handlers or subscribe pressure graphs to global stores.
         session = ScanSession(req.target)
+        if h1_snapshot is not None:
+            selected_asset = (
+                h1_snapshot.assets[h1_path_decision.matched_asset_index]
+                if path_limited_passive and h1_path_decision.matched_asset_index is not None
+                else h1_snapshot.asset_for_rule(h1_decision.matched_rule_id)
+            )
+            session.h1_scope_registry = h1_registry
+            session.h1_scope_snapshot = h1_snapshot
+            if h1_path_scope is not None:
+                session.h1_path_scope = h1_path_scope
+            if h1_program_snapshot is not None:
+                session.h1_program_snapshot = h1_program_snapshot
+            session.knowledge["h1_scope"] = {
+                "source": (
+                    "h1_active_scope" if h1_active_snapshot is not None
+                    else "legacy_normalized_json" if req.bounty_json
+                    else "h1_program_scope"
+                ),
+                "current_h1_reviewed": h1_active_snapshot is not None,
+                "handle": h1_snapshot.handle,
+                "digest": h1_snapshot.digest,
+                "program_digest": (
+                    h1_program_snapshot.digest
+                    if h1_program_snapshot is not None else None
+                ),
+                "submission_state": (
+                    h1_program_snapshot.submission_state
+                    if h1_program_snapshot is not None else None
+                ),
+                "program_metadata_verified": h1_program_snapshot is not None,
+                "active_review_digest": (
+                    h1_active_admission.review_digest
+                    if h1_active_admission is not None else None
+                ),
+                "exclusions_digest": (
+                    h1_active_admission.exclusions_digest
+                    if h1_active_admission is not None else None
+                ),
+                "matched_asset": (
+                    {
+                        "identifier": selected_asset.asset_identifier,
+                        "source_asset_type": selected_asset.source_asset_type,
+                        "asset_type": selected_asset.asset_type.value,
+                        "eligible_for_bounty": selected_asset.eligible_for_bounty,
+                        "instruction": selected_asset.instruction,
+                    }
+                    if selected_asset is not None else None
+                ),
+            }
+            if h1_active_snapshot is not None:
+                report_hold = h1_active_snapshot.report_hold
+                session.h1_report_review = {
+                    "schema_version": 1,
+                    "source": "h1_active_scope",
+                    "review_digest": h1_active_snapshot.review_digest,
+                    "report_prohibitions_count": (
+                        h1_active_snapshot.report_prohibitions_count
+                    ),
+                    "report_hold": report_hold,
+                    "automatic_report_eligible": (
+                        h1_active_snapshot.automatic_report_eligible
+                    ),
+                    "automatic_submission_eligible": (
+                        h1_active_snapshot.automatic_submission_eligible
+                    ),
+                }
+                session.knowledge["h1_scope"]["report_hold"] = report_hold
+            elif req.bounty_json:
+                # A caller-supplied normalized scope has no fetched current
+                # conduct or exclusions. Preserve its scan behavior but never
+                # present its output as a current H1 reviewed report draft.
+                session.h1_report_review = {
+                    "schema_version": 1,
+                    "source": "legacy_normalized_json",
+                    "review_digest": h1_snapshot.digest,
+                    "report_prohibitions_count": 0,
+                    "report_hold": True,
+                    "automatic_report_eligible": False,
+                    "automatic_submission_eligible": False,
+                }
+                session.knowledge["h1_scope"]["report_hold"] = True
         if req.personas:
             session.knowledge["personas"] = req.personas
         if req.oob:
@@ -1640,6 +2298,10 @@ async def begin_scan_logic(req: ScanRequest) -> str:
                 ),
                 "allow_authentication": execution_policy.allow_authentication,
             },
+            h1_active_review_digest=(
+                h1_active_admission.review_digest
+                if h1_active_admission is not None else None
+            ),
         )
         scope_context = ScopeContext(
             registry=registry,
@@ -1650,6 +2312,13 @@ async def begin_scan_logic(req: ScanRequest) -> str:
             scan_id=session.id,
             authorization_envelope_id=admission_id,
             authorization_envelope_ref=admission_ref,
+            h1_active_admission=h1_active_admission,
+            h1_required_per_request_header=(
+                required_per_request_header(
+                    h1_active_snapshot.program.policy, target_url=req.target,
+                )
+                if h1_active_snapshot is not None else None
+            ),
         )
 
         # Bind ScopeContext physically to the session
@@ -1780,10 +2449,39 @@ async def begin_scan_logic(req: ScanRequest) -> str:
                 live_session.log(f"[ActionDispatcher] Tool failed ({tool_name}): {exc}")
                 logger.error("[ActionBridge] Approved action failed: %s", exc, exc_info=True)
 
+        async def _recheck_h1_active_phase(phase: str) -> None:
+            """Fail closed on H1 review drift before a later active phase."""
+
+            if h1_active_snapshot is None:
+                return
+            from core.bounty.h1_active_admission import (
+                H1ActiveAdmissionError, recheck_h1_active_snapshot,
+            )
+            from core.bounty.h1_client import HackerOneClient
+
+            try:
+                await asyncio.to_thread(
+                    recheck_h1_active_snapshot,
+                    HackerOneClient(), h1_active_snapshot,
+                )
+            except H1ActiveAdmissionError as exc:
+                raise SentinelError(
+                    ErrorCode.SCAN_TARGET_INVALID,
+                    "Current HackerOne conduct or scope changed during scan",
+                    details={
+                        "integration": "hackerone",
+                        "program_handle": h1_active_snapshot.handle,
+                        "phase": phase,
+                        "reason": str(exc),
+                    },
+                ) from exc
+
         async def _runner() -> None:
             start_time = time.time()
             tool_outcomes = {"attempted": 0, "succeeded": 0, "failed": 0}
             try:
+                if req.behavioral_one_click is not None:
+                    await _recheck_h1_active_phase("behavioral")
                 await _run_behavioral_one_click_phase(req, session=session)
                 behavioral_phase_only = bool(
                     req.behavioral_one_click is not None
@@ -1989,6 +2687,7 @@ async def begin_scan_logic(req: ScanRequest) -> str:
                     return response
 
                 if not behavioral_phase_only:
+                    await _recheck_h1_active_phase("reasoning")
                     # Store dispatch_tool on state for external callers
                     state.scan_state["_dispatch_tool"] = dispatch_tool
 
@@ -2039,6 +2738,7 @@ async def begin_scan_logic(req: ScanRequest) -> str:
                     req.mode,
                     passive_only=behavioral_phase_only,
                 ):
+                    await _recheck_h1_active_phase("active_verification")
                     try:
                         from core.wraith.verify_phase import run_verify_phase
                         # Build candidate target set: original + any hosts the
@@ -2852,6 +3552,8 @@ async def begin_scan_logic(req: ScanRequest) -> str:
                     req.mode in ("standard", "bug_bounty", "bounty")
                     and not behavioral_phase_only
                 ):
+                    if session.issues.get_all():
+                        await _recheck_h1_active_phase("finding_verification")
                     try:
                         from core.toolkit.finding_verifier import (
                             gate as _verify_gate,
@@ -3087,6 +3789,48 @@ async def get_session_bounty_report(
             status_code=409,
             detail="Candidate unavailable: active proof could not be verified.",
         ) from None
+    session = await get_state().get_session(session_id)
+    report_review = getattr(session, "h1_report_review", None)
+    saved_session = None
+    if report_review is None:
+        saved_session = await Database.instance().get_session(session_id)
+        report_review = (
+            saved_session.get("h1_report_review")
+            if isinstance(saved_session, dict) else None
+        )
+    from core.bounty.h1_report_review import has_h1_category_review
+
+    if (
+        isinstance(report_review, dict)
+        and report_review.get("report_hold") is not False
+        and not has_h1_category_review(session_id)
+    ):
+        reason = "HackerOne report prohibitions require review before drafting."
+        return {
+            "session_id": session_id,
+            "canonical_revision": read_model.revision,
+            "target": getattr(session, "target", "") or (
+                saved_session.get("target", "")
+                if isinstance(saved_session, dict) else ""
+            ),
+            "count": 0,
+            "format": report_format,
+            "platform": platform,
+            "candidate_digests": [],
+            "markdown": f"# Submission candidates: held\n\n{reason}\n",
+            "reports": [],
+            "triage": {
+                "route": "submission_candidate",
+                "surface": 0,
+                "hold": len(read_model.findings),
+                "filtered_by_severity": 0,
+                "held_for_review": [
+                    {"finding_id": finding.id, "reason": reason}
+                    for finding in read_model.findings
+                ],
+                "h1_review_digest": report_review.get("review_digest"),
+            },
+        }
     store = CandidateWorkbenchStore()
     report_dicts: List[Dict[str, Any]] = []
     held: List[Dict[str, str]] = []
@@ -3312,7 +4056,10 @@ async def get_scan_results():
             "attack_path_contract": attack_path_contract,
         },
         "phase_results": {},
-        "behavioral_one_click": scan_state.get("behavioral_one_click"),
+        "behavioral_one_click": (
+            scan_state.get("behavioral_one_click")
+            or (session_data or {}).get("behavioral_one_click")
+        ),
         "cross_principal_election": scan_state.get("cross_principal_election"),
         "logs": logs
     }

@@ -11,6 +11,7 @@ public enum BehavioralOneClickMode: String, Codable, CaseIterable, Identifiable,
     case pairedPersona = "paired_persona"
     case roleMonotonicity = "role_monotonicity"
     case anonymousPassive = "anonymous_passive"
+    case h1DerivedArtifactCapture = "h1_derived_artifact_capture"
 
     public var id: String { rawValue }
 
@@ -19,6 +20,7 @@ public enum BehavioralOneClickMode: String, Codable, CaseIterable, Identifiable,
         case .pairedPersona: return "Paired personas"
         case .roleMonotonicity: return "Role lifecycle"
         case .anonymousPassive: return "Anonymous passive"
+        case .h1DerivedArtifactCapture: return "H1 leads"
         }
     }
 }
@@ -34,6 +36,7 @@ public struct BehavioralOneClickProfile: Equatable, Sendable {
     public let envelopeId: String
     public let sourcePersonaId: String?
     public let peerPersonaId: String?
+    public let peerTargetURL: String?
     /// Canonical JSON object supplied by the operator for the existing strict
     /// backend role contract. It stays as text in the UI model so arbitrary
     /// JSON never becomes an untyped Sendable value in Swift.
@@ -45,6 +48,7 @@ public struct BehavioralOneClickProfile: Equatable, Sendable {
         envelopeId: String,
         sourcePersonaId: String? = nil,
         peerPersonaId: String? = nil,
+        peerTargetURL: String? = nil,
         roleMonotonicityJSON: String? = nil
     ) {
         self.mode = mode
@@ -52,6 +56,7 @@ public struct BehavioralOneClickProfile: Equatable, Sendable {
         self.envelopeId = envelopeId
         self.sourcePersonaId = sourcePersonaId
         self.peerPersonaId = peerPersonaId
+        self.peerTargetURL = peerTargetURL
         self.roleMonotonicityJSON = roleMonotonicityJSON
     }
 }

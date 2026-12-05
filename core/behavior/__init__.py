@@ -100,6 +100,7 @@ from .graphql_catalog import (
     PersistedOperationCatalog,
 )
 from .lineage import (
+    ArtifactLineageCandidate,
     EphemeralRehydratedStep,
     LineageBinding,
     LineageLimits,
@@ -125,6 +126,7 @@ from .shadow import ShadowBehaviorRegistry
 
 __all__ = [
     "ANALYSIS_ONLY_MODE",
+    "ArtifactLineageCandidate",
     "BackwardExploitCompiler",
     "BackwardGoal",
     "BackwardPlan",

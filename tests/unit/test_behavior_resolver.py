@@ -12,7 +12,7 @@ import pytest
 
 import core.behavior as behavior_package
 import core.behavior.resolver as resolver_module
-from core.behavior.active import CONTROLLED_WORKFLOW
+from core.behavior.active import CONTROLLED_WORKFLOW, ControlledAuthorizationExecutor
 from core.behavior.orchestrator import (
     BehavioralShadowOrchestrator,
     OwnedExperimentShadowContext,
@@ -35,6 +35,7 @@ from core.behavior.resolver import (
 from core.behavior.runtime import CONTROLLED_SEQUENCE_WORKFLOW
 from core.cortex.execution_policy import ExecutionPolicy, PolicyExecutor
 from core.foundry.authorization import AuthorizationEnvelope
+from core.foundry.vault import ResearchPersona
 from core.safety.ownership_registry import OwnershipRegistry
 from core.safety.proof_budget import ProofBudget
 from core.safety.provenance import ProvenanceSink
@@ -335,6 +336,69 @@ def test_enabled_resolver_with_only_preparatory_work_sends_no_traffic():
     assert result.plan.diagnostics.unavailable_items == 1
     assert result.execution is None
     assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_enabled_resolver_requires_independent_witness_when_requested():
+    shadow, planning_calls = _shadow()
+    calls = []
+
+    async def send_as(persona, method, url, body=None, **kwargs):
+        calls.append((persona, method, url))
+        if persona == "bob" or PEER_DOCUMENT_ID in url:
+            return 200, {"owner": "bob-private"}
+        return 200, {"owner": "alice-private"}
+
+    policy = ExecutionPolicy(
+        "bounty_safe",
+        scope_filter=lambda url: url.startswith(ORIGIN),
+        budget=ProofBudget(
+            max_total_requests=4,
+            max_requests_per_endpoint=4,
+            max_cross_object_reads=1,
+            allow_delete=False,
+            allow_real_user_data_access=False,
+        ),
+    )
+    provenance = ProvenanceSink()
+
+    def executor(persona):
+        async def raw(method, url, body=None, **kwargs):
+            return await send_as(persona, method, url, body, **kwargs)
+
+        return PolicyExecutor(raw, policy, provenance=provenance)
+
+    context, _ = _context(peer=True)
+    gate = ControlledAuthorizationExecutor(
+        target_origin=ORIGIN,
+        authorization=context.authorization,
+        source_persona=ResearchPersona(
+            persona_id="alice", label="Alice", email="alice@example.test"
+        ),
+        peer_persona=ResearchPersona(
+            persona_id="bob", label="Bob", email="bob@example.test"
+        ),
+        executors={"alice": executor("alice"), "bob": executor("bob")},
+    )
+
+    result = await SingleStepObligationResolver(
+        ClosedLoopResolverConfig(enabled=True)
+    ).run(
+        shadow,
+        _source_records(),
+        _peer_records(),
+        controlled_executor=gate,
+        require_independent_witness=True,
+    )
+
+    assert result.status == "completed"
+    assert result.finding is not None
+    assert result.execution is not None
+    assert result.execution.independent_witness_valid is True
+    assert result.execution.requests_sent == 4
+    assert len(calls) == 4
+    assert planning_calls == []
+    assert provenance.verify()
 
 
 def test_disabled_resolver_plans_exact_proposal_without_requiring_executor():

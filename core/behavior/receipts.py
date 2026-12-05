@@ -29,6 +29,7 @@ from core.epistemic.storage_boundary import (
     EvidenceStorageBoundaryError,
 )
 
+from .capability_contract import ObservedCapabilityConstraints
 from .normalize import stable_hash
 
 RECEIPT_ENV = "SENTINELFORGE_BEHAVIOR_RECEIPTS"
@@ -429,9 +430,21 @@ class BehavioralExecutionReceipt:
                 or terminal_evidence is not None
             ):
                 raise ReceiptStoreError("behavioral completed receipt is invalid")
-            normalized_outcome = _redacted_stored_outcome(outcome)
+            normalized_outcome = _redacted_stored_outcome(outcome, stored=True)
             if normalized_outcome != dict(outcome):
                 raise ReceiptStoreError("behavioral receipt outcome is not strictly redacted")
+            attestation = normalized_outcome.get("bola_evidence_attestation")
+            if (
+                isinstance(attestation, Mapping)
+                and attestation.get("source_receipt_id") != receipt_id
+            ):
+                raise ReceiptStoreError("BOLA attestation receipt identity mismatch")
+            independent = normalized_outcome.get("independent_evidence")
+            if (
+                isinstance(independent, Mapping)
+                and independent.get("receipt_id") != receipt_id
+            ):
+                raise ReceiptStoreError("derived independent receipt identity mismatch")
         elif state == ABORTED:
             if outcome is not None or not isinstance(abort_reason, str):
                 raise ReceiptStoreError("behavioral aborted receipt is invalid")
@@ -557,6 +570,23 @@ def _redacted_execution(value: Any) -> Optional[Dict[str, Any]]:
             value.get("policy_denials"), field_name="policy_denials"
         ),
     }
+    witness_fields = (
+        "independent_witness_attempted",
+        "independent_witness_sent",
+        "independent_witness_valid",
+    )
+    if any(key in value for key in witness_fields):
+        if any(type(value.get(key)) is not bool for key in witness_fields):
+            raise ReceiptStoreError("behavioral independent witness summary is invalid")
+        if (
+            value["independent_witness_valid"]
+            and not (
+                value["independent_witness_attempted"]
+                and value["independent_witness_sent"]
+            )
+        ):
+            raise ReceiptStoreError("behavioral independent witness summary is inconsistent")
+        output.update({key: value[key] for key in witness_fields})
     provenance_root = value.get("provenance_root")
     if provenance_root is not None:
         if not isinstance(provenance_root, str) or not re_full_sha256(
@@ -2795,7 +2825,7 @@ def redacted_proof_experiment_authorization_outcome(
         or len(witnesses) > 1
         or len(all_evidence) > attempted
         or len(set(all_evidence)) != len(all_evidence)
-        or (legacy_verdict == "BOLA_CONFIRMED") != (candidate_ref is not None)
+        or (oracle_verdict == "confirmed") != (candidate_ref is not None)
         or (oracle_verdict == "confirmed" and legacy_verdict != "BOLA_CONFIRMED")
         or (
             oracle_verdict == "refuted"
@@ -4235,6 +4265,16 @@ def redacted_terminal_evidence(
         return redacted_role_membership_lifecycle_terminal_evidence(value)
     if value.get("kind") == "role_protected_effect_execution_terminal":
         return redacted_role_protected_effect_terminal_evidence(value)
+    if value.get("kind") == "derived_artifact_cleanup_terminal":
+        return redacted_derived_artifact_cleanup_terminal_evidence(value)
+    if value.get("kind") == "derived_artifact_one_use_cleanup_terminal":
+        return redacted_derived_artifact_one_use_cleanup_terminal_evidence(value)
+    if value.get("kind") == "h1_doppler_share_discovery_terminal":
+        return redacted_h1_doppler_share_discovery_terminal_evidence(value)
+    if value.get("kind") == "h1_doppler_share_trial_create_terminal":
+        return redacted_h1_doppler_share_trial_create_terminal_evidence(value)
+    if value.get("kind") == "h1_doppler_share_trial_receive_page_terminal":
+        return redacted_h1_doppler_share_trial_receive_page_terminal_evidence(value)
     return redacted_graph_bound_prerequisite_denial_evidence(value)
 
 
@@ -4411,8 +4451,1252 @@ def redacted_capability_effect_orchestration_outcome(
     }
 
 
-def redacted_outcome(response: Mapping[str, Any]) -> Dict[str, Any]:
-    """Return the only response fields permitted in a durable receipt."""
+def redacted_derived_artifact_native_binding(value: Mapping[str, Any]) -> Dict[str, Any]:
+    """Retain exact native identity/session references without credentials or HTML."""
+
+    fields = {
+        "schema_version", "source_persona_ref", "peer_persona_ref",
+        "source_session_ref", "peer_session_ref", "source_identity_body_hash",
+        "peer_identity_body_hash", "identity_url_ref", "capture_ref", "binding_ref",
+    }
+    if not isinstance(value, Mapping) or set(value) != fields or type(value["schema_version"]) is not int or value["schema_version"] != 1:
+        raise ReceiptStoreError("derived artifact native binding fields are invalid")
+    for key, prefix in (
+        ("source_persona_ref", "world"), ("peer_persona_ref", "world"),
+        ("source_session_ref", "native_session"),
+        ("peer_session_ref", "native_session"),
+        ("identity_url_ref", "native_identity_url"),
+        ("capture_ref", "native_ordered_capture"),
+    ):
+        if not isinstance(value[key], str) or re.fullmatch(rf"{prefix}:[0-9a-f]{{64}}", value[key]) is None:
+            raise ReceiptStoreError("derived artifact native binding reference is invalid")
+    for key in ("source_identity_body_hash", "peer_identity_body_hash"):
+        if not isinstance(value[key], str) or re.fullmatch(r"sha256:[0-9a-f]{64}", value[key]) is None:
+            raise ReceiptStoreError("derived artifact identity hash is invalid")
+    if (
+        value["source_persona_ref"] == value["peer_persona_ref"]
+        or value["source_session_ref"] == value["peer_session_ref"]
+        or value["binding_ref"] != stable_hash(
+            "derived_native_binding",
+            {key: value[key] for key in fields - {"binding_ref"}},
+        )
+    ):
+        raise ReceiptStoreError("derived artifact native binding is invalid")
+    return dict(value)
+
+
+def redacted_derived_artifact_independent_evidence(
+    value: Mapping[str, Any], outcome: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Validate redacted re-evaluation against one exact completed phase receipt."""
+
+    fields = {
+        "schema_version", "kind", "receipt_id", "plan_ref", "capture_ref",
+        "candidate_id", "artifact_ref", "phase_evidence_ref", "assertions_ref",
+        "verdict", "cleanup_verified", "evidence_ref", "finding_authority",
+        "promotion_authority",
+    }
+    if not isinstance(value, Mapping) or set(value) != fields:
+        raise ReceiptStoreError("derived independent evidence fields are invalid")
+    for key, prefix in (
+        ("receipt_id", "behavioral-"),
+        ("plan_ref", "derived_artifact_experiment_plan:"),
+        ("capture_ref", "native_ordered_capture:"),
+        ("candidate_id", "artifact_lineage_candidate:"),
+        ("artifact_ref", "derived_artifact:"),
+        ("phase_evidence_ref", "derived_artifact_phase_evidence:"),
+        ("assertions_ref", "derived_response_assertions:"),
+        ("evidence_ref", "derived_independent_evidence:"),
+    ):
+        item = value[key]
+        if (
+            not isinstance(item, str)
+            or re.fullmatch(re.escape(prefix) + r"[0-9a-f]{64}", item) is None
+        ):
+            raise ReceiptStoreError("derived independent evidence reference is invalid")
+    material = {
+        key: value[key] for key in (
+            "receipt_id", "plan_ref", "capture_ref", "candidate_id",
+            "artifact_ref", "phase_evidence_ref", "assertions_ref", "verdict",
+            "cleanup_verified",
+        )
+    }
+    phase = outcome.get("phase_evidence")
+    native = outcome.get("native_binding")
+    if (
+        type(value["schema_version"]) is not int
+        or value["schema_version"] != 1
+        or value["kind"] != "derived_artifact_independent_evidence"
+        or value["finding_authority"] is not False
+        or value["promotion_authority"] is not False
+        or value["cleanup_verified"] is not True
+        or outcome.get("cleanup_verified") is not True
+        or outcome.get("orphaned_owned_state_possible") is not False
+        or value["plan_ref"] != outcome.get("plan_ref")
+        or value["artifact_ref"] != outcome.get("artifact_ref")
+        or value["verdict"] != outcome.get("verdict")
+        or not isinstance(phase, Mapping)
+        or value["phase_evidence_ref"] != phase.get("evidence_ref")
+        or not isinstance(native, Mapping)
+        or value["capture_ref"] != native.get("capture_ref")
+        or value["evidence_ref"] != stable_hash("derived_independent_evidence", material)
+    ):
+        raise ReceiptStoreError("derived independent evidence binding is invalid")
+    return dict(value)
+
+
+def redacted_derived_artifact_experiment_outcome(value: Mapping[str, Any]) -> Dict[str, Any]:
+    expected = {
+        "kind", "status", "plan_ref", "artifact_ref", "owned_resource_ref",
+        "resource_binding_ref", "verdict", "baseline_valid",
+        "direct_control_precondition_valid", "revocation_observed", "stale_effect_observed",
+        "direct_control_denied", "cleanup_verified", "finding_authority",
+        "promotion_authority",
+    }
+    current_fields = {
+        "orphaned_owned_state_possible", "cleanup_attention_required",
+        "phase_evidence",
+    }
+    constraint_fields = {"observed_constraints"}
+    allowed_shapes = (
+        expected, expected | {"provenance_root"},
+        expected | current_fields,
+        expected | current_fields | {"provenance_root"},
+        expected | current_fields | {"native_binding"},
+        expected | current_fields | {"provenance_root", "native_binding"},
+    )
+    if not isinstance(value, Mapping) or set(value) not in (
+        *allowed_shapes,
+        expected | current_fields | {"native_binding", "independent_evidence"},
+        expected | current_fields | {
+            "provenance_root", "native_binding", "independent_evidence",
+        },
+        expected | current_fields | constraint_fields,
+        expected | current_fields | constraint_fields | {"provenance_root"},
+        expected | current_fields | constraint_fields | {"native_binding"},
+        expected | current_fields | constraint_fields | {"provenance_root", "native_binding"},
+        expected | current_fields | constraint_fields | {"native_binding", "independent_evidence"},
+        expected | current_fields | constraint_fields | {
+            "provenance_root", "native_binding", "independent_evidence",
+        },
+    ):
+        raise ReceiptStoreError("derived artifact outcome fields are invalid")
+    if "native_binding" in value:
+        redacted_derived_artifact_native_binding(value["native_binding"])
+    if "provenance_root" in value and (
+        not isinstance(value["provenance_root"], str)
+        or re.fullmatch(r"[0-9a-f]{64}", value["provenance_root"]) is None
+    ):
+        raise ReceiptStoreError("derived artifact provenance root is invalid")
+    if value["kind"] != "derived_artifact_experiment" or value["status"] != "completed":
+        raise ReceiptStoreError("derived artifact outcome status is invalid")
+    if not isinstance(value["plan_ref"], str) or re.fullmatch(r"derived_artifact_experiment_plan:[0-9a-f]{64}", value["plan_ref"]) is None:
+        raise ReceiptStoreError("derived artifact plan reference is invalid")
+    if not isinstance(value["artifact_ref"], str) or re.fullmatch(r"derived_artifact:[0-9a-f]{64}", value["artifact_ref"]) is None:
+        raise ReceiptStoreError("derived artifact reference is invalid")
+    if not isinstance(value["owned_resource_ref"], str) or re.fullmatch(r"owned_resource:[0-9a-f]{64}", value["owned_resource_ref"]) is None:
+        raise ReceiptStoreError("derived artifact owned resource reference is invalid")
+    if not isinstance(value["resource_binding_ref"], str) or re.fullmatch(r"derived_resource_bindings:[0-9a-f]{64}", value["resource_binding_ref"]) is None:
+        raise ReceiptStoreError("derived artifact binding reference is invalid")
+    if value["verdict"] not in {"vulnerable_stale_artifact_effect", "secure_revocation_honored", "inconclusive"}:
+        raise ReceiptStoreError("derived artifact verdict is invalid")
+    flags = expected - {
+        "kind", "status", "plan_ref", "artifact_ref", "owned_resource_ref",
+        "resource_binding_ref", "verdict",
+    }
+    if any(type(value[item]) is not bool for item in flags) or value["finding_authority"] or value["promotion_authority"]:
+        raise ReceiptStoreError("derived artifact authority flags are invalid")
+    if value["verdict"] != "inconclusive" and not all(value[item] for item in (
+        "baseline_valid", "direct_control_precondition_valid", "revocation_observed",
+        "direct_control_denied", "cleanup_verified",
+    )):
+        raise ReceiptStoreError("derived artifact verdict controls are invalid")
+    if value["verdict"] == "vulnerable_stale_artifact_effect" and not value["stale_effect_observed"]:
+        raise ReceiptStoreError("derived artifact stale effect is invalid")
+    if current_fields <= set(value):
+        if (
+            type(value["orphaned_owned_state_possible"]) is not bool
+            or type(value["cleanup_attention_required"]) is not bool
+            or value["orphaned_owned_state_possible"] == value["cleanup_verified"]
+            or value["cleanup_attention_required"] != value["orphaned_owned_state_possible"]
+        ):
+            raise ReceiptStoreError("derived artifact cleanup attention is invalid")
+        evidence = value["phase_evidence"]
+        if not isinstance(evidence, Mapping) or set(evidence) != {
+            "schema_version", "steps", "evidence_ref",
+        } or type(evidence["schema_version"]) is not int or evidence["schema_version"] not in {1, 2}:
+            raise ReceiptStoreError("derived artifact phase evidence is invalid")
+        steps = evidence["steps"]
+        phase_count = 9 if evidence["schema_version"] == 2 else 7
+        cleanup_index = 6 if phase_count == 9 else 5
+        member_verify_index = cleanup_index + 1
+        if not isinstance(steps, list) or not 1 <= len(steps) <= phase_count:
+            raise ReceiptStoreError("derived artifact phase evidence is invalid")
+        indexes: list[int] = []
+        for step in steps:
+            if not isinstance(step, Mapping) or set(step) != {
+                "index", "request_ref", "actor_ref", "status", "response_body_hash",
+            }:
+                raise ReceiptStoreError("derived artifact phase evidence is invalid")
+            index = step["index"]
+            status = step["status"]
+            response_hash = step["response_body_hash"]
+            if (
+                type(index) is not int or not 0 <= index < phase_count
+                or type(status) is not int or not 0 <= status <= 599
+                or not isinstance(step["request_ref"], str)
+                or re.fullmatch(r"derived_experiment_request:[0-9a-f]{64}", step["request_ref"]) is None
+                or not isinstance(step["actor_ref"], str)
+                or re.fullmatch(r"world:[0-9a-f]{64}", step["actor_ref"]) is None
+                or (response_hash is not None and (
+                    not isinstance(response_hash, str)
+                    or re.fullmatch(r"sha256:[0-9a-f]{64}", response_hash) is None
+                ))
+            ):
+                raise ReceiptStoreError("derived artifact phase evidence is invalid")
+            indexes.append(index)
+        if (
+            indexes != sorted(set(indexes))
+            or cleanup_index not in indexes
+            or evidence["evidence_ref"] != stable_hash(
+                "derived_artifact_phase_evidence",
+                {"schema_version": evidence["schema_version"], "steps": steps},
+            )
+        ):
+            raise ReceiptStoreError("derived artifact phase evidence is invalid")
+        by_index = {step["index"]: step for step in steps}
+        if value["cleanup_verified"] and (
+            phase_count - 1 not in by_index
+            or member_verify_index not in by_index
+            or (phase_count == 9 and 5 not in by_index)
+            or not 200 <= by_index[cleanup_index]["status"] < 300
+            or by_index[member_verify_index]["status"] != 404
+            or (phase_count == 9 and (
+                not 200 <= by_index[5]["status"] < 300
+                or by_index[8]["status"] != 404
+            ))
+        ):
+            raise ReceiptStoreError("derived artifact cleanup phase is inconsistent")
+        if value["verdict"] != "inconclusive":
+            if indexes != list(range(phase_count)) or any(
+                by_index[index]["response_body_hash"] is None
+                for index in (0, 1, 2, cleanup_index)
+            ) or any(not 200 <= by_index[index]["status"] < 300 for index in (0, 1, 2, cleanup_index)) or by_index[4]["status"] not in {401, 403, 404} or by_index[member_verify_index]["status"] != 404 or (phase_count == 9 and (
+                not 200 <= by_index[5]["status"] < 300
+                or by_index[8]["status"] != 404
+            )):
+                raise ReceiptStoreError("derived artifact verdict phases are inconsistent")
+            stale_status = by_index[3]["status"]
+            if (
+                value["verdict"] == "vulnerable_stale_artifact_effect"
+                and (
+                    not 200 <= stale_status < 300
+                    or by_index[3]["response_body_hash"] is None
+                )
+            ) or (
+                value["verdict"] == "secure_revocation_honored"
+                and (stale_status not in {401, 403, 404} or value["stale_effect_observed"])
+            ):
+                raise ReceiptStoreError("derived artifact stale phase is inconsistent")
+    if "observed_constraints" in value:
+        try:
+            constraints = ObservedCapabilityConstraints.from_mapping(
+                value["observed_constraints"]
+            )
+        except (TypeError, ValueError) as exc:
+            raise ReceiptStoreError("observed artifact constraints are invalid") from exc
+        axes = dict(constraints.axes)
+        states = {name: axis.state for name, axis in axes.items()}
+        phase = value["phase_evidence"]
+        phase_ref = phase["evidence_ref"]
+        if (
+            any(states[name] != "unknown" for name in (
+                "issuer", "tenant", "lifetime", "use_count",
+            ))
+            or states["subject"] != "issue_context"
+            or states["audience"] != "issue_context"
+            or states["resource"] != "issue_context"
+            or axes["audience"].source_ref != axes["subject"].source_ref
+            or axes["audience"].source_ref != axes["resource"].source_ref
+            or states["operation"] != "use_context"
+            or states["origin"] != "use_context"
+            or (
+                value["verdict"] == "inconclusive"
+                and states["revocation"] != "unknown"
+            )
+            or (
+                value["verdict"] != "inconclusive"
+                and (
+                    states["revocation"] != "effect_tested"
+                    or axes["revocation"].source_ref != phase_ref
+                    or axes["revocation"].value_ref
+                    != stable_hash(
+                        "derived_artifact_revocation_effect", value["verdict"]
+                    )
+                )
+            )
+        ):
+            raise ReceiptStoreError("observed artifact constraint effect is invalid")
+    if "independent_evidence" in value:
+        redacted_derived_artifact_independent_evidence(
+            value["independent_evidence"], value,
+        )
+    return dict(value)
+
+
+def redacted_derived_artifact_cleanup_terminal_evidence(
+    value: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Abort evidence carries cleanup attention without any request material."""
+
+    fields = {
+        "schema_version", "kind", "plan_ref", "artifact_ref",
+        "cleanup_attempted", "cleanup_acknowledged", "cleanup_verified",
+        "orphaned_owned_state_possible", "cleanup_attention_required",
+        "finding_authority", "promotion_authority", "terminal_evidence_ref",
+    }
+    if not isinstance(value, Mapping) or set(value) != fields:
+        raise ReceiptStoreError("derived artifact terminal evidence fields are invalid")
+    payload = {key: value[key] for key in fields - {"terminal_evidence_ref"}}
+    if (
+        type(value["schema_version"]) is not int
+        or value["schema_version"] != 1
+        or value["kind"] != "derived_artifact_cleanup_terminal"
+        or not isinstance(value["plan_ref"], str)
+        or re.fullmatch(r"derived_artifact_experiment_plan:[0-9a-f]{64}", value["plan_ref"]) is None
+        or not isinstance(value["artifact_ref"], str)
+        or re.fullmatch(r"derived_artifact:[0-9a-f]{64}", value["artifact_ref"]) is None
+        or any(type(value[key]) is not bool for key in fields - {
+            "schema_version", "kind", "plan_ref", "artifact_ref", "terminal_evidence_ref",
+        })
+        or value["cleanup_acknowledged"] and not value["cleanup_attempted"]
+        or value["cleanup_verified"] and not value["cleanup_acknowledged"]
+        or value["orphaned_owned_state_possible"] == value["cleanup_verified"]
+        or value["cleanup_attention_required"] != value["orphaned_owned_state_possible"]
+        or value["finding_authority"] is not False
+        or value["promotion_authority"] is not False
+        or value["terminal_evidence_ref"]
+        != stable_hash("derived_artifact_cleanup_terminal", payload)
+    ):
+        raise ReceiptStoreError("derived artifact terminal evidence is invalid")
+    return dict(value)
+
+
+def redacted_derived_artifact_one_use_independent_evidence(
+    value: Mapping[str, Any], outcome: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Bind a private one-use re-evaluation to the completed redacted phases."""
+
+    fields = {
+        "schema_version", "kind", "receipt_id", "plan_ref", "capture_ref",
+        "candidate_id", "artifact_ref", "phase_evidence_ref",
+        "captured_first_use_ref", "assertions_ref", "verdict",
+        "cleanup_verified", "evidence_ref", "finding_authority",
+        "promotion_authority",
+    }
+    if not isinstance(value, Mapping) or set(value) != fields:
+        raise ReceiptStoreError("one-use independent evidence fields are invalid")
+    refs = {
+        "receipt_id": "behavioral-",
+        "plan_ref": "derived_artifact_one_use_plan:",
+        "capture_ref": "native_ordered_capture:",
+        "candidate_id": "artifact_lineage_candidate:",
+        "artifact_ref": "derived_artifact:",
+        "phase_evidence_ref": "derived_one_use_phase_evidence:",
+        "captured_first_use_ref": "derived_one_use_captured_first_use:",
+        "assertions_ref": "one_use_response_assertions:",
+        "evidence_ref": "derived_one_use_independent_evidence:",
+    }
+    if any(
+        not isinstance(value[key], str)
+        or re.fullmatch(re.escape(prefix) + r"[0-9a-f]{64}", value[key]) is None
+        for key, prefix in refs.items()
+    ):
+        raise ReceiptStoreError("one-use independent evidence reference is invalid")
+    material = {
+        key: value[key] for key in (
+            "receipt_id", "plan_ref", "capture_ref", "candidate_id",
+            "artifact_ref", "phase_evidence_ref", "captured_first_use_ref",
+            "assertions_ref", "verdict", "cleanup_verified",
+        )
+    }
+    phase = outcome.get("phase_evidence")
+    native = outcome.get("native_binding")
+    if (
+        type(value["schema_version"]) is not int
+        or value["schema_version"] != 1
+        or value["kind"] != "derived_artifact_one_use_independent_evidence"
+        or value["finding_authority"] is not False
+        or value["promotion_authority"] is not False
+        or value["cleanup_verified"] is not True
+        or outcome.get("cleanup_verified") is not True
+        or outcome.get("orphaned_owned_state_possible") is not False
+        or value["plan_ref"] != outcome.get("plan_ref")
+        or value["artifact_ref"] != outcome.get("artifact_ref")
+        or value["verdict"] != outcome.get("verdict")
+        or not isinstance(phase, Mapping)
+        or value["phase_evidence_ref"] != phase.get("evidence_ref")
+        or value["captured_first_use_ref"] != phase.get("captured_first_use_ref")
+        or (
+            isinstance(native, Mapping)
+            and value["capture_ref"] != native.get("capture_ref")
+        )
+        or value["evidence_ref"] != stable_hash(
+            "derived_one_use_independent_evidence", material,
+        )
+    ):
+        raise ReceiptStoreError("one-use independent evidence binding is invalid")
+    return dict(value)
+
+
+def redacted_derived_artifact_one_use_experiment_outcome(
+    value: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Persist only bound references and phase summaries for a one-use proof."""
+
+    fields = {
+        "kind", "status", "plan_ref", "artifact_ref", "owned_resource_ref",
+        "control_resource_ref", "resource_binding_ref", "observed_constraints",
+        "verdict", "first_use_valid", "wrong_actor_denied",
+        "wrong_artifact_denied", "replay_effect_observed", "replay_denied",
+        "owner_control_a_valid", "owner_control_b_valid", "cleanup_verified",
+        "orphaned_owned_state_possible", "cleanup_attention_required",
+        "phase_evidence", "finding_authority", "promotion_authority",
+    }
+    optional = {"native_binding", "provenance_root", "independent_evidence"}
+    if not isinstance(value, Mapping) or not fields <= set(value) or set(value) - fields - optional:
+        raise ReceiptStoreError("one-use artifact outcome fields are invalid")
+    refs = {
+        "plan_ref": "derived_artifact_one_use_plan",
+        "artifact_ref": "derived_artifact",
+        "owned_resource_ref": "one_use_owned_resource",
+        "control_resource_ref": "one_use_control_resource",
+        "resource_binding_ref": "one_use_resource_bindings",
+    }
+    if (
+        value["kind"] != "derived_artifact_one_use_experiment"
+        or value["status"] != "completed"
+        or any(
+            not isinstance(value[key], str)
+            or re.fullmatch(rf"{prefix}:[0-9a-f]{{64}}", value[key]) is None
+            for key, prefix in refs.items()
+        )
+        or value["owned_resource_ref"] == value["control_resource_ref"]
+        or type(value["verdict"]) is not str
+        or value["verdict"] not in {
+            "vulnerable_one_use_replay_effect", "secure_one_use_honored",
+            "inconclusive",
+        }
+    ):
+        raise ReceiptStoreError("one-use artifact outcome identity is invalid")
+    flags = {
+        "first_use_valid", "wrong_actor_denied", "wrong_artifact_denied",
+        "replay_effect_observed", "replay_denied", "owner_control_a_valid",
+        "owner_control_b_valid", "cleanup_verified",
+        "orphaned_owned_state_possible", "cleanup_attention_required",
+        "finding_authority", "promotion_authority",
+    }
+    if (
+        any(type(value[key]) is not bool for key in flags)
+        or value["finding_authority"]
+        or value["promotion_authority"]
+        or value["orphaned_owned_state_possible"] == value["cleanup_verified"]
+        or value["cleanup_attention_required"] != value["orphaned_owned_state_possible"]
+        or (value["replay_effect_observed"] and value["replay_denied"])
+        or (
+            value["cleanup_verified"]
+            and not (value["owner_control_a_valid"] and value["owner_control_b_valid"])
+        )
+    ):
+        raise ReceiptStoreError("one-use artifact outcome flags are invalid")
+    if "native_binding" in value:
+        redacted_derived_artifact_native_binding(value["native_binding"])
+    if "provenance_root" in value and (
+        not isinstance(value["provenance_root"], str)
+        or re.fullmatch(r"[0-9a-f]{64}", value["provenance_root"]) is None
+    ):
+        raise ReceiptStoreError("one-use artifact provenance root is invalid")
+
+    phase = value["phase_evidence"]
+    if (
+        not isinstance(phase, Mapping)
+        or set(phase) != {
+            "schema_version", "captured_first_use_ref", "steps", "evidence_ref",
+        }
+        or type(phase["schema_version"]) is not int
+        or phase["schema_version"] != 1
+        or not isinstance(phase["captured_first_use_ref"], str)
+        or re.fullmatch(
+            r"derived_one_use_captured_first_use:[0-9a-f]{64}",
+            phase["captured_first_use_ref"],
+        ) is None
+        or not isinstance(phase["steps"], list)
+        or len(phase["steps"]) != 10
+    ):
+        raise ReceiptStoreError("one-use artifact phase evidence is invalid")
+    for index, step in enumerate(phase["steps"]):
+        if (
+            not isinstance(step, Mapping)
+            or set(step) != {
+                "index", "request_ref", "actor_ref", "status", "response_body_hash",
+            }
+            or type(step["index"]) is not int
+            or step["index"] != index
+            or not isinstance(step["request_ref"], str)
+            or re.fullmatch(r"derived_experiment_request:[0-9a-f]{64}", step["request_ref"]) is None
+            or not isinstance(step["actor_ref"], str)
+            or re.fullmatch(r"world:[0-9a-f]{64}", step["actor_ref"]) is None
+            or type(step["status"]) is not int
+            or not 0 <= step["status"] <= 599
+            or (
+                step["response_body_hash"] is not None
+                and (
+                    not isinstance(step["response_body_hash"], str)
+                    or re.fullmatch(r"sha256:[0-9a-f]{64}", step["response_body_hash"]) is None
+                )
+            )
+        ):
+            raise ReceiptStoreError("one-use artifact phase step is invalid")
+    if phase["evidence_ref"] != stable_hash(
+        "derived_one_use_phase_evidence",
+        {key: phase[key] for key in (
+            "schema_version", "captured_first_use_ref", "steps",
+        )},
+    ):
+        raise ReceiptStoreError("one-use artifact phase evidence is invalid")
+    actors = [step["actor_ref"] for step in phase["steps"]]
+    owner_ref, member_ref = actors[:2]
+    if (
+        owner_ref == member_ref
+        or actors != [
+            owner_ref, member_ref, member_ref, owner_ref, owner_ref,
+            owner_ref, owner_ref, member_ref, owner_ref, owner_ref,
+        ]
+        or (
+            "native_binding" in value and (
+                value["native_binding"]["source_persona_ref"] != owner_ref
+                or value["native_binding"]["peer_persona_ref"] != member_ref
+            )
+        )
+    ):
+        raise ReceiptStoreError("one-use artifact phase actors are invalid")
+    statuses = [step["status"] for step in phase["steps"]]
+    hashes = [step["response_body_hash"] for step in phase["steps"]]
+    denied = {401, 403, 404}
+    if (
+        (value["wrong_actor_denied"] and statuses[0] not in denied)
+        or (value["wrong_artifact_denied"] and statuses[1] not in denied)
+        or (value["replay_effect_observed"] and not 200 <= statuses[2] < 300)
+        or (value["replay_denied"] and statuses[2] not in denied)
+        or (value["owner_control_a_valid"] and not 200 <= statuses[3] < 300)
+        or (value["owner_control_b_valid"] and not 200 <= statuses[4] < 300)
+        or (value["cleanup_verified"] and (
+            any(not 200 <= statuses[index] < 300 for index in (5, 6))
+            or any(statuses[index] not in denied for index in (7, 8, 9))
+        ))
+    ):
+        raise ReceiptStoreError("one-use artifact phase flags are inconsistent")
+    if value["verdict"] != "inconclusive":
+        if (
+            not all(value[key] for key in (
+                "first_use_valid", "wrong_actor_denied", "wrong_artifact_denied",
+                "owner_control_a_valid", "owner_control_b_valid",
+                "cleanup_verified",
+            ))
+            or any(item is None for item in hashes)
+            or (
+                value["verdict"] == "vulnerable_one_use_replay_effect"
+                and (not value["replay_effect_observed"] or value["replay_denied"])
+            )
+            or (
+                value["verdict"] == "secure_one_use_honored"
+                and (not value["replay_denied"] or value["replay_effect_observed"])
+            )
+        ):
+            raise ReceiptStoreError("one-use artifact verdict controls are invalid")
+
+    try:
+        constraints = ObservedCapabilityConstraints.from_mapping(
+            value["observed_constraints"]
+        )
+    except (TypeError, ValueError) as exc:
+        raise ReceiptStoreError("one-use artifact constraints are invalid") from exc
+    axes = dict(constraints.axes)
+    if (
+        any(axes[name].state != "unknown" for name in (
+            "issuer", "tenant", "lifetime", "revocation",
+        ))
+        or axes["subject"].state != "issue_context"
+        or axes["audience"].state != "issue_context"
+        or axes["resource"].state != "issue_context"
+        or axes["audience"].source_ref != axes["subject"].source_ref
+        or axes["subject"].source_ref != axes["resource"].source_ref
+        or axes["operation"].state != "use_context"
+        or axes["origin"].state != "use_context"
+        or axes["operation"].source_ref != axes["origin"].source_ref
+    ):
+        raise ReceiptStoreError("one-use artifact constraint context is invalid")
+    issued_ref = stable_hash("derived_one_use_max_uses", 1)
+    use_count = axes["use_count"]
+    if value["verdict"] == "inconclusive":
+        if (
+            use_count.state != "issue_context"
+            or use_count.source_ref != axes["subject"].source_ref
+            or use_count.value_ref != issued_ref
+        ):
+            raise ReceiptStoreError("one-use artifact issuance is invalid")
+    elif (
+        use_count.state != "effect_tested"
+        or use_count.source_ref != phase["evidence_ref"]
+        or use_count.value_ref != stable_hash("derived_one_use_effect", {
+            "issued_value_ref": issued_ref,
+            "verdict": value["verdict"],
+        })
+    ):
+        raise ReceiptStoreError("one-use artifact use count effect is invalid")
+    if "independent_evidence" in value:
+        redacted_derived_artifact_one_use_independent_evidence(
+            value["independent_evidence"], value,
+        )
+    return dict(value)
+
+
+def redacted_anonymous_one_use_experiment_outcome(
+    value: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Keep only content-free S26 phase references and an authority-free verdict."""
+
+    fields = {
+        "kind", "schema_version", "status", "target_ref", "run_ref",
+        "reviewed_profile_ref", "evaluation", "request_count", "phase_refs",
+        "finding_authority", "promotion_authority",
+    }
+    if not isinstance(value, Mapping) or set(value) != fields:
+        raise ReceiptStoreError("anonymous one-use outcome fields are invalid")
+    refs = {
+        "target_ref": "anonymous_one_use_target",
+        "run_ref": "anonymous_one_use_run",
+        "reviewed_profile_ref": "anonymous_one_use_profile",
+    }
+    if (
+        value["kind"] != "anonymous_one_use_experiment"
+        or type(value["schema_version"]) is not int
+        or value["schema_version"] != 1
+        or value["status"] != "observed"
+        or any(
+            type(value[key]) is not str
+            or re.fullmatch(rf"{prefix}:[0-9a-f]{{64}}", value[key]) is None
+            for key, prefix in refs.items()
+        )
+        or type(value["request_count"]) is not int
+        or value["request_count"] != 11
+        or type(value["phase_refs"]) is not list
+        or len(value["phase_refs"]) != 11
+        or len(set(item for item in value["phase_refs"] if type(item) is str)) != 11
+        or any(
+            type(item) is not str
+            or re.fullmatch(r"anonymous_one_use_phase:[0-9a-f]{64}", item) is None
+            for item in value["phase_refs"]
+        )
+        or value["finding_authority"] is not False
+        or value["promotion_authority"] is not False
+    ):
+        raise ReceiptStoreError("anonymous one-use outcome identity is invalid")
+
+    evaluation = value["evaluation"]
+    evaluation_fields = {
+        "schema_version", "kind", "run_ref", "reviewed_profile_ref", "verdict",
+        "producers_bound", "requests_bound", "wrong_token_no_effect", "wrong_artifact_no_effect",
+        "control_b_valid", "first_use_valid", "replay_effect_observed",
+        "replay_no_effect", "cleanup_verified", "reason_codes",
+        "finding_authority", "promotion_authority", "evaluation_ref",
+    }
+    if not isinstance(evaluation, Mapping) or set(evaluation) != evaluation_fields:
+        raise ReceiptStoreError("anonymous one-use evaluation fields are invalid")
+    flags = (
+        "producers_bound", "requests_bound", "wrong_token_no_effect", "wrong_artifact_no_effect",
+        "control_b_valid", "first_use_valid", "replay_effect_observed",
+        "replay_no_effect", "cleanup_verified",
+    )
+    reasons = evaluation["reason_codes"]
+    if (
+        type(evaluation["schema_version"]) is not int
+        or evaluation["schema_version"] != 1
+        or evaluation["kind"] != "anonymous_one_use_evaluation"
+        or evaluation["run_ref"] != value["run_ref"]
+        or evaluation["reviewed_profile_ref"] != value["reviewed_profile_ref"]
+        or type(evaluation["verdict"]) is not str
+        or evaluation["verdict"] not in {
+            "inconclusive", "secure_one_use_honored",
+            "vulnerable_one_use_replay_effect",
+            "replay_effect_observed_cleanup_unverified",
+        }
+        or any(type(evaluation[key]) is not bool for key in flags)
+        or (evaluation["replay_effect_observed"] and evaluation["replay_no_effect"])
+        or evaluation["finding_authority"] is not False
+        or evaluation["promotion_authority"] is not False
+        or type(reasons) is not list
+        or len(reasons) > 32
+        or reasons != sorted(set(item for item in reasons if type(item) is str))
+        or any(
+            type(item) is not str or re.fullmatch(r"[a-z][a-z0-9_]{0,63}", item) is None
+            for item in reasons
+        )
+        or evaluation["evaluation_ref"] != stable_hash(
+            "anonymous_one_use_evaluation",
+            {key: item for key, item in evaluation.items() if key != "evaluation_ref"},
+        )
+    ):
+        raise ReceiptStoreError("anonymous one-use evaluation is invalid")
+    base = all(evaluation[key] for key in flags[:6])
+    verdict = evaluation["verdict"]
+    if (
+        (verdict == "secure_one_use_honored"
+         and not (base and evaluation["replay_no_effect"]))
+        or (verdict == "vulnerable_one_use_replay_effect"
+            and not (base and evaluation["replay_effect_observed"]
+                     and evaluation["cleanup_verified"]))
+        or (verdict == "replay_effect_observed_cleanup_unverified"
+            and not (base and evaluation["replay_effect_observed"]
+                     and not evaluation["cleanup_verified"]))
+    ):
+        raise ReceiptStoreError("anonymous one-use verdict is inconsistent")
+    return dict(value)
+
+
+def redacted_h1_doppler_share_discovery_outcome(
+    value: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Persist only one synthetic Share creation's reviewed, content-free refs."""
+
+    fields = {
+        "kind", "schema_version", "status", "target_ref",
+        "reviewed_form_ref", "h1_review_ref", "page_ref",
+        "create_response_ref", "private_capture_ref",
+        "application_request_count", "mutation_request_count",
+        "one_view_requested", "one_day_requested", "expiry_verified",
+        "cleanup_verified", "orphaned_owned_state_possible",
+        "finding_authority", "promotion_authority",
+    }
+    if not isinstance(value, Mapping) or set(value) != fields:
+        raise ReceiptStoreError("Doppler Share discovery outcome fields are invalid")
+    refs = {
+        "target_ref": "h1_doppler_share_target",
+        "reviewed_form_ref": "h1_doppler_share_form",
+        "h1_review_ref": "h1_active_review_sha256",
+        "page_ref": "h1_doppler_share_page",
+        "create_response_ref": "h1_doppler_share_response",
+        "private_capture_ref": "h1_doppler_share_capture",
+    }
+    if (
+        value["kind"] != "h1_doppler_share_discovery"
+        or type(value["schema_version"]) is not int
+        or value["schema_version"] != 1
+        or value["status"] != "created_link_observed"
+        or any(
+            type(value[key]) is not str
+            or re.fullmatch(rf"{prefix}:[0-9a-f]{{64}}", value[key]) is None
+            for key, prefix in refs.items()
+        )
+        or type(value["application_request_count"]) is not int
+        or value["application_request_count"] != 2
+        or type(value["mutation_request_count"]) is not int
+        or value["mutation_request_count"] != 1
+        or value["one_view_requested"] is not True
+        or value["one_day_requested"] is not True
+        or value["expiry_verified"] is not False
+        or value["cleanup_verified"] is not False
+        or value["orphaned_owned_state_possible"] is not True
+        or value["finding_authority"] is not False
+        or value["promotion_authority"] is not False
+    ):
+        raise ReceiptStoreError("Doppler Share discovery outcome is invalid")
+    return dict(value)
+
+
+def redacted_h1_doppler_share_discovery_terminal_evidence(
+    value: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Keep uncertainty visible after a dispatched synthetic Share creation."""
+
+    base_fields = {
+        "kind", "schema_version", "target_ref", "reviewed_form_ref",
+        "h1_review_ref", "post_dispatched", "one_day_requested",
+        "orphaned_owned_state_possible", "finding_authority",
+        "promotion_authority",
+    }
+    if not isinstance(value, Mapping):
+        raise ReceiptStoreError("Doppler Share terminal evidence fields are invalid")
+    version = value.get("schema_version")
+    fields = base_fields if version == 1 else base_fields | {"private_response_ref"}
+    if type(version) is not int or version not in {1, 2} or set(value) != fields:
+        raise ReceiptStoreError("Doppler Share terminal evidence fields are invalid")
+    refs = {
+        "target_ref": "h1_doppler_share_target",
+        "reviewed_form_ref": "h1_doppler_share_form",
+        "h1_review_ref": "h1_active_review_sha256",
+    }
+    if (
+        value["kind"] != "h1_doppler_share_discovery_terminal"
+        or type(value["schema_version"]) is not int
+        or value["schema_version"] not in {1, 2}
+        or any(
+            type(value[key]) is not str
+            or re.fullmatch(rf"{prefix}:[0-9a-f]{{64}}", value[key]) is None
+            for key, prefix in refs.items()
+        )
+        or type(value["post_dispatched"]) is not bool
+        or value["one_day_requested"] is not value["post_dispatched"]
+        or value["orphaned_owned_state_possible"] is not value["post_dispatched"]
+        or value["finding_authority"] is not False
+        or value["promotion_authority"] is not False
+        or (
+            version == 2
+            and value["private_response_ref"] is not None
+            and (
+                value["post_dispatched"] is not True
+                or type(value["private_response_ref"]) is not str
+                or re.fullmatch(
+                    r"h1_doppler_share_diagnostic:[0-9a-f]{64}",
+                    value["private_response_ref"],
+                ) is None
+            )
+        )
+    ):
+        raise ReceiptStoreError("Doppler Share terminal evidence is invalid")
+    return dict(value)
+
+
+def _h1_share_trial_ref(value: Any, prefix: str) -> bool:
+    return bool(
+        type(value) is str
+        and re.fullmatch(rf"{prefix}:[0-9a-f]{{64}}", value) is not None
+    )
+
+
+def redacted_h1_doppler_share_trial_create_outcome(
+    value: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Persist only bounded references from one synthetic trial creation."""
+
+    fields = {
+        "kind", "schema_version", "status", "target_ref", "reviewed_trial_ref",
+        "reviewed_form_ref", "h1_review_ref", "page_ref", "create_response_ref",
+        "private_capture_ref", "pending_payload_ref", "private_response_ref",
+        "application_request_count", "mutation_request_count", "one_view_requested",
+        "one_day_requested", "expiry_verified", "cleanup_verified",
+        "orphaned_owned_state_possible", "finding_authority", "promotion_authority",
+    }
+    refs = {
+        "target_ref": "h1_doppler_share_target",
+        "reviewed_trial_ref": "h1_doppler_share_trial",
+        "reviewed_form_ref": "h1_doppler_share_form",
+        "h1_review_ref": "h1_active_review_sha256",
+        "page_ref": "h1_doppler_share_page",
+        "create_response_ref": "h1_doppler_share_response",
+        "private_capture_ref": "h1_doppler_share_capture",
+        "pending_payload_ref": "h1_doppler_share_pending_payload",
+        "private_response_ref": "h1_doppler_share_diagnostic",
+    }
+    if (
+        not isinstance(value, Mapping) or set(value) != fields
+        or value["kind"] != "h1_doppler_share_trial_create"
+        or type(value["schema_version"]) is not int or value["schema_version"] != 1
+        or value["status"] != "created_link_observed"
+        or any(not _h1_share_trial_ref(value[key], prefix) for key, prefix in refs.items())
+        or type(value["application_request_count"]) is not int
+        or value["application_request_count"] != 2
+        or type(value["mutation_request_count"]) is not int
+        or value["mutation_request_count"] != 1
+        or value["one_view_requested"] is not True
+        or value["one_day_requested"] is not True
+        or value["expiry_verified"] is not False
+        or value["cleanup_verified"] is not False
+        or value["orphaned_owned_state_possible"] is not True
+        or value["finding_authority"] is not False
+        or value["promotion_authority"] is not False
+    ):
+        raise ReceiptStoreError("Doppler Share trial creation outcome is invalid")
+    return dict(value)
+
+
+def redacted_h1_doppler_share_trial_receive_page_outcome(
+    value: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Record a captured view page without claiming a secret read or effect."""
+
+    fields = {
+        "kind", "schema_version", "status", "target_ref", "reviewed_trial_ref",
+        "source_capture_ref", "h1_review_ref", "private_page_ref",
+        "page_body_sha256", "application_request_count", "possible_view_consumption",
+        "first_secret_read_verified", "expiry_verified", "cleanup_verified",
+        "finding_authority", "promotion_authority",
+    }
+    refs = {
+        "target_ref": "h1_doppler_share_target",
+        "reviewed_trial_ref": "h1_doppler_share_trial",
+        "source_capture_ref": "h1_doppler_share_capture",
+        "h1_review_ref": "h1_active_review_sha256",
+        "private_page_ref": "h1_doppler_share_diagnostic",
+    }
+    if (
+        not isinstance(value, Mapping) or set(value) != fields
+        or value["kind"] != "h1_doppler_share_trial_receive_page"
+        or type(value["schema_version"]) is not int or value["schema_version"] != 1
+        or value["status"] != "receive_page_observed"
+        or any(not _h1_share_trial_ref(value[key], prefix) for key, prefix in refs.items())
+        or type(value["page_body_sha256"]) is not str
+        or re.fullmatch(r"[0-9a-f]{64}", value["page_body_sha256"]) is None
+        or type(value["application_request_count"]) is not int
+        or value["application_request_count"] != 1
+        or value["possible_view_consumption"] is not True
+        or value["first_secret_read_verified"] is not False
+        or value["expiry_verified"] is not False
+        or value["cleanup_verified"] is not False
+        or value["finding_authority"] is not False
+        or value["promotion_authority"] is not False
+    ):
+        raise ReceiptStoreError("Doppler Share trial receive page outcome is invalid")
+    return dict(value)
+
+
+def redacted_h1_doppler_share_trial_create_terminal_evidence(
+    value: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Keep uncertain create dispatch and private custody references visible."""
+
+    fields = {
+        "kind", "schema_version", "target_ref", "reviewed_trial_ref",
+        "h1_review_ref", "post_dispatched", "one_day_requested",
+        "orphaned_owned_state_possible", "pending_payload_ref",
+        "private_response_ref", "private_capture_ref", "finding_authority",
+        "promotion_authority",
+    }
+    if (
+        not isinstance(value, Mapping) or set(value) != fields
+        or value["kind"] != "h1_doppler_share_trial_create_terminal"
+        or type(value["schema_version"]) is not int or value["schema_version"] != 1
+        or not _h1_share_trial_ref(value["target_ref"], "h1_doppler_share_target")
+        or not _h1_share_trial_ref(value["reviewed_trial_ref"], "h1_doppler_share_trial")
+        or not _h1_share_trial_ref(value["h1_review_ref"], "h1_active_review_sha256")
+        or type(value["post_dispatched"]) is not bool
+        or value["one_day_requested"] is not value["post_dispatched"]
+        or value["orphaned_owned_state_possible"] is not value["post_dispatched"]
+        or any(
+            value[key] is not None and not _h1_share_trial_ref(value[key], prefix)
+            for key, prefix in (
+                ("pending_payload_ref", "h1_doppler_share_pending_payload"),
+                ("private_response_ref", "h1_doppler_share_diagnostic"),
+                ("private_capture_ref", "h1_doppler_share_capture"),
+            )
+        )
+        or (value["post_dispatched"] and value["pending_payload_ref"] is None)
+        or (
+            not value["post_dispatched"]
+            and (value["private_response_ref"] is not None
+                 or value["private_capture_ref"] is not None)
+        )
+        or (value["private_capture_ref"] is not None
+            and value["private_response_ref"] is None)
+        or value["finding_authority"] is not False
+        or value["promotion_authority"] is not False
+    ):
+        raise ReceiptStoreError("Doppler Share trial creation terminal evidence is invalid")
+    return dict(value)
+
+
+def redacted_h1_doppler_share_trial_receive_page_terminal_evidence(
+    value: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Preserve a spent view-page request without treating it as a secret read."""
+
+    fields = {
+        "kind", "schema_version", "target_ref", "reviewed_trial_ref",
+        "source_capture_ref", "h1_review_ref", "get_dispatched",
+        "possible_view_consumption", "private_page_ref",
+        "orphaned_owned_state_possible", "finding_authority", "promotion_authority",
+    }
+    if (
+        not isinstance(value, Mapping) or set(value) != fields
+        or value["kind"] != "h1_doppler_share_trial_receive_page_terminal"
+        or type(value["schema_version"]) is not int or value["schema_version"] != 1
+        or not _h1_share_trial_ref(value["target_ref"], "h1_doppler_share_target")
+        or not _h1_share_trial_ref(value["reviewed_trial_ref"], "h1_doppler_share_trial")
+        or not _h1_share_trial_ref(value["source_capture_ref"], "h1_doppler_share_capture")
+        or not _h1_share_trial_ref(value["h1_review_ref"], "h1_active_review_sha256")
+        or type(value["get_dispatched"]) is not bool
+        or value["possible_view_consumption"] is not value["get_dispatched"]
+        or value["private_page_ref"] is not None and not _h1_share_trial_ref(
+            value["private_page_ref"], "h1_doppler_share_diagnostic",
+        )
+        or (value["private_page_ref"] is not None and not value["get_dispatched"])
+        or value["orphaned_owned_state_possible"] is not True
+        or value["finding_authority"] is not False
+        or value["promotion_authority"] is not False
+    ):
+        raise ReceiptStoreError("Doppler Share trial receive page terminal evidence is invalid")
+    return dict(value)
+
+
+def redacted_derived_artifact_one_use_cleanup_terminal_evidence(
+    value: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Keep failed one-use cleanup visible without retaining request material."""
+
+    fields = {
+        "schema_version", "kind", "plan_ref", "artifact_ref",
+        "cleanup_attempted", "cleanup_acknowledged", "cleanup_verified",
+        "orphaned_owned_state_possible", "cleanup_attention_required",
+        "finding_authority", "promotion_authority", "terminal_evidence_ref",
+    }
+    if not isinstance(value, Mapping) or set(value) != fields:
+        raise ReceiptStoreError("one-use artifact terminal fields are invalid")
+    material = {key: value[key] for key in fields - {"terminal_evidence_ref"}}
+    flags = fields - {
+        "schema_version", "kind", "plan_ref", "artifact_ref", "terminal_evidence_ref",
+    }
+    if (
+        type(value["schema_version"]) is not int
+        or value["schema_version"] != 1
+        or value["kind"] != "derived_artifact_one_use_cleanup_terminal"
+        or not isinstance(value["plan_ref"], str)
+        or re.fullmatch(r"derived_artifact_one_use_plan:[0-9a-f]{64}", value["plan_ref"]) is None
+        or not isinstance(value["artifact_ref"], str)
+        or re.fullmatch(r"derived_artifact:[0-9a-f]{64}", value["artifact_ref"]) is None
+        or any(type(value[key]) is not bool for key in flags)
+        or value["cleanup_acknowledged"] and not value["cleanup_attempted"]
+        or value["cleanup_verified"] and not value["cleanup_acknowledged"]
+        or value["orphaned_owned_state_possible"] == value["cleanup_verified"]
+        or value["cleanup_attention_required"] != value["orphaned_owned_state_possible"]
+        or value["finding_authority"]
+        or value["promotion_authority"]
+        or value["terminal_evidence_ref"] != stable_hash(
+            "derived_one_use_cleanup_terminal", material,
+        )
+    ):
+        raise ReceiptStoreError("one-use artifact terminal evidence is invalid")
+    return dict(value)
+
+
+def _redacted_native_artifact_lineage(value: Any) -> Dict[str, Any]:
+    """Retain only analysis references from a sequential native capture."""
+
+    fields = {
+        "schema_version", "mode", "status", "reason_code", "capture_ref",
+        "candidate_count", "candidates", "executable", "finding_authority",
+        "promotion_authority",
+    }
+    reasons = {
+        "capture_limit_reached", "capture_persona_mismatch", "capture_pair_invalid",
+        "capture_url_invalid", "capture_scope_unavailable", "capture_truncated",
+        "capture_catalog_limit_exceeded", "complete_in_scope_pair_unavailable",
+        "capture_lineage_unavailable", "capture_candidate_limit_exceeded",
+    }
+    if not isinstance(value, Mapping) or set(value) != fields:
+        raise ReceiptStoreError("native artifact lineage fields are invalid")
+    status = value["status"]
+    candidates = value["candidates"]
+    count = value["candidate_count"]
+    if (
+        value["schema_version"] != 1
+        or value["mode"] != "native_ordered_artifact_lineage_shadow_v1"
+        or status not in {"analyzed", "skipped"}
+        or type(count) is not int or not 0 <= count <= 128
+        or not isinstance(candidates, list) or len(candidates) != count
+        or value["executable"] is not False
+        or value["finding_authority"] is not False
+        or value["promotion_authority"] is not False
+        or (status == "analyzed" and (
+            value["reason_code"] is not None
+            or not isinstance(value["capture_ref"], str)
+            or re.fullmatch(r"native_ordered_capture:[0-9a-f]{64}", value["capture_ref"]) is None
+        ))
+        or (status == "skipped" and (
+            value["reason_code"] not in reasons
+            or value["capture_ref"] is not None
+            or count != 0
+        ))
+    ):
+        raise ReceiptStoreError("native artifact lineage summary is invalid")
+    projected = []
+    for candidate in candidates:
+        if not isinstance(candidate, Mapping):
+            raise ReceiptStoreError("native artifact lineage candidate is invalid")
+        candidate_id = candidate.get("candidate_id")
+        artifact_ref = candidate.get("artifact_ref")
+        chain_status = candidate.get("dependency_chain_status")
+        required = candidate.get("required_source_refs")
+        if (
+            not isinstance(candidate_id, str)
+            or re.fullmatch(r"artifact_lineage_candidate:[0-9a-f]{64}", candidate_id) is None
+            or not isinstance(artifact_ref, str)
+            or re.fullmatch(r"derived_artifact:[0-9a-f]{64}", artifact_ref) is None
+            or chain_status not in {"bound", "ambiguous"}
+            or (chain_status == "bound" and (
+                not isinstance(required, list)
+                or not 2 <= len(required) <= 4096
+                or any(
+                    not isinstance(ref, str)
+                    or re.fullmatch(r"source_ref:[0-9a-f]{64}", ref) is None
+                    for ref in required
+                )
+                or len(set(required)) != len(required)
+            ))
+            or (chain_status == "ambiguous" and required is not None)
+        ):
+            raise ReceiptStoreError("native artifact lineage candidate is invalid")
+        item = {
+            "candidate_id": candidate_id,
+            "artifact_ref": artifact_ref,
+            "dependency_chain_status": chain_status,
+        }
+        if chain_status == "bound":
+            item["required_source_refs"] = list(required)
+        projected.append(item)
+    return {
+        "schema_version": 1,
+        "mode": value["mode"],
+        "status": status,
+        "reason_code": value["reason_code"],
+        "capture_ref": value["capture_ref"],
+        "candidate_count": count,
+        "candidates": projected,
+        "executable": False,
+        "finding_authority": False,
+        "promotion_authority": False,
+    }
+
+
+def _redacted_val_owned_cleanup(value: Any) -> Dict[str, Any]:
+    """Retain only bounded cleanup proof committed by the owned VAL producer."""
+    legacy_fields = {
+        "verified", "account_binding_verified", "orphaned_owned_state_possible",
+        "evidence_ref", "provenance_root", "requests_attempted",
+        "delete_statuses", "verification_statuses",
+    }
+    current_fields = legacy_fields | {
+        "delete_dispatched", "policy_skips", "opaque_redirects_verified",
+    }
+    if not isinstance(value, Mapping) or set(value) not in (
+        legacy_fields, current_fields,
+    ):
+        raise ReceiptStoreError("behavioral VAL cleanup summary is invalid")
+    legacy = set(value) == legacy_fields
+    for key in (
+        "verified", "account_binding_verified", "orphaned_owned_state_possible",
+        *(() if legacy else ("opaque_redirects_verified",)),
+    ):
+        if type(value[key]) is not bool:
+            raise ReceiptStoreError("behavioral VAL cleanup flags are invalid")
+    evidence_ref = value["evidence_ref"]
+    provenance_root = value["provenance_root"]
+    if (
+        not isinstance(evidence_ref, str)
+        or not evidence_ref.startswith("bola_cleanup_evidence:")
+        or not re_full_sha256(evidence_ref[len("bola_cleanup_evidence:"):])
+        or not isinstance(provenance_root, str)
+        or not re_full_sha256(provenance_root)
+    ):
+        raise ReceiptStoreError("behavioral VAL cleanup commitments are invalid")
+    attempts = _nonnegative_int(
+        value["requests_attempted"], field_name="VAL cleanup requests_attempted",
+    )
+    if attempts > 6:
+        raise ReceiptStoreError("behavioral VAL cleanup request count is invalid")
+    statuses = {}
+    for key in ("delete_statuses", "verification_statuses"):
+        items = value[key]
+        if (
+            not isinstance(items, (list, tuple))
+            or len(items) != 2
+            or any(
+                item is not None
+                and (type(item) is not int or item < 0 or item > 599
+                     or 0 < item < 100)
+                for item in items
+            )
+        ):
+            raise ReceiptStoreError("behavioral VAL cleanup statuses are invalid")
+        statuses[key] = list(items)
+    if legacy:
+        if (
+            value["orphaned_owned_state_possible"] == value["verified"]
+            or (
+                value["verified"]
+                and (
+                    statuses["delete_statuses"] != [303, 303]
+                    or statuses["verification_statuses"] != [404, 404]
+                )
+            )
+            or any(status == 0 for status in statuses["delete_statuses"])
+        ):
+            raise ReceiptStoreError("behavioral legacy VAL cleanup is inconsistent")
+        return {
+            "verified": value["verified"],
+            "account_binding_verified": value["account_binding_verified"],
+            "orphaned_owned_state_possible": value["orphaned_owned_state_possible"],
+            "evidence_ref": evidence_ref,
+            "provenance_root": provenance_root,
+            "requests_attempted": attempts,
+            **statuses,
+        }
+    policy_skips = _nonnegative_int(
+        value["policy_skips"], field_name="VAL cleanup policy_skips",
+    )
+    if policy_skips > 6:
+        raise ReceiptStoreError("behavioral VAL cleanup policy skip count is invalid")
+    dispatched = value["delete_dispatched"]
+    if (
+        not isinstance(dispatched, (list, tuple))
+        or len(dispatched) != 2
+        or any(type(item) is not bool for item in dispatched)
+    ):
+        raise ReceiptStoreError("behavioral VAL cleanup dispatch evidence is invalid")
+    if any(
+        status is not None and not sent
+        for status, sent in zip(statuses["delete_statuses"], dispatched)
+    ):
+        raise ReceiptStoreError("behavioral VAL cleanup response was not dispatched")
+    common_verified = (
+        policy_skips == 0
+        and list(dispatched) == [True, True]
+        and statuses["verification_statuses"] == [404, 404]
+    )
+    http_verified = (
+        common_verified
+        and statuses["delete_statuses"] == [303, 303]
+        and value["opaque_redirects_verified"] is False
+    )
+    opaque_verified = (
+        common_verified
+        and statuses["delete_statuses"] == [0, 0]
+        and value["opaque_redirects_verified"] is True
+    )
+    verified = http_verified or opaque_verified
+    if (
+        value["verified"] != verified
+        or value["orphaned_owned_state_possible"] == verified
+        or (value["opaque_redirects_verified"] and not opaque_verified)
+    ):
+        raise ReceiptStoreError("behavioral VAL cleanup verification is inconsistent")
+    return {
+        "verified": value["verified"],
+        "account_binding_verified": value["account_binding_verified"],
+        "orphaned_owned_state_possible": value["orphaned_owned_state_possible"],
+        "evidence_ref": evidence_ref,
+        "provenance_root": provenance_root,
+        "requests_attempted": attempts,
+        "delete_dispatched": list(dispatched),
+        "policy_skips": policy_skips,
+        "opaque_redirects_verified": value["opaque_redirects_verified"],
+        **statuses,
+    }
+
+
+def _redacted_outcome_without_native(
+    response: Mapping[str, Any], *, stored: bool = False,
+) -> Dict[str, Any]:
+    """Return the established response fields permitted in a durable receipt."""
     if response.get("kind") == "cross_principal_witness_only":
         return _redacted_cross_principal_witness_outcome(response)
     if response.get("kind") == "capability_effect_orchestration":
@@ -4427,6 +5711,18 @@ def redacted_outcome(response: Mapping[str, Any]) -> Dict[str, Any]:
         and "workflow_effect_evidence" in response
     ):
         return redacted_workflow_effect_evidence_outcome(response)
+    if response.get("kind") == "derived_artifact_experiment":
+        return redacted_derived_artifact_experiment_outcome(response)
+    if response.get("kind") == "derived_artifact_one_use_experiment":
+        return redacted_derived_artifact_one_use_experiment_outcome(response)
+    if response.get("kind") == "anonymous_one_use_experiment":
+        return redacted_anonymous_one_use_experiment_outcome(response)
+    if response.get("kind") == "h1_doppler_share_discovery":
+        return redacted_h1_doppler_share_discovery_outcome(response)
+    if response.get("kind") == "h1_doppler_share_trial_create":
+        return redacted_h1_doppler_share_trial_create_outcome(response)
+    if response.get("kind") == "h1_doppler_share_trial_receive_page":
+        return redacted_h1_doppler_share_trial_receive_page_outcome(response)
     if response.get("kind") == "graph_bound_prerequisite_execution":
         return redacted_graph_bound_prerequisite_execution_outcome(response)
     if response.get("kind") == "role_protected_effect_execution":
@@ -4486,6 +5782,61 @@ def redacted_outcome(response: Mapping[str, Any]) -> Dict[str, Any]:
             response.get("graphql_resolution")
         ),
     }
+    cleanup = None
+    if "val_owned_cleanup" in response:
+        cleanup = _redacted_val_owned_cleanup(response["val_owned_cleanup"])
+        output["val_owned_cleanup"] = cleanup
+    if "bola_evidence_attestation" in response:
+        from core.reporting.bola_attestation import (
+            BolaEvidenceAttestation, bola_finding_claim_sha256,
+        )
+
+        try:
+            attestation = BolaEvidenceAttestation.from_mapping(
+                response["bola_evidence_attestation"]
+            )
+        except (TypeError, ValueError) as exc:
+            raise ReceiptStoreError("behavioral BOLA attestation is invalid") from exc
+        raw_finding = response.get("finding")
+        if not stored:
+            try:
+                raw_finding_hash = bola_finding_claim_sha256(raw_finding)
+            except (TypeError, ValueError) as exc:
+                raise ReceiptStoreError(
+                    "behavioral BOLA attestation finding claim is invalid"
+                ) from exc
+        else:
+            raw_finding_hash = None
+        if (
+            status != "completed"
+            or not finding_confirmed
+            or execution is None
+            or execution.get("legacy_verdict") != "BOLA_CONFIRMED"
+            or attestation.provenance_root != execution.get("provenance_root")
+            or attestation.selected_proposal_id != selected_proposal
+            or cleanup is None
+            or cleanup["verified"] is not True
+            or cleanup["account_binding_verified"] is not True
+            or cleanup["orphaned_owned_state_possible"] is not False
+            or cleanup["evidence_ref"] != attestation.cleanup_evidence_ref
+            or "delete_dispatched" not in cleanup
+            or cleanup["requests_attempted"] != 6
+            or execution.get("independent_witness_attempted") is not True
+            or execution.get("independent_witness_sent") is not True
+            or execution.get("independent_witness_valid") is not True
+            or execution.get("requests_attempted") != 4
+            or execution.get("requests_sent") != 4
+            or (
+                stored
+                and raw_finding is not None
+            )
+            or (
+                not stored
+                and attestation.finding_claim_sha256 != raw_finding_hash
+            )
+        ):
+            raise ReceiptStoreError("behavioral BOLA attestation does not match execution")
+        output["bola_evidence_attestation"] = attestation.to_dict()
     if "read_exploration" in response:
         output["read_exploration"] = _redacted_read_exploration(
             response.get("read_exploration")
@@ -4505,6 +5856,19 @@ def redacted_outcome(response: Mapping[str, Any]) -> Dict[str, Any]:
     return _attach_adaptive_proof_handoff(output, response)
 
 
+def redacted_outcome(
+    response: Mapping[str, Any], *, _stored: bool = False,
+) -> Dict[str, Any]:
+    """Return only bounded, redacted response fields for a durable receipt."""
+
+    output = _redacted_outcome_without_native(response, stored=_stored)
+    if "native_artifact_lineage" in response:
+        output["native_artifact_lineage"] = _redacted_native_artifact_lineage(
+            response["native_artifact_lineage"]
+        )
+    return output
+
+
 def _redacted_cross_principal_witness_outcome(
     value: Mapping[str, Any],
 ) -> Dict[str, Any]:
@@ -4516,7 +5880,7 @@ def _redacted_cross_principal_witness_outcome(
         "live_observed", "real_concurrency_effect_observed",
     }
     if (
-        set(value) != expected
+        set(value) not in (expected, expected | {"native_artifact_lineage"})
         or value.get("schema_version") != 1
         or value.get("status") not in {"constructed", "captured_no_proposal"}
         or value.get("finding") is not None
@@ -4560,7 +5924,7 @@ def _redacted_cross_principal_witness_outcome(
         }
         if type(item["limit_reached"]) is not bool:
             raise ReceiptStoreError("cross-principal witness capture is invalid")
-    return {
+    output = {
         "kind": "cross_principal_witness_only",
         "schema_version": 1,
         "status": value["status"],
@@ -4576,9 +5940,16 @@ def _redacted_cross_principal_witness_outcome(
         "live_observed": False,
         "real_concurrency_effect_observed": False,
     }
+    if "native_artifact_lineage" in value:
+        output["native_artifact_lineage"] = _redacted_native_artifact_lineage(
+            value["native_artifact_lineage"]
+        )
+    return output
 
 
-def _redacted_stored_outcome(value: Mapping[str, Any]) -> Dict[str, Any]:
+def _redacted_stored_outcome(
+    value: Mapping[str, Any], *, stored: bool = False,
+) -> Dict[str, Any]:
     if value.get("kind") == "cross_principal_witness_only":
         return _redacted_cross_principal_witness_outcome(value)
     if value.get("kind") == "capability_effect_orchestration":
@@ -4615,7 +5986,7 @@ def _redacted_stored_outcome(value: Mapping[str, Any]) -> Dict[str, Any]:
         return redacted_fresh_omission_confirmation_outcome(value)
     if value.get("kind") == "bounded_continuation":
         return redacted_continuation_outcome(value)
-    return redacted_outcome(value)
+    return redacted_outcome(value, _stored=stored)
 
 
 class BehavioralReceiptStore:
@@ -5059,6 +6430,25 @@ class BehavioralReceiptStore:
             normalized_outcome = (
                 _redacted_stored_outcome(outcome) if outcome is not None else None
             )
+            attestation = (
+                normalized_outcome.get("bola_evidence_attestation")
+                if normalized_outcome is not None else None
+            )
+            if (
+                isinstance(attestation, Mapping)
+                and attestation.get("source_receipt_id")
+                != f"behavioral-{fingerprint}"
+            ):
+                raise ReceiptStoreError("BOLA attestation receipt identity mismatch")
+            independent = (
+                normalized_outcome.get("independent_evidence")
+                if normalized_outcome is not None else None
+            )
+            if (
+                isinstance(independent, Mapping)
+                and independent.get("receipt_id") != f"behavioral-{fingerprint}"
+            ):
+                raise ReceiptStoreError("derived independent receipt identity mismatch")
             normalized_reason = abort_reason
             normalized_terminal_evidence = (
                 redacted_terminal_evidence(terminal_evidence)

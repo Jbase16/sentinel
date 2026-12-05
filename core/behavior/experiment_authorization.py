@@ -140,7 +140,7 @@ class AdmittedAuthorizationExperimentResult:
             or self.requests_sent > self.requests_attempted
             or self.policy_denials > self.requests_attempted
             or self.requests_sent + self.reserved_units_released != 4
-            or (self.legacy_verdict == "BOLA_CONFIRMED")
+            or (self.oracle_evaluation.verdict is OracleVerdict.CONFIRMED)
             != (self.finding_candidate_ref is not None)
             or (
                 self.finding_candidate_ref is not None
@@ -590,7 +590,11 @@ class AdmittedAuthorizationExperimentExecutor:
             cleanup_outcome=CleanupOutcome.NOT_REQUIRED,
             uncertainty_reasons=tuple(sorted(uncertainty)),
         )
-        return evaluation, self._finding_candidate_ref(execution), status
+        candidate_ref = (
+            self._finding_candidate_ref(execution)
+            if verdict is OracleVerdict.CONFIRMED else None
+        )
+        return evaluation, candidate_ref, status
 
     def _abort_claim(
         self,

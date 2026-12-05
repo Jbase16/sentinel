@@ -127,6 +127,10 @@ class ScanSession:
         # because it may contain runtime-only objects (e.g., bypass engines,
         # auth sessions) that are not JSON serializable.
         self.knowledge: Dict[str, Any] = {}
+        # Only the bounded, redacted phase status is persisted. Runtime
+        # knowledge and raw captures remain session-local.
+        self.behavioral_one_click_summary: Optional[Dict[str, Any]] = None
+        self.h1_report_review: Optional[Dict[str, Any]] = None
         
         # Record when this scan started (Unix timestamp: seconds since 1970)
         self.start_time = time.time()
@@ -414,5 +418,7 @@ class ScanSession:
             "start_time": self._format_ts(self.start_time),
             "end_time": self._format_ts(self.end_time),
             "ghost_active": self.ghost is not None,  # Is proxy running?
-            "logs": logs_list  # Include logs for persistence
+            "logs": logs_list,  # Include logs for persistence
+            "behavioral_one_click": self.behavioral_one_click_summary,
+            "h1_report_review": self.h1_report_review,
         }

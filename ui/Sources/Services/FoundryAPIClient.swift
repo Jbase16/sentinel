@@ -96,15 +96,63 @@ public struct FoundryPersona: Codable, Identifiable {
     }
 }
 
+public struct H1ProvisionedLoginReview: Decodable {
+    public let reviewRef: String
+    public let reviewMarker: String
+    public let workflow: String
+    public let targetOrigin: String
+    public let targetHandle: String
+    public let researcherIdentity: String
+    public let personaId: String
+    public let credentialSource: String
+
+    enum CodingKeys: String, CodingKey {
+        case reviewRef = "review_ref"
+        case reviewMarker = "review_marker"
+        case workflow
+        case targetOrigin = "target_origin"
+        case targetHandle = "target_handle"
+        case researcherIdentity = "researcher_identity"
+        case personaId = "persona_id"
+        case credentialSource = "credential_source"
+    }
+}
+
+public struct H1ProvisionedLoginSession: Decodable {
+    public let sessionRef: String
+    public let personaId: String
+    public let targetOrigin: String
+    public let state: String
+    public let identityEvidenceRef: String?
+    public let identityCapsuleId: String?
+    public let identityCapsuleSHA256: String?
+
+    enum CodingKeys: String, CodingKey {
+        case sessionRef = "session_ref"
+        case personaId = "persona_id"
+        case targetOrigin = "target_origin"
+        case state
+        case identityEvidenceRef = "identity_evidence_ref"
+        case identityCapsuleId = "identity_capsule_id"
+        case identityCapsuleSHA256 = "identity_capsule_sha256"
+    }
+}
+
 public struct FoundryAuthorizationEnvelope: Codable, Identifiable {
     public let envelopeId: String
     public let researcherIdentity: String
     public let targetHandle: String
     public let authorizedOrigins: [String]
     public let allowedWorkflows: [String]
+    public let provisionedPersonaIdsByOrigin: [String: [String]]?
+    public let signupPersonaIdsByOrigin: [String: [String]]?
+    public let signupRecipeIdsByOrigin: [String: String]?
+    public let signupRecipeIdsByOriginAndPersona: [String: [String: String]]?
+    public let h1CaptureURLsByOriginAndPersona: [String: [String: String]]?
     public let authorizationBasis: String
     public let disclosureAttestation: Bool
     public let maxAccountsPerService: Int
+    public let rateLimitWindowDays: Int?
     public let legalPosture: String
     public let createdAt: Double
     public let expiresAt: Double
@@ -121,9 +169,15 @@ public struct FoundryAuthorizationEnvelope: Codable, Identifiable {
         case targetHandle = "target_handle"
         case authorizedOrigins = "authorized_origins"
         case allowedWorkflows = "allowed_workflows"
+        case provisionedPersonaIdsByOrigin = "provisioned_persona_ids_by_origin"
+        case signupPersonaIdsByOrigin = "signup_persona_ids_by_origin"
+        case signupRecipeIdsByOrigin = "signup_recipe_ids_by_origin"
+        case signupRecipeIdsByOriginAndPersona = "signup_recipe_ids_by_origin_and_persona"
+        case h1CaptureURLsByOriginAndPersona = "h1_capture_urls_by_origin_and_persona"
         case authorizationBasis = "authorization_basis"
         case disclosureAttestation = "disclosure_attestation"
         case maxAccountsPerService = "max_accounts_per_service"
+        case rateLimitWindowDays = "rate_limit_window_days"
         case legalPosture = "legal_posture"
         case createdAt = "created_at"
         case expiresAt = "expires_at"
@@ -131,6 +185,47 @@ public struct FoundryAuthorizationEnvelope: Codable, Identifiable {
 
     public func permits(workflow: String) -> Bool {
         allowedWorkflows.contains(workflow)
+    }
+
+    public func bindsProvisionedPersona(_ personaId: String, at urlOrOrigin: String) -> Bool {
+        guard let origin = Self.normalizedOrigin(urlOrOrigin) else { return false }
+        return (provisionedPersonaIdsByOrigin?[origin] ?? []).contains(personaId)
+    }
+
+    public func bindsSignupPersona(_ personaId: String, at urlOrOrigin: String) -> Bool {
+        guard let origin = Self.normalizedOrigin(urlOrOrigin) else { return false }
+        return (signupPersonaIdsByOrigin?[origin] ?? []).contains(personaId)
+    }
+
+    public func bindsH1CapturePersona(_ personaId: String, at urlOrOrigin: String) -> Bool {
+        guard let origin = Self.normalizedOrigin(urlOrOrigin) else { return false }
+        let legacy = signupRecipeIdsByOrigin ?? [:]
+        let perPersona = signupRecipeIdsByOriginAndPersona ?? [:]
+        if !legacy.isEmpty && !perPersona.isEmpty { return false }
+        if !perPersona.isEmpty {
+            let signupIds = Set(signupPersonaIdsByOrigin?[origin] ?? [])
+            guard Set(perPersona.keys) == Set([origin]),
+                  let exact = perPersona[origin],
+                  !signupIds.isEmpty,
+                  Set(exact.keys) == signupIds else { return false }
+        }
+        if bindsProvisionedPersona(personaId, at: origin) { return true }
+        guard bindsSignupPersona(personaId, at: origin) else { return false }
+        guard let recipeId = perPersona[origin]?[personaId] ?? legacy[origin]
+        else { return false }
+        return recipeId.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil
+    }
+
+    public func bindsH1CaptureURLPair(
+        sourcePersonaId: String, sourceURL: String,
+        peerPersonaId: String, peerURL: String
+    ) -> Bool {
+        guard let origin = Self.normalizedOrigin(sourceURL),
+              Self.normalizedOrigin(peerURL) == origin else { return false }
+        return h1CaptureURLsByOriginAndPersona?[origin] == [
+            sourcePersonaId: sourceURL,
+            peerPersonaId: peerURL,
+        ]
     }
 
     public func authorizes(urlOrOrigin: String) -> Bool {
@@ -166,6 +261,336 @@ public struct FoundryAuthorizationEnvelope: Codable, Identifiable {
         return "\(scheme)://\(host)\(port)"
     }
 }
+
+/// Operator-private output of the owned VAL exemplar capture. The proposal is
+/// not execution authority; its complete profile is shown before separate
+/// review and is passed unchanged to the reviewed experiment endpoint.
+public struct VALDerivedExemplarProposal: Decodable {
+    public let status: String
+    public let proposal: VALDerivedExemplarSummary
+    public let profileRef: String
+    public let captureRef: String
+    public let candidateId: String
+    public let profile: AnyCodable
+    public let reviewExpiresAt: String
+    public let exemplarCleanupVerified: Bool
+    public let freshOwnedStateRetained: Bool
+    public let executable: Bool
+    public let findingAuthority: Bool
+    public let promotionAuthority: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case status, proposal, profile, executable
+        case profileRef = "profile_ref"
+        case captureRef = "capture_ref"
+        case candidateId = "candidate_id"
+        case reviewExpiresAt = "review_expires_at"
+        case exemplarCleanupVerified = "exemplar_cleanup_verified"
+        case freshOwnedStateRetained = "fresh_owned_state_retained"
+        case findingAuthority = "finding_authority"
+        case promotionAuthority = "promotion_authority"
+    }
+
+    public var privateProfile: [String: Any]? {
+        profile.value as? [String: Any]
+    }
+}
+
+public struct VALDerivedExemplarDiscard: Decodable {
+    public let status: String
+    public let captureRef: String
+    public let cleanupVerified: Bool
+    public let orphanPossible: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case captureRef = "capture_ref"
+        case cleanupVerified = "cleanup_verified"
+        case orphanPossible = "orphan_possible"
+    }
+}
+
+public struct VALDerivedExemplarSummary: Decodable {
+    public let kind: String
+    public let proposalRef: String
+    public let limitation: String
+    public let executable: Bool
+    public let findingAuthority: Bool
+    public let promotionAuthority: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case kind, limitation, executable
+        case proposalRef = "proposal_ref"
+        case findingAuthority = "finding_authority"
+        case promotionAuthority = "promotion_authority"
+    }
+}
+
+public struct DerivedArtifactExperimentResult: Decodable {
+    public let receiptId: String?
+    public let receiptState: String?
+    public let verdict: String
+    public let cleanupVerified: Bool
+    public let orphanedOwnedStatePossible: Bool?
+    public let durableCleanupObligationVerified: Bool?
+    public let cleanupObligationReconciliationRequired: Bool?
+    public let cleanupObligationReconciliationReason: String?
+    public let cleanupObligationReconciliationRoute: String?
+    public let canonicalPromotion: DerivedArtifactCanonicalPromotion
+
+    enum CodingKeys: String, CodingKey {
+        case verdict
+        case receiptId = "receipt_id"
+        case receiptState = "receipt_state"
+        case cleanupVerified = "cleanup_verified"
+        case orphanedOwnedStatePossible = "orphaned_owned_state_possible"
+        case durableCleanupObligationVerified = "durable_cleanup_obligation_verified"
+        case cleanupObligationReconciliationRequired = "cleanup_obligation_reconciliation_required"
+        case cleanupObligationReconciliationReason = "cleanup_obligation_reconciliation_reason"
+        case cleanupObligationReconciliationRoute = "cleanup_obligation_reconciliation_route"
+        case canonicalPromotion = "canonical_promotion"
+    }
+}
+
+public struct DerivedArtifactCanonicalPromotion: Decodable {
+    public let state: String
+    public let reason: String?
+    public let assessmentSessionId: String?
+
+    enum CodingKeys: String, CodingKey {
+        case state, reason
+        case assessmentSessionId = "assessment_session_id"
+    }
+}
+
+public enum H1GuidedCaptureRole: String {
+    case secureExemplar = "secure_exemplar"
+    case freshForExperiment = "fresh_for_experiment"
+}
+
+public struct H1GuidedCaptureProgress: Decodable {
+    public let sessionRef: String
+    public let captureRole: String
+    public let status: String
+    public let phaseIndex: Int
+    public let nextPhase: String?
+    public let nextActor: String?
+    public let captureLive: Bool
+    public let expiresInSeconds: Int
+    public let ownedCleanupRequiredIfAbandoned: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case sessionRef = "session_ref"
+        case captureRole = "capture_role"
+        case phaseIndex = "phase_index"
+        case nextPhase = "next_phase"
+        case nextActor = "next_actor"
+        case captureLive = "capture_live"
+        case expiresInSeconds = "expires_in_seconds"
+        case ownedCleanupRequiredIfAbandoned = "owned_cleanup_required_if_abandoned"
+    }
+}
+
+public struct H1GuidedCaptureResult: Decodable {
+    public let status: String
+    public let captureRole: String
+    public let captureRef: String
+    public let candidateId: String
+    public let ownedCleanupRequiredIfAbandoned: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case captureRole = "capture_role"
+        case captureRef = "capture_ref"
+        case candidateId = "candidate_id"
+        case ownedCleanupRequiredIfAbandoned = "owned_cleanup_required_if_abandoned"
+    }
+}
+
+public struct H1GuidedCaptureCancel: Decodable {
+    public let status: String
+    public let ownedCleanupRequiredIfAbandoned: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case ownedCleanupRequiredIfAbandoned = "owned_cleanup_required_if_abandoned"
+    }
+}
+
+/// A finish response can be terminal even when the private capture was not
+/// retained. Keep the owner cleanup obligation visible to the operator.
+enum H1GuidedFinishFailure {
+    static func message(for error: Error, capture: String) -> String {
+        guard case FoundryAPIError.httpError(let code, let body) = error,
+              code == 409,
+              let data = body.data(using: .utf8),
+              let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let detail = payload["detail"] as? [String: Any],
+              detail["status"] as? String == "terminal_finish_refused"
+        else {
+            return "\(capture) retention failed: \(error.localizedDescription). The request outcome may be uncertain. Do not retry this finish. Cancel the session if possible, retire the owned resource with the owner account, and independently verify retirement."
+        }
+
+        let reason = detail["reason"] as? String ?? "unknown"
+        let owner = detail["owner_persona_id"] as? String ?? "the owner account"
+        let retained = detail["capture_retained"] as? Bool
+        let retention = retained.map { $0 ? "yes" : "no" } ?? "unknown"
+        let references = [
+            ("Session", "session_ref"),
+            ("Capture", "capture_ref"),
+            ("Candidate", "candidate_id"),
+            ("Cleanup obligation", "cleanup_obligation_ref"),
+        ].compactMap { label, key -> String? in
+            guard let value = detail[key] as? String, !value.isEmpty else { return nil }
+            return "\(label): \(value)."
+        }.joined(separator: " ")
+        return "\(capture) retention was terminally refused (\(reason)). Do not retry this finish. Private capture retained at finish attempt: \(retention). \(references) Use \(owner) to retire the owned resource and independently verify retirement. Cancel the session to record abandonment if available."
+    }
+}
+
+public struct H1DerivedExemplarProgress: Decodable {
+    public let sessionRef: String
+    public let status: String
+    public let phaseIndex: Int
+    public let nextPhase: String?
+    public let nextActor: String?
+    public let captureLive: Bool
+    public let expiresInSeconds: Int
+    public let ownedCleanupRequiredIfAbandoned: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case sessionRef = "session_ref"
+        case phaseIndex = "phase_index"
+        case nextPhase = "next_phase"
+        case nextActor = "next_actor"
+        case captureLive = "capture_live"
+        case expiresInSeconds = "expires_in_seconds"
+        case ownedCleanupRequiredIfAbandoned = "owned_cleanup_required_if_abandoned"
+    }
+}
+
+public struct H1DerivedLocatorSuggestionCandidate: Decodable {
+    public let kind: String?
+    public let pointer: String
+    public let evidenceSourceRefs: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case kind, pointer
+        case evidenceSourceRefs = "evidence_source_refs"
+    }
+}
+
+public struct H1DerivedLocatorSuggestionField: Decodable {
+    public let status: String
+    public let candidates: [H1DerivedLocatorSuggestionCandidate]
+    public let candidateCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case status, candidates
+        case candidateCount = "candidate_count"
+    }
+}
+
+public struct H1DerivedLocatorSuggestions: Decodable {
+    public let schemaVersion: Int
+    public let status: String
+    public let sessionRef: String
+    public let freshCaptureRef: String
+    public let freshCandidateId: String
+    public let fields: [String: H1DerivedLocatorSuggestionField]
+    public let targetTrafficSent: Bool
+    public let executable: Bool
+    public let findingAuthority: Bool
+    public let promotionAuthority: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case status, fields, executable
+        case schemaVersion = "schema_version"
+        case sessionRef = "session_ref"
+        case freshCaptureRef = "fresh_capture_ref"
+        case freshCandidateId = "fresh_candidate_id"
+        case targetTrafficSent = "target_traffic_sent"
+        case findingAuthority = "finding_authority"
+        case promotionAuthority = "promotion_authority"
+    }
+}
+
+public struct H1DerivedExemplarProposal: Decodable {
+    public struct Summary: Decodable {
+        public let proposalRef: String
+        public let limitation: String
+
+        enum CodingKeys: String, CodingKey {
+            case limitation
+            case proposalRef = "proposal_ref"
+        }
+    }
+
+    public let status: String
+    public let proposal: Summary
+    public let profileRef: String
+    public let captureRef: String
+    public let candidateId: String
+    public let reviewExpiresAt: String
+    public let freshCleanupRequiredIfAbandoned: Bool
+    public let durableCleanupObligationBound: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case status, proposal
+        case profileRef = "profile_ref"
+        case captureRef = "capture_ref"
+        case candidateId = "candidate_id"
+        case reviewExpiresAt = "review_expires_at"
+        case freshCleanupRequiredIfAbandoned = "fresh_cleanup_required_if_abandoned"
+        case durableCleanupObligationBound = "durable_cleanup_obligation_bound"
+    }
+}
+
+public struct H1DerivedReviewedProfile: Decodable {
+    public let status: String
+    public let proposalRef: String
+    public let profileRef: String
+    public let captureRef: String
+    public let candidateId: String
+    public let profile: AnyCodable
+    public let reviewedProfileEnvelopeId: String
+    public let freshCleanupRequiredIfAbandoned: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case status, profile
+        case proposalRef = "proposal_ref"
+        case profileRef = "profile_ref"
+        case captureRef = "capture_ref"
+        case candidateId = "candidate_id"
+        case reviewedProfileEnvelopeId = "reviewed_profile_envelope_id"
+        case freshCleanupRequiredIfAbandoned = "fresh_cleanup_required_if_abandoned"
+    }
+
+    public var privateProfile: [String: Any]? { profile.value as? [String: Any] }
+}
+
+public struct H1DerivedProposalAbandon: Decodable {
+    public let status: String
+    public let profilePreviouslyReleased: Bool
+    public let freshOwnedStateRetirementUnverified: Bool
+    public let cleanupVerified: Bool
+    public let orphanPossible: Bool
+    public let manualOwnerCleanupRequired: Bool
+    public let manualIndependentRetirementVerificationRequired: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case profilePreviouslyReleased = "profile_previously_released"
+        case freshOwnedStateRetirementUnverified = "fresh_owned_state_retirement_unverified"
+        case cleanupVerified = "cleanup_verified"
+        case orphanPossible = "orphan_possible"
+        case manualOwnerCleanupRequired = "manual_owner_cleanup_required"
+        case manualIndependentRetirementVerificationRequired = "manual_independent_retirement_verification_required"
+    }
+}
+
 
 public struct BehavioralAuthorizationPlan: Codable {
     public let selectedProposalId: String?
@@ -279,6 +704,7 @@ public struct FoundryRecipeSummary: Codable, Identifiable {
     public let source: String?
     public let visualVariant: String?
     public let secretAuditStatus: String?
+    public let h1Reviewable: Bool?
 
     public var id: String { recipeId }
 
@@ -291,6 +717,138 @@ public struct FoundryRecipeSummary: Codable, Identifiable {
         case requiredPersonaFields = "required_persona_fields"
         case visualVariant = "visual_variant"
         case secretAuditStatus = "secret_audit_status"
+        case h1Reviewable = "h1_reviewable"
+    }
+}
+
+public struct FoundryH1SignupReview: Codable {
+    public let recipeId: String
+    public let serviceHandle: String
+    public let targetHandle: String
+    public let targetOrigin: String
+    public let reviewedURL: String
+    public let researcherIdentity: String
+    public let reviewMarker: String
+    public let apiOrigin: String?
+    public let apiReviewMarker: String?
+    public let apiSignupURLs: [String]?
+    public let recipeToken: String
+
+    enum CodingKeys: String, CodingKey {
+        case recipeId = "recipe_id"
+        case serviceHandle = "service_handle"
+        case targetHandle = "target_handle"
+        case targetOrigin = "target_origin"
+        case reviewedURL = "reviewed_url"
+        case researcherIdentity = "researcher_identity"
+        case reviewMarker = "review_marker"
+        case apiOrigin = "api_origin"
+        case apiReviewMarker = "api_review_marker"
+        case apiSignupURLs = "api_signup_urls"
+        case recipeToken = "recipe_token"
+    }
+}
+
+public struct FoundryH1SignupEntryReview: Codable {
+    public let targetHandle: String
+    public let targetURL: String
+    public let targetOrigin: String
+    public let researcherIdentity: String
+    public let reviewMarker: String
+    public let reviewRef: String
+    public let nativeSignupSupported: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case targetHandle = "target_handle"
+        case targetURL = "target_url"
+        case targetOrigin = "target_origin"
+        case researcherIdentity = "researcher_identity"
+        case reviewMarker = "review_marker"
+        case reviewRef = "review_ref"
+        case nativeSignupSupported = "native_signup_supported"
+    }
+}
+
+public struct FoundryAddedRecipe: Codable {
+    public let recipeId: String
+    public let serviceHandle: String
+    public let stepCount: Int
+    public let requiredPersonaFields: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case recipeId = "recipe_id"
+        case serviceHandle = "service_handle"
+        case stepCount = "step_count"
+        case requiredPersonaFields = "required_persona_fields"
+    }
+}
+
+public enum FoundryH1RecipeDraft {
+    public static func parseSteps(
+        _ text: String, reviewedURL: String, origin: String
+    ) throws -> [[String: Any]] {
+        let data = Data(text.utf8)
+        guard let steps = try JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+              !steps.isEmpty,
+              steps.first?["kind"] as? String == "navigate",
+              steps.first?["url"] as? String == reviewedURL else {
+            throw FoundryAPIError.decodingFailed("Steps must start by navigating to the reviewed signup URL")
+        }
+        var submitIndex: Int?
+        for (index, step) in steps.enumerated() {
+            guard let kind = step["kind"] as? String,
+                  ["navigate", "fill", "click", "wait_for", "extract", "challenge"].contains(kind)
+            else {
+                throw FoundryAPIError.decodingFailed("Step \(index + 1) has an unsupported kind")
+            }
+            if kind == "navigate" {
+                guard let url = step["url"] as? String,
+                      let parts = URLComponents(string: url),
+                      parts.user == nil, parts.password == nil,
+                      parts.query == nil, parts.fragment == nil,
+                      let scheme = parts.scheme, let host = parts.host,
+                      "\(scheme)://\(host)\(parts.port.map { ":\($0)" } ?? "")" == origin
+                else {
+                    throw FoundryAPIError.decodingFailed("Step \(index + 1) navigates outside the reviewed origin")
+                }
+            }
+            if kind == "fill" {
+                guard let binding = step["value_binding"] as? String,
+                      binding == "literal:true" || [
+                        "persona:", "generated:", "verification:", "extracted:"
+                      ].contains(where: { binding.hasPrefix($0) && binding.count > $0.count })
+                else {
+                    throw FoundryAPIError.decodingFailed("Step \(index + 1) needs a non-secret value binding")
+                }
+            }
+            if ["fill", "click", "wait_for", "extract"].contains(kind) {
+                guard let selector = step["selector"] as? [String: String],
+                      let by = selector["by"],
+                      ["css", "label", "name", "placeholder", "role"].contains(by),
+                      let value = selector["value"], !value.isEmpty else {
+                    throw FoundryAPIError.decodingFailed("Step \(index + 1) needs a supported selector")
+                }
+                if value.contains("REPLACE_WITH_REVIEWED_SELECTOR") {
+                    throw FoundryAPIError.decodingFailed("Replace every example selector before saving")
+                }
+            }
+            if let metadata = step["metadata"] as? [String: Any],
+               let submit = metadata["account_creation_submit"] {
+                guard kind == "click", submit as? Bool == true, submitIndex == nil else {
+                    throw FoundryAPIError.decodingFailed("Mark exactly one signup submit click")
+                }
+                submitIndex = index
+            }
+        }
+        guard let submitIndex else {
+            throw FoundryAPIError.decodingFailed("Mark one click with account_creation_submit: true")
+        }
+        if steps.dropFirst(submitIndex + 1).contains(where: {
+            ["fill", "click"].contains($0["kind"] as? String ?? "")
+        }) {
+            throw FoundryAPIError.decodingFailed("No fill or click may follow signup submit")
+        }
+        return steps
     }
 }
 
@@ -362,6 +920,30 @@ public struct FoundrySignupJob: Codable, Identifiable {
         case serviceHandle = "service_handle"
         case state, error
         case nativeSessionId = "native_session_id"
+    }
+}
+
+public struct FoundryH1AccountVerificationReview: Codable {
+    public let profileRef: String
+    public let workflow: String
+    public let reviewMarker: String
+    public let targetOrigin: String
+    public let targetHandle: String
+    public let researcherIdentity: String
+    public let pendingWindowId: String
+    public let personaId: String
+    public let authMode: String
+
+    enum CodingKeys: String, CodingKey {
+        case profileRef = "profile_ref"
+        case workflow
+        case reviewMarker = "review_marker"
+        case targetOrigin = "target_origin"
+        case targetHandle = "target_handle"
+        case researcherIdentity = "researcher_identity"
+        case pendingWindowId = "pending_window_id"
+        case personaId = "persona_id"
+        case authMode = "auth_mode"
     }
 }
 
@@ -466,12 +1048,109 @@ public final class FoundryAPIClient {
         )
     }
 
+    public func reviewH1SignupRecipe(
+        recipeId: String, targetHandle: String
+    ) async throws -> FoundryH1SignupReview {
+        try await postJSON(
+            "/v1/foundry/recipes/\(recipeId)/h1-signup-review",
+            body: ["target_handle": targetHandle],
+            as: FoundryH1SignupReview.self
+        )
+    }
+
+    public func reviewH1SignupEntry(
+        programHandle: String, targetURL: String
+    ) async throws -> FoundryH1SignupEntryReview {
+        try await postJSON(
+            "/v1/foundry/h1-signup-entry/review",
+            body: ["h1_program_handle": programHandle, "target_url": targetURL],
+            as: FoundryH1SignupEntryReview.self
+        )
+    }
+
+    public func addH1SignupRecipe(
+        serviceHandle: String, name: String,
+        review: FoundryH1SignupEntryReview, steps: [[String: Any]]
+    ) async throws -> FoundryAddedRecipe {
+        try await postJSON(
+            "/v1/foundry/recipes",
+            body: ["recipe": [
+                "service_handle": serviceHandle,
+                "name": name,
+                "origin": review.targetOrigin,
+                "source": "hand-written",
+                "provenance": [
+                    "h1_review_marker": review.reviewMarker,
+                    "h1_researcher_username": review.researcherIdentity,
+                    "reviewed_url": review.targetURL,
+                ],
+                "steps": steps,
+            ]],
+            as: FoundryAddedRecipe.self
+        )
+    }
+
+    public func reviewH1ProvisionedLogin(
+        programHandle: String, personaId: String,
+        loginURL: String, identityURL: String, emailPointer: String
+    ) async throws -> H1ProvisionedLoginReview {
+        try await postJSON(
+            "/v1/foundry/h1-provisioned-login/review",
+            body: [
+                "h1_program_handle": programHandle, "persona_id": personaId,
+                "login_url": loginURL, "identity_url": identityURL,
+                "email_pointer": emailPointer,
+            ], as: H1ProvisionedLoginReview.self
+        )
+    }
+
+    public func startH1ProvisionedLogin(
+        review: H1ProvisionedLoginReview, envelopeId: String,
+        loginURL: String, identityURL: String, emailPointer: String
+    ) async throws -> H1ProvisionedLoginSession {
+        try await postJSON(
+            "/v1/foundry/h1-provisioned-login/start",
+            body: [
+                "h1_program_handle": review.targetHandle,
+                "persona_id": review.personaId,
+                "login_url": loginURL, "identity_url": identityURL,
+                "email_pointer": emailPointer, "review_ref": review.reviewRef,
+                "envelope_id": envelopeId,
+            ], as: H1ProvisionedLoginSession.self
+        )
+    }
+
+    public func verifyH1ProvisionedLogin(
+        sessionRef: String
+    ) async throws -> H1ProvisionedLoginSession {
+        try await postJSON(
+            "/v1/foundry/h1-provisioned-login/verify",
+            body: ["session_ref": sessionRef],
+            as: H1ProvisionedLoginSession.self
+        )
+    }
+
+    public func retryH1ProvisionedLoginRekey(
+        sessionRef: String
+    ) async throws -> H1ProvisionedLoginSession {
+        try await postJSON(
+            "/v1/foundry/h1-provisioned-login/retry-window-rekey",
+            body: ["session_ref": sessionRef],
+            as: H1ProvisionedLoginSession.self
+        )
+    }
+
     public func createAuthorizationEnvelope(
         researcherIdentity: String,
         targetHandle: String,
         authorizedOrigins: [String],
         authorizationBasis: String,
         allowedWorkflows: [String],
+        provisionedPersonaIdsByOrigin: [String: [String]] = [:],
+        signupPersonaIdsByOrigin: [String: [String]] = [:],
+        signupRecipeIdsByOrigin: [String: String] = [:],
+        signupRecipeIdsByOriginAndPersona: [String: [String: String]] = [:],
+        h1CaptureURLsByOriginAndPersona: [String: [String: String]] = [:],
         disclosureAttestation: Bool,
         maxAccountsPerService: Int = 3,
         legalPosture: String = "",
@@ -485,6 +1164,11 @@ public final class FoundryAPIClient {
                 "authorized_origins": authorizedOrigins,
                 "authorization_basis": authorizationBasis,
                 "allowed_workflows": allowedWorkflows,
+                "provisioned_persona_ids_by_origin": provisionedPersonaIdsByOrigin,
+                "signup_persona_ids_by_origin": signupPersonaIdsByOrigin,
+                "signup_recipe_ids_by_origin": signupRecipeIdsByOrigin,
+                "signup_recipe_ids_by_origin_and_persona": signupRecipeIdsByOriginAndPersona,
+                "h1_capture_urls_by_origin_and_persona": h1CaptureURLsByOriginAndPersona,
                 "disclosure_attestation": disclosureAttestation,
                 "max_accounts_per_service": maxAccountsPerService,
                 "legal_posture": legalPosture,
@@ -540,6 +1224,258 @@ public final class FoundryAPIClient {
         )
         return try await send(request, as: BehavioralAuthorizationResponse.self)
     }
+
+    public func prepareVALDerivedExemplar(
+        envelopeId: String,
+        ownerPersonaId: String,
+        memberPersonaId: String
+    ) async throws -> VALDerivedExemplarProposal {
+        var request = authed(
+            "/v1/foundry/val-s24-derived-exemplar-proposal", method: "POST"
+        )
+        request.timeoutInterval = 180
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "envelope_id": envelopeId,
+            "owner_persona_id": ownerPersonaId,
+            "member_persona_id": memberPersonaId,
+        ])
+        return try await send(request, as: VALDerivedExemplarProposal.self)
+    }
+
+    public func discardVALDerivedExemplar(
+        envelopeId: String,
+        captureRef: String,
+        ownerPersonaId: String,
+        memberPersonaId: String
+    ) async throws -> VALDerivedExemplarDiscard {
+        var request = authed(
+            "/v1/foundry/val-s24-derived-exemplar-discard", method: "POST"
+        )
+        request.timeoutInterval = 60
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "envelope_id": envelopeId,
+            "capture_ref": captureRef,
+            "owner_persona_id": ownerPersonaId,
+            "member_persona_id": memberPersonaId,
+        ])
+        return try await send(request, as: VALDerivedExemplarDiscard.self)
+    }
+
+    public func runReviewedDerivedArtifactExperiment(
+        captureEnvelopeId: String,
+        reviewedEnvelopeId: String,
+        proposal: VALDerivedExemplarProposal,
+        ownerPersonaId: String,
+        memberPersonaId: String
+    ) async throws -> DerivedArtifactExperimentResult {
+        guard let profile = proposal.privateProfile else {
+            throw FoundryAPIError.decodingFailed("private profile unavailable")
+        }
+        var request = authed(
+            "/v1/foundry/behavioral-derived-artifact-experiment", method: "POST"
+        )
+        request.timeoutInterval = 180
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "envelope_id": captureEnvelopeId,
+            "reviewed_profile_envelope_id": reviewedEnvelopeId,
+            "target_origin": "https://app.sentinel-lab.test:8443",
+            "capture_ref": proposal.captureRef,
+            "candidate_id": proposal.candidateId,
+            "owner_persona_id": ownerPersonaId,
+            "member_persona_id": memberPersonaId,
+            "identity_url": "https://app.sentinel-lab.test:8443/settings",
+            "credential_mode": "native_cookie",
+            "reviewed_profile_ref": proposal.profileRef,
+            "profile": profile,
+            "promote_confirmed_effect": true,
+        ])
+        return try await send(request, as: DerivedArtifactExperimentResult.self)
+    }
+
+    public func startH1GuidedCapture(
+        envelopeId: String,
+        programHandle: String,
+        identityURL: String,
+        ownerPersonaId: String,
+        memberPersonaId: String,
+        captureRole: H1GuidedCaptureRole = .secureExemplar
+    ) async throws -> H1GuidedCaptureProgress {
+        try await postJSON(
+            "/v1/foundry/h1-derived-guided-capture-start",
+            body: [
+                "envelope_id": envelopeId,
+                "capture_role": captureRole.rawValue,
+                "h1_program_handle": programHandle,
+                "identity_url": identityURL,
+                "owner_persona_id": ownerPersonaId,
+                "member_persona_id": memberPersonaId,
+            ],
+            as: H1GuidedCaptureProgress.self
+        )
+    }
+
+    public func observeH1GuidedCapturePhase(
+        sessionRef: String, phaseIndex: Int, dwellSeconds: Double
+    ) async throws -> H1GuidedCaptureProgress {
+        try await postJSON(
+            "/v1/foundry/h1-derived-guided-capture-observe-phase",
+            body: [
+                "session_ref": sessionRef,
+                "phase_index": phaseIndex,
+                "dwell_seconds": dwellSeconds,
+            ],
+            as: H1GuidedCaptureProgress.self
+        )
+    }
+
+    public func finishH1GuidedCapture(
+        sessionRef: String
+    ) async throws -> H1GuidedCaptureResult {
+        try await postJSON(
+            "/v1/foundry/h1-derived-guided-capture-finish",
+            body: ["session_ref": sessionRef],
+            as: H1GuidedCaptureResult.self
+        )
+    }
+
+    public func cancelH1GuidedCapture(
+        sessionRef: String
+    ) async throws -> H1GuidedCaptureCancel {
+        try await postJSON(
+            "/v1/foundry/h1-derived-guided-capture-cancel",
+            body: ["session_ref": sessionRef],
+            as: H1GuidedCaptureCancel.self
+        )
+    }
+
+    public func startH1DerivedExemplar(
+        envelopeId: String,
+        exemplarCaptureEnvelopeId: String,
+        programHandle: String,
+        identityURL: String,
+        captureRef: String,
+        candidateId: String,
+        ownerPersonaId: String,
+        memberPersonaId: String
+    ) async throws -> H1DerivedExemplarProgress {
+        try await postJSON(
+            "/v1/foundry/h1-derived-exemplar-start",
+            body: [
+                "envelope_id": envelopeId,
+                "exemplar_capture_envelope_id": exemplarCaptureEnvelopeId,
+                "h1_program_handle": programHandle,
+                "identity_url": identityURL,
+                "exemplar_capture_ref": captureRef,
+                "exemplar_candidate_id": candidateId,
+                "owner_persona_id": ownerPersonaId,
+                "member_persona_id": memberPersonaId,
+            ],
+            as: H1DerivedExemplarProgress.self
+        )
+    }
+
+    public func observeH1DerivedExemplarPhase(
+        sessionRef: String, phaseIndex: Int, dwellSeconds: Double
+    ) async throws -> H1DerivedExemplarProgress {
+        try await postJSON(
+            "/v1/foundry/h1-derived-exemplar-observe-phase",
+            body: [
+                "session_ref": sessionRef,
+                "phase_index": phaseIndex,
+                "dwell_seconds": dwellSeconds,
+            ],
+            as: H1DerivedExemplarProgress.self
+        )
+    }
+
+    public func suggestH1DerivedExemplarLocators(
+        sessionRef: String, freshCaptureRef: String, freshCandidateId: String
+    ) async throws -> H1DerivedLocatorSuggestions {
+        try await postJSON(
+            "/v1/foundry/h1-derived-exemplar-suggest-locators",
+            body: [
+                "session_ref": sessionRef,
+                "fresh_capture_ref": freshCaptureRef,
+                "fresh_candidate_id": freshCandidateId,
+            ],
+            as: H1DerivedLocatorSuggestions.self
+        )
+    }
+
+    public func finishH1DerivedExemplar(
+        sessionRef: String,
+        freshCaptureRef: String,
+        freshCandidateId: String,
+        selection: [String: Any]
+    ) async throws -> H1DerivedExemplarProposal {
+        try await postJSON(
+            "/v1/foundry/h1-derived-exemplar-finish",
+            body: [
+                "session_ref": sessionRef,
+                "fresh_capture_ref": freshCaptureRef,
+                "fresh_candidate_id": freshCandidateId,
+                "selection": selection,
+            ],
+            as: H1DerivedExemplarProposal.self
+        )
+    }
+
+    public func cancelH1DerivedExemplar(sessionRef: String) async throws -> H1GuidedCaptureCancel {
+        try await postJSON(
+            "/v1/foundry/h1-derived-exemplar-cancel",
+            body: ["session_ref": sessionRef],
+            as: H1GuidedCaptureCancel.self
+        )
+    }
+
+    public func releaseH1DerivedReviewedProfile(
+        proposalRef: String, reviewedProfileEnvelopeId: String
+    ) async throws -> H1DerivedReviewedProfile {
+        try await postJSON(
+            "/v1/foundry/h1-derived-exemplar-reviewed-profile",
+            body: [
+                "proposal_ref": proposalRef,
+                "reviewed_profile_envelope_id": reviewedProfileEnvelopeId,
+            ],
+            as: H1DerivedReviewedProfile.self
+        )
+    }
+
+    public func abandonH1DerivedProposal(
+        proposalRef: String, profileRef: String,
+        captureRef: String, candidateId: String
+    ) async throws -> H1DerivedProposalAbandon {
+        try await postJSON(
+            "/v1/foundry/h1-derived-exemplar-abandon",
+            body: [
+                "proposal_ref": proposalRef,
+                "profile_ref": profileRef,
+                "capture_ref": captureRef,
+                "candidate_id": candidateId,
+            ],
+            as: H1DerivedProposalAbandon.self
+        )
+    }
+
+    public func runH1ReviewedDerivedArtifactExperiment(
+        binding: H1ReviewedExperimentBinding,
+        reviewedProfile: H1DerivedReviewedProfile
+    ) async throws -> DerivedArtifactExperimentResult {
+        guard let body = binding.requestBody(for: reviewedProfile) else {
+            throw FoundryAPIError.decodingFailed("reviewed H1 profile binding changed")
+        }
+        var request = authed(
+            "/v1/foundry/behavioral-derived-artifact-experiment", method: "POST"
+        )
+        request.timeoutInterval = 180
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return try await send(request, as: DerivedArtifactExperimentResult.self)
+    }
+
 
     public func runOwnedReadProof(
         proofURL: String,
@@ -685,6 +1621,45 @@ public final class FoundryAPIClient {
 
     public func listSignupJobs() async throws -> [FoundrySignupJob] {
         try await send(authed("/v1/foundry/signup"), as: [FoundrySignupJob].self)
+    }
+
+    public func reviewH1SignupAccount(
+        jobId: String, identityURL: String, emailPointer: String,
+        authMode: String
+    ) async throws -> FoundryH1AccountVerificationReview {
+        try await postJSON(
+            "/v1/foundry/signup/\(jobId)/verification-review",
+            body: [
+                "identity_url": identityURL,
+                "email_pointer": emailPointer,
+                "auth_mode": authMode,
+            ],
+            as: FoundryH1AccountVerificationReview.self
+        )
+    }
+
+    public func verifyH1SignupAccount(
+        jobId: String, identityURL: String, emailPointer: String,
+        profileRef: String, envelopeId: String, authMode: String
+    ) async throws -> FoundrySignupJob {
+        try await postJSON(
+            "/v1/foundry/signup/\(jobId)/verify-account",
+            body: [
+                "identity_url": identityURL,
+                "email_pointer": emailPointer,
+                "profile_ref": profileRef,
+                "envelope_id": envelopeId,
+                "auth_mode": authMode,
+            ],
+            as: FoundrySignupJob.self
+        )
+    }
+
+    public func retryH1SignupWindow(jobId: String) async throws -> FoundrySignupJob {
+        try await postJSON(
+            "/v1/foundry/signup/\(jobId)/retry-window-rekey",
+            body: [:], as: FoundrySignupJob.self
+        )
     }
 
     // MARK: challenges (the handoff)

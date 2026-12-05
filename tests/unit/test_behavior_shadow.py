@@ -64,6 +64,16 @@ def test_normalization_redacts_all_raw_values():
     assert exchange.response_body_hash.startswith("sha256:")
 
 
+@pytest.mark.parametrize("flag", ("response_truncated", "response_body_truncated"))
+def test_normalization_recognizes_native_response_truncation(flag):
+    record = _record()
+    record[flag] = True
+
+    exchange = normalize_exchange(record, world_id="persona:alice")
+
+    assert exchange.response_truncated is True
+
+
 def test_structural_ids_ignore_secret_and_object_values():
     first = normalize_exchange(_record(), world_id="persona:a")
     second_record = _record(

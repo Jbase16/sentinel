@@ -79,6 +79,15 @@ public struct SentinelAPIClient: Sendable {
                 ?? (details?["duration"] as? NSNumber)?.doubleValue
                 ?? 0
             return .scanTimeout(duration: duration)
+        case "SCAN_002":
+            if let marker = details?["required_basis_marker"] as? String,
+               marker.hasPrefix("h1_scope_sha256:") || marker.hasPrefix("h1_review_sha256:") {
+                return .serverError(
+                    code: code ?? "SCAN_002",
+                    message: "\(message) Add \(marker) to the authorization basis of an approved envelope for this program and target origin."
+                )
+            }
+            return .serverError(code: code ?? "SCAN_002", message: message)
         default:
             return .serverError(code: code ?? "UNKNOWN", message: message)
         }
@@ -135,6 +144,9 @@ public struct SentinelAPIClient: Sendable {
         scopeStrict: Bool = false,
         bountyHandle: String? = nil,
         bountyJSON: [String: Any]? = nil,
+        h1ScopeReviewEnvelopeId: String? = nil,
+        authorizationEnvelopeId: String? = nil,
+        signupExecutionEnvelopeId: String? = nil,
         identityHeaders: [String: String]? = nil,
         behavioralOneClick: BehavioralOneClickProfile? = nil
     )
@@ -169,6 +181,15 @@ public struct SentinelAPIClient: Sendable {
         if let bountyJSON, !bountyJSON.isEmpty {
             body["bounty_json"] = bountyJSON
         }
+        if let h1ScopeReviewEnvelopeId, !h1ScopeReviewEnvelopeId.isEmpty {
+            body["h1_scope_review_envelope_id"] = h1ScopeReviewEnvelopeId
+        }
+        if let authorizationEnvelopeId, !authorizationEnvelopeId.isEmpty {
+            body["authorization_envelope_id"] = authorizationEnvelopeId
+        }
+        if let signupExecutionEnvelopeId, !signupExecutionEnvelopeId.isEmpty {
+            body["signup_execution_envelope_id"] = signupExecutionEnvelopeId
+        }
         // Researcher attribution headers (e.g. X-HackerOne-Research: <handle>) —
         // the backend injects these on every outbound request, unauthenticated
         // probes included, via the net-adapter choke point.
@@ -186,6 +207,9 @@ public struct SentinelAPIClient: Sendable {
             }
             if let peer = behavioralOneClick.peerPersonaId {
                 profile["peer_persona_id"] = peer
+            }
+            if let peerTargetURL = behavioralOneClick.peerTargetURL {
+                profile["peer_target_url"] = peerTargetURL
             }
             if let rawRole = behavioralOneClick.roleMonotonicityJSON {
                 guard let data = rawRole.data(using: .utf8),

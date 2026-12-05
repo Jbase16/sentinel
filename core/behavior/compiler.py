@@ -24,7 +24,7 @@ ANALYSIS_ONLY_MODE = "analysis_only"
 _SEMANTIC_NAME = re.compile(r"^[a-z][a-z0-9_.:-]{0,127}$")
 _CAPABILITY_FIELD = re.compile(
     r"(?:^|[_-])(?:account|address|artifact|asset|business|callback|cart|"
-    r"document|entity|file|id|ids|invoice|job|key|member|membership|object|"
+    r"document|entity|file|handle|id|ids|invoice|job|key|member|membership|object|"
     r"order|organization|organisation|owner|project|resource|result|session|"
     r"team|tenant|token|url|user|uuid)(?:$|[_-])|(?:id|ids|key|token|url)$",
     re.IGNORECASE,
@@ -876,7 +876,13 @@ def _shape_capabilities(shape: Mapping[str, Any]) -> Tuple[Capability, ...]:
             fields = value.get("fields")
             if isinstance(fields, Mapping):
                 for key, child in fields.items():
-                    field = _semantic_name(str(key), field_name="shape field")
+                    try:
+                        field = _semantic_name(str(key), field_name="shape field")
+                    except ValueError:
+                        # Published documents and ordinary JSON may use route
+                        # strings or other nonsemantic keys. They cannot name
+                        # a capability, but must not erase unrelated evidence.
+                        continue
                     next_path = (*path, field)
                     capability = value_capability_for_field_path(next_path)
                     if capability is not None:

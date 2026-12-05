@@ -37,7 +37,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 from typing import Callable, Dict, List, Optional
 
 from core.foundry.replay import Challenge, ChallengeResolution
@@ -108,6 +107,14 @@ class ChallengeBus:
             challenge.challenge_id, challenge.kind.value, self._timeout,
         )
 
+        # A server shutdown can cancel the waiting signup task. Keep an
+        # unresolved terminal record available to the cleanup path even when
+        # wait_for() never returns a value.
+        resolution = ChallengeResolution(
+            challenge_id=challenge.challenge_id,
+            resolved=False,
+            note="challenge wait interrupted before operator resolution",
+        )
         try:
             resolution = await asyncio.wait_for(future, timeout=self._timeout)
         except asyncio.TimeoutError:

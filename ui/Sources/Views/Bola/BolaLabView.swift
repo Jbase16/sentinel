@@ -8,6 +8,8 @@ import AppKit
 
 @MainActor
 final class BolaLabViewModel: ObservableObject {
+    static let valOrigin = "https://app.sentinel-lab.test:8443"
+
     @Published var targetUrl: String = "https://biz.yelp.com/"
     
     @Published var personas: [FoundryPersona] = []
@@ -29,6 +31,20 @@ final class BolaLabViewModel: ObservableObject {
     @Published var lifecycleTerminalAction = "publish"
     @Published var lifecycleTerminalState = "published"
     @Published var lifecycleCleanupAction = "draft"
+    @Published var selectedVALOwnerId = ""
+    @Published var selectedVALMemberId = ""
+    @Published var valProposal: VALDerivedExemplarProposal?
+    @Published var valStatus = "Select two provisioned native accounts to prepare a VAL profile."
+    @Published var valReportMarkdown: String?
+    @Published var isPreparingVALProposal = false
+    @Published var isRunningVALExperiment = false
+    @Published var isDiscardingVALProposal = false
+    @Published var valRunAttempted = false
+    @Published var valOwnedStateClosed = false
+    @Published var valReviewExpired = false
+
+    private var proposalBinding: (envelopeId: String, ownerId: String, memberId: String)?
+    private var reviewedEnvelopeId: String?
     
     private let baseURL = SentinelRuntimeEndpoint.httpURL("/v1/driver").absoluteString
 
@@ -60,7 +76,11 @@ final class BolaLabViewModel: ObservableObject {
             }
             let fetchedEnvelopes = try await FoundryAPIClient.shared.listAuthorizationEnvelopes()
             self.envelopes = fetchedEnvelopes.filter {
-                $0.isApproved && $0.allowedWorkflows.contains("behavioral_object_authorization")
+                $0.isApproved && (
+                    $0.permits(workflow: "behavioral_object_authorization")
+                    || ($0.permits(workflow: "derived_artifact_revocation_v1")
+                        && $0.permits(workflow: "val_owned_capture_cleanup"))
+                )
             }
             if selectedEnvelopeId.isEmpty {
                 selectedEnvelopeId = envelopes.first?.envelopeId ?? ""
@@ -79,6 +99,9 @@ final class BolaLabViewModel: ObservableObject {
 
     var canRunBehavioral: Bool {
         !selectedEnvelopeId.isEmpty
+            && selectedVALEnvelope?.permits(
+                workflow: "behavioral_object_authorization"
+            ) == true
             && personas.filter { captureFiles[$0.personaId] != nil }.count >= 2
             && !isAnyCaptureActive
             && !isRunningBehavioral
@@ -97,6 +120,9 @@ final class BolaLabViewModel: ObservableObject {
               ["http", "https"].contains(scheme),
               url.host != nil else { return false }
         return !selectedEnvelopeId.isEmpty
+            && selectedVALEnvelope?.permits(
+                workflow: "behavioral_object_authorization"
+            ) == true
             && openPersonaWindows.count >= 2
             && !isAnyCaptureActive
             && !isRunningBehavioral
@@ -150,6 +176,146 @@ final class BolaLabViewModel: ObservableObject {
             && !isRunningBehavioral
             && !isRunningOwnedProof
             && !isRunningStateTransitionProof
+    }
+
+    private var selectedVALEnvelope: FoundryAuthorizationEnvelope? {
+        envelopes.first { $0.envelopeId == selectedEnvelopeId }
+    }
+
+    var isExactVALOrigin: Bool {
+        let target = targetUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        return target == Self.valOrigin || target == Self.valOrigin + "/"
+    }
+
+    func selectOwnedVAL() {
+        targetUrl = Self.valOrigin
+        if let envelope = envelopes.filter({
+            $0.isApproved && !$0.isExpired
+                && $0.authorizedOrigins == [Self.valOrigin]
+                && $0.permits(workflow: "derived_artifact_revocation_v1")
+                && $0.permits(workflow: "val_owned_capture_cleanup")
+        }).max(by: { $0.createdAt < $1.createdAt }) {
+            selectedEnvelopeId = envelope.envelopeId
+        }
+        selectMatchingVALEnvelope()
+    }
+
+    func selectMatchingVALEnvelope() {
+        guard isExactVALOrigin,
+              valProposal == nil || valOwnedStateClosed,
+              !selectedVALOwnerId.isEmpty,
+              !selectedVALMemberId.isEmpty,
+              selectedVALOwnerId != selectedVALMemberId
+        else { return }
+        if let envelope = envelopes.filter({
+            $0.isApproved && !$0.isExpired
+                && $0.authorizedOrigins == [Self.valOrigin]
+                && $0.permits(workflow: "derived_artifact_revocation_v1")
+                && $0.permits(workflow: "val_owned_capture_cleanup")
+                && $0.bindsProvisionedPersona(selectedVALOwnerId, at: Self.valOrigin)
+                && $0.bindsProvisionedPersona(selectedVALMemberId, at: Self.valOrigin)
+        }).max(by: { $0.createdAt < $1.createdAt }) {
+            selectedEnvelopeId = envelope.envelopeId
+        } else {
+            valStatus = "No approved VAL envelope binds both selected accounts."
+        }
+    }
+
+    private var valContextReady: Bool {
+        guard isExactVALOrigin,
+              let envelope = selectedVALEnvelope,
+              envelope.isApproved, !envelope.isExpired,
+              envelope.authorizedOrigins == [Self.valOrigin],
+              envelope.permits(workflow: "derived_artifact_revocation_v1"),
+              envelope.permits(workflow: "val_owned_capture_cleanup"),
+              selectedVALOwnerId != selectedVALMemberId,
+              personas.contains(where: { $0.personaId == selectedVALOwnerId }),
+              personas.contains(where: { $0.personaId == selectedVALMemberId }),
+              envelope.bindsProvisionedPersona(selectedVALOwnerId, at: Self.valOrigin),
+              envelope.bindsProvisionedPersona(selectedVALMemberId, at: Self.valOrigin),
+              DriverBridgeClient.shared.personaWindows[selectedVALOwnerId] != nil,
+              DriverBridgeClient.shared.personaWindows[selectedVALMemberId] != nil
+        else { return false }
+        return !isAnyCaptureActive && !isRunningBehavioral
+    }
+
+    var canPrepareVALProposal: Bool {
+        valContextReady && (valProposal == nil || valOwnedStateClosed)
+            && !isPreparingVALProposal && !isRunningVALExperiment
+            && !isDiscardingVALProposal
+    }
+
+    var canRunVALExperiment: Bool {
+        guard let proposal = valProposal,
+              let binding = proposalBinding,
+              proposal.status == "proposed",
+              proposal.exemplarCleanupVerified,
+              proposal.freshOwnedStateRetained,
+              !proposal.executable,
+              !proposal.findingAuthority,
+              !proposal.promotionAuthority,
+              proposal.privateProfile != nil,
+              !valRunAttempted,
+              !valReviewExpired,
+              (reviewExpiry(proposal.reviewExpiresAt) ?? .distantPast) > Date(),
+              binding.envelopeId == selectedEnvelopeId,
+              binding.ownerId == selectedVALOwnerId,
+              binding.memberId == selectedVALMemberId
+        else { return false }
+        return valContextReady && !isPreparingVALProposal
+            && !isRunningVALExperiment
+    }
+
+    var canDiscardVALProposal: Bool {
+        valProposal != nil && proposalBinding != nil && !valOwnedStateClosed
+            && !isPreparingVALProposal && !isRunningVALExperiment
+            && !isDiscardingVALProposal
+    }
+
+    private func reviewExpiry(_ value: String) -> Date? {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractional.date(from: value) { return date }
+        return ISO8601DateFormatter().date(from: value)
+    }
+
+    var valProfileJSON: String {
+        guard let profile = valProposal?.privateProfile,
+              let data = try? JSONSerialization.data(
+                withJSONObject: profile, options: [.prettyPrinted, .sortedKeys]
+              ),
+              let text = String(data: data, encoding: .utf8)
+        else { return "" }
+        return text
+    }
+
+    var valProposedOperations: [(name: String, method: String, url: String, body: String)] {
+        guard let profile = valProposal?.privateProfile else { return [] }
+        return [
+            ("Revoke member", "revoke"),
+            ("Direct access control", "direct_control"),
+            ("Confirm owner document readable before cleanup", "direct_control"),
+            ("Retire owned document", "cleanup"),
+            ("Verify owner document absent after cleanup", "direct_control"),
+        ].compactMap { entry in
+            let (name, key) = entry
+            guard let operation = profile[key] as? [String: Any],
+                  let method = operation["method"] as? String,
+                  let url = operation["url"] as? String
+            else { return nil }
+            let body: String
+            if let value = operation["body"], !(value is NSNull),
+               JSONSerialization.isValidJSONObject(value),
+               let data = try? JSONSerialization.data(
+                withJSONObject: value, options: [.sortedKeys]
+               ),
+               let text = String(data: data, encoding: .utf8) {
+                body = text
+            } else {
+                body = "none"
+            }
+            return (name, method, url, body)
+        }
     }
 
     func personaWindowDidOpen(for persona: FoundryPersona) {
@@ -362,6 +528,187 @@ final class BolaLabViewModel: ObservableObject {
         }
     }
 
+    func prepareVALDerivedExemplar() {
+        guard canPrepareVALProposal else {
+            valStatus = "Select the owned VAL origin, a signed envelope and two provisioned native windows."
+            return
+        }
+        let envelopeId = selectedEnvelopeId
+        let ownerId = selectedVALOwnerId
+        let memberId = selectedVALMemberId
+        valProposal = nil
+        proposalBinding = nil
+        reviewedEnvelopeId = nil
+        valReportMarkdown = nil
+        valRunAttempted = false
+        valOwnedStateClosed = false
+        valReviewExpired = false
+        isPreparingVALProposal = true
+        valStatus = "Capturing a secure exemplar and a fresh owned export…"
+        Task {
+            defer { isPreparingVALProposal = false }
+            do {
+                let result = try await FoundryAPIClient.shared.prepareVALDerivedExemplar(
+                    envelopeId: envelopeId,
+                    ownerPersonaId: ownerId,
+                    memberPersonaId: memberId
+                )
+                guard result.status == "proposed",
+                      result.exemplarCleanupVerified,
+                      result.freshOwnedStateRetained,
+                      !result.executable,
+                      !result.findingAuthority,
+                      !result.promotionAuthority,
+                      result.privateProfile != nil else {
+                    valStatus = "The exemplar did not produce a reviewable profile."
+                    return
+                }
+                valProposal = result
+                proposalBinding = (envelopeId, ownerId, memberId)
+                if let expiry = reviewExpiry(result.reviewExpiresAt), expiry > Date() {
+                    valStatus = "Profile prepared. Review before \(result.reviewExpiresAt), or discard and clean up."
+                    let proposalRef = result.proposal.proposalRef
+                    let delay = max(0, expiry.timeIntervalSinceNow)
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                        if valProposal?.proposal.proposalRef == proposalRef
+                            && !valOwnedStateClosed {
+                            valReviewExpired = true
+                            valStatus = "Review expired. Try Discard; if unavailable, use the owned VAL cleanup/reset flow."
+                        }
+                    }
+                } else {
+                    valReviewExpired = true
+                    valStatus = "Review expiry unavailable. Discard this fresh export or use the owned VAL cleanup/reset flow."
+                }
+            } catch {
+                valStatus = "Exemplar capture failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func runReviewedVALDerivedExperiment() {
+        guard canRunVALExperiment,
+              let proposal = valProposal,
+              let envelope = selectedVALEnvelope,
+              let binding = proposalBinding else {
+            valStatus = "The displayed proposal or its signed account context changed."
+            return
+        }
+        isRunningVALExperiment = true
+        valRunAttempted = true
+        valReportMarkdown = nil
+        valStatus = "Running the reviewed profile on the fresh owned export…"
+        Task {
+            defer { isRunningVALExperiment = false }
+            do {
+                let reviewId: String
+                if let existing = reviewedEnvelopeId {
+                    reviewId = existing
+                } else {
+                    let workflow = "derived_artifact_revocation_v1"
+                    let reviewed = try await FoundryAPIClient.shared
+                        .createAuthorizationEnvelope(
+                            researcherIdentity: envelope.researcherIdentity,
+                            targetHandle: envelope.targetHandle,
+                            authorizedOrigins: envelope.authorizedOrigins,
+                            authorizationBasis: envelope.authorizationBasis,
+                            allowedWorkflows: [
+                                workflow,
+                                "\(workflow):\(proposal.profileRef)",
+                                "\(workflow):\(proposal.captureRef):\(proposal.profileRef)",
+                            ],
+                            provisionedPersonaIdsByOrigin:
+                                envelope.provisionedPersonaIdsByOrigin ?? [:],
+                            disclosureAttestation: envelope.disclosureAttestation,
+                            maxAccountsPerService: envelope.maxAccountsPerService,
+                            legalPosture: envelope.legalPosture,
+                            ttlDays: 1
+                        )
+                    guard reviewed.isApproved else {
+                        valStatus = "The profile review envelope was not approved."
+                        return
+                    }
+                    reviewId = reviewed.envelopeId
+                    reviewedEnvelopeId = reviewId
+                }
+                let result = try await FoundryAPIClient.shared
+                    .runReviewedDerivedArtifactExperiment(
+                        captureEnvelopeId: binding.envelopeId,
+                        reviewedEnvelopeId: reviewId,
+                        proposal: proposal,
+                        ownerPersonaId: binding.ownerId,
+                        memberPersonaId: binding.memberId
+                    )
+                valOwnedStateClosed = result.cleanupVerified
+                if result.cleanupVerified {
+                    valProposal = nil
+                    proposalBinding = nil
+                    reviewedEnvelopeId = nil
+                }
+                if result.canonicalPromotion.state == "promoted",
+                   let sessionId = result.canonicalPromotion.assessmentSessionId {
+                    valStatus = "Confirmed \(result.verdict); fetching the redacted report…"
+                    do {
+                        let report = try await SentinelAPIClient().fetchBountyReport(
+                            sessionId: sessionId
+                        )
+                        valReportMarkdown = report.count > 0 ? report.markdown : nil
+                        valStatus = report.count > 0
+                            ? "Confirmed \(result.verdict); report ready."
+                            : "Confirmed \(result.verdict); report has no eligible entries."
+                    } catch {
+                        valStatus = "Confirmed \(result.verdict); report retrieval failed: \(error.localizedDescription)"
+                    }
+                } else if result.verdict == "secure_revocation_honored" {
+                    valStatus = result.cleanupVerified
+                        ? "Secure revocation honored. The fresh owned export was retired; no finding."
+                        : "Secure revocation honored, but cleanup was not verified."
+                } else {
+                    valStatus = "Experiment: \(result.verdict); cleanup verified: \(result.cleanupVerified)."
+                }
+            } catch {
+                valStatus = "Reviewed experiment failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func discardVALDerivedExemplar() {
+        guard canDiscardVALProposal,
+              let proposal = valProposal,
+              let binding = proposalBinding else {
+            valStatus = "No retained owned export is available to discard."
+            return
+        }
+        isDiscardingVALProposal = true
+        valStatus = "Retiring and verifying the retained owned export…"
+        Task {
+            defer { isDiscardingVALProposal = false }
+            do {
+                let result = try await FoundryAPIClient.shared.discardVALDerivedExemplar(
+                    envelopeId: binding.envelopeId,
+                    captureRef: proposal.captureRef,
+                    ownerPersonaId: binding.ownerId,
+                    memberPersonaId: binding.memberId
+                )
+                guard result.status == "discarded",
+                      result.captureRef == proposal.captureRef,
+                      result.cleanupVerified,
+                      !result.orphanPossible else {
+                    valStatus = "Discard did not verify clean owned state."
+                    return
+                }
+                valOwnedStateClosed = true
+                valProposal = nil
+                proposalBinding = nil
+                reviewedEnvelopeId = nil
+                valStatus = "Fresh owned export retired and verified absent."
+            } catch {
+                valStatus = "Discard failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
     func runOwnedReadProof() {
         Task {
             guard canRunOwnedProof else {
@@ -484,6 +831,15 @@ struct BolaLabView: View {
     let panelColors: [Color] = [.purple, .orange, .green, .blue, .red, .pink, .yellow]
     
     var body: some View {
+        ScrollView(.vertical) {
+            content
+        }
+        .task {
+            await vm.fetchPersonas()
+        }
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: 20) {
             Text("BOLA Capture Lab")
                 .font(.system(size: 28, weight: .bold, design: .monospaced))
@@ -502,6 +858,10 @@ struct BolaLabView: View {
                 TextField("https://...", text: $vm.targetUrl)
                     .textFieldStyle(RoundedBorderTextFieldStyle())
                     .font(.system(size: 14, design: .monospaced))
+                Button("Use owned VAL") {
+                    vm.selectOwnedVAL()
+                }
+                .buttonStyle(.bordered)
             }
             .padding(.bottom, 10)
 
@@ -511,7 +871,8 @@ struct BolaLabView: View {
                         Text("No approved behavioral envelope").tag("")
                     }
                     ForEach(vm.envelopes) { envelope in
-                        Text(envelope.targetHandle).tag(envelope.envelopeId)
+                        Text("\(envelope.targetHandle) · \(envelope.envelopeId.prefix(8))")
+                            .tag(envelope.envelopeId)
                     }
                 }
                 .frame(maxWidth: 360)
@@ -612,6 +973,125 @@ struct BolaLabView: View {
                     .font(.system(size: 11, weight: .bold, design: .monospaced))
             }
 
+            if vm.isExactVALOrigin || vm.valProposal != nil {
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Uses two provisioned native accounts on the owned VAL. A secure exemplar is captured and retired before a fresh export is prepared for review.")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.65))
+                        Text("Run or discard before review expiry. Closing the app or letting the capture expire may leave the fresh owned document; use the VAL cleanup/reset flow then.")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(.orange.opacity(0.85))
+                        HStack(spacing: 12) {
+                            Picker("Owner window", selection: $vm.selectedVALOwnerId) {
+                                Text("Select owner").tag("")
+                                ForEach(vm.personas) { persona in
+                                    Text(persona.label).tag(persona.personaId)
+                                }
+                            }
+                            .frame(maxWidth: 260)
+                            .onChange(of: vm.selectedVALOwnerId) { _, _ in
+                                vm.selectMatchingVALEnvelope()
+                            }
+                            Picker("Member window", selection: $vm.selectedVALMemberId) {
+                                Text("Select member").tag("")
+                                ForEach(vm.personas) { persona in
+                                    Text(persona.label).tag(persona.personaId)
+                                }
+                            }
+                            .frame(maxWidth: 260)
+                            .onChange(of: vm.selectedVALMemberId) { _, _ in
+                                vm.selectMatchingVALEnvelope()
+                            }
+                            Button {
+                                vm.prepareVALDerivedExemplar()
+                            } label: {
+                                Label(
+                                    vm.isPreparingVALProposal ? "Capturing…" : "Prepare from exemplar",
+                                    systemImage: "doc.text.magnifyingglass"
+                                )
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!vm.canPrepareVALProposal)
+                        }
+                        Text(vm.valStatus)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.75))
+                        if let proposal = vm.valProposal {
+                            Text("Proposal: \(proposal.proposal.proposalRef)")
+                                .font(.system(size: 10, design: .monospaced))
+                                .textSelection(.enabled)
+                            Text("Profile review: \(proposal.profileRef)")
+                                .font(.system(size: 10, design: .monospaced))
+                                .textSelection(.enabled)
+                            Text("Review expires: \(proposal.reviewExpiresAt)")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundColor(vm.valReviewExpired ? .orange : .white.opacity(0.7))
+                            ForEach(Array(vm.valProposedOperations.enumerated()), id: \.offset) { _, operation in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(operation.name)
+                                        .fontWeight(.semibold)
+                                    Text("\(operation.method) \(operation.url)")
+                                        .textSelection(.enabled)
+                                    Text("Body: \(operation.body)")
+                                        .textSelection(.enabled)
+                                }
+                                .font(.system(size: 10, design: .monospaced))
+                            }
+                            DisclosureGroup("Full private profile and denial assertions") {
+                                ScrollView(.vertical) {
+                                    Text(vm.valProfileJSON)
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .textSelection(.enabled)
+                                }
+                                .frame(height: 180)
+                            }
+                            HStack(spacing: 12) {
+                                Button {
+                                    vm.runReviewedVALDerivedExperiment()
+                                } label: {
+                                    Label(
+                                        vm.isRunningVALExperiment
+                                            ? "Running reviewed profile…"
+                                            : "Approve displayed profile and run",
+                                        systemImage: "checkmark.shield"
+                                    )
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(!vm.canRunVALExperiment)
+                                Button {
+                                    vm.discardVALDerivedExemplar()
+                                } label: {
+                                    Label(
+                                        vm.isDiscardingVALProposal
+                                            ? "Cleaning up…"
+                                            : "Discard and clean up",
+                                        systemImage: "trash"
+                                    )
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(!vm.canDiscardVALProposal)
+                            }
+                        }
+                        if let markdown = vm.valReportMarkdown {
+                            Text("Redacted bounty report")
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            ScrollView(.vertical) {
+                                Text(markdown)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+                            }
+                            .frame(height: 220)
+                        }
+                    }
+                } label: {
+                    Text("Owned VAL derived export")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                }
+            }
+
             Text(vm.behavioralStatus)
                 .font(.system(size: 12, design: .monospaced))
                 .foregroundColor(.white.opacity(0.7))
@@ -660,7 +1140,11 @@ struct BolaLabView: View {
                                     to: existing,
                                     personaId: persona.personaId
                                 )
-                                existing.makeKeyAndOrderFront(nil)
+                                if SentinelBackgroundAutomation.enabled {
+                                    existing.orderBack(nil)
+                                } else {
+                                    existing.makeKeyAndOrderFront(nil)
+                                }
                                 vm.personaWindowDidOpen(for: persona)
                                 return
                             }
@@ -683,8 +1167,12 @@ struct BolaLabView: View {
                             }
                             
                             let wc = NSWindowController(window: window)
-                            wc.showWindow(nil)
-                            window.makeKeyAndOrderFront(nil)
+                            if SentinelBackgroundAutomation.enabled {
+                                window.orderBack(nil)
+                            } else {
+                                wc.showWindow(nil)
+                                window.makeKeyAndOrderFront(nil)
+                            }
                             
                             // The backend addresses owned personas by immutable vault ID.
                             // Keep the label alias for older replay callers.
@@ -729,13 +1217,9 @@ struct BolaLabView: View {
                 }
             }
             
-            Spacer()
         }
         .padding(30)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .task {
-            await vm.fetchPersonas()
-        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
     }
     
     private func actorPanel(name: String, status: String, isCapturing: Bool, captureBlocked: Bool, windowOpening: Bool, color: Color, onStart: @escaping () -> Void, onStop: @escaping () -> Void, onOpenWindow: @escaping () -> Void) -> some View {

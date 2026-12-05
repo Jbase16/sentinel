@@ -217,6 +217,42 @@ def test_orchestrator_builds_and_ranks_one_unified_frontier_without_traffic():
     assert executor.policy.budget.snapshot()["total_requests"] == 0
 
 
+def test_orchestrator_exposes_exact_derived_artifact_lead_without_raw_handle():
+    handle = "export_1a20c7513f6e4b19b001"
+    records = _source_records() + (
+        {
+            "id": "issue-export-handle",
+            "persona_id": "alice",
+            "method": "POST",
+            "url": f"{ORIGIN}/api/export-links",
+            "response_status": 200,
+            "response_body": json.dumps({"export_handle": handle}),
+        },
+        {
+            "id": "use-export-handle",
+            "persona_id": "alice",
+            "method": "GET",
+            "url": f"{ORIGIN}/api/exports/{handle}",
+            "response_status": 200,
+            "response_body": '{"marker":"owned-canary-12345678"}',
+        },
+    )
+    run = BehavioralShadowOrchestrator().run(
+        records, target_origin=ORIGIN, world_id="alice"
+    )
+
+    assert len(run.artifact_lineage_candidates) == 1
+    candidate = run.artifact_lineage_candidates[0]
+    assert candidate.producer_capability.name == "export_handle"
+    assert candidate.consumer_capability.name == "export_id"
+    assert candidate.executable is False
+    assert candidate.finding_authority is False
+    public = json.dumps(run.to_dict())
+    assert handle not in public
+    assert "owned-canary-12345678" not in public
+    assert run.to_dict()["artifact_lineage"]["candidates"][0]["candidate_id"] == candidate.candidate_id
+
+
 def test_shadow_identity_commits_to_the_passive_payout_topology_plan():
     paired, paired_calls, _executor = _run()
     single_context, single_calls, _single_executor = _context()

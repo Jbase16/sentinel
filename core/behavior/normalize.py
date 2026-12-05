@@ -213,7 +213,9 @@ def normalize_exchange(
     response_status = int(record.get("response_status") or record.get("status") or 0)
     response_shape = body_shape(response_body, response_content_type)
     cookie_names = _cookie_names(record.get("cookies_after_step"))
-    response_truncated = bool(record.get("response_body_truncated", False))
+    response_truncated = bool(
+        record.get("response_body_truncated") or record.get("response_truncated")
+    )
 
     action_descriptor: Dict[str, Any] = {
         "method": method,

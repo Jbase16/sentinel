@@ -8,8 +8,8 @@ so the same contract and presentation always produce the same decision.
 
 This module performs no target I/O, reserves no budget, provisions no callback
 receiver, and exposes no transport, receipt, effect-oracle, finding, or promotion
-surface.  It grants no execution or finding authority and is not imported by a
-production entry point.
+surface. It grants no execution or finding authority. The partial observation
+type below records source-bound context without constructing a complete contract.
 """
 
 from __future__ import annotations
@@ -64,6 +64,152 @@ class CapabilityOutcome(str, Enum):
     EXPIRED = "expired"
     REVOKED = "revoked"
     ALREADY_USED = "already_used"
+
+
+CAPABILITY_CONSTRAINT_AXES = (
+    "issuer", "subject", "audience", "resource", "tenant", "operation",
+    "origin", "lifetime", "use_count", "revocation",
+)
+_OBSERVATION_STATES = frozenset({
+    "unknown", "ambiguous", "issue_context", "use_context", "effect_tested",
+})
+
+
+@dataclass(frozen=True)
+class ObservedConstraintAxis:
+    """One redacted observation, never a claim that a restriction is enforced."""
+
+    state: str
+    source_ref: Optional[str] = None
+    value_ref: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if self.state not in _OBSERVATION_STATES:
+            raise ValueError("artifact constraint state is invalid")
+        if self.source_ref is not None and not _hash_ref(self.source_ref):
+            raise ValueError("artifact constraint source is invalid")
+        if self.value_ref is not None and not _hash_ref(self.value_ref):
+            raise ValueError("artifact constraint value reference is invalid")
+        if (self.state in {"unknown", "ambiguous"}) != (self.value_ref is None):
+            raise ValueError("artifact constraint value and state differ")
+        if self.state not in {"unknown", "ambiguous"} and self.source_ref is None:
+            raise ValueError("artifact constraint source is missing")
+        if self.state == "unknown" and self.source_ref is not None:
+            raise ValueError("unknown artifact constraint has a source")
+
+    def to_dict(self) -> Dict[str, Optional[str]]:
+        return {
+            "state": self.state,
+            "source_ref": self.source_ref,
+            "value_ref": self.value_ref,
+        }
+
+
+@dataclass(frozen=True)
+class ObservedCapabilityConstraints:
+    """Partial, content-addressed evidence for the ten capability axes.
+
+    Issue and use context do not establish target enforcement. Unknown and
+    ambiguous axes cannot be promoted into a counterexample claim.
+    """
+
+    axes: Tuple[Tuple[str, ObservedConstraintAxis], ...]
+    evidence_ref: str
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.axes, tuple)
+            or tuple(name for name, _ in self.axes) != CAPABILITY_CONSTRAINT_AXES
+            or any(not isinstance(axis, ObservedConstraintAxis) for _, axis in self.axes)
+            or self.evidence_ref != stable_hash(
+                "observed_capability_constraints",
+                {name: axis.to_dict() for name, axis in self.axes},
+            )
+        ):
+            raise ValueError("artifact constraint evidence is invalid")
+
+    @classmethod
+    def build(
+        cls, axes: Dict[str, ObservedConstraintAxis],
+    ) -> "ObservedCapabilityConstraints":
+        if set(axes) != set(CAPABILITY_CONSTRAINT_AXES):
+            raise ValueError("artifact constraint axes are incomplete")
+        ordered = tuple((name, axes[name]) for name in CAPABILITY_CONSTRAINT_AXES)
+        if any(not isinstance(item, ObservedConstraintAxis) for _, item in ordered):
+            raise TypeError("artifact constraint axis is invalid")
+        material = {name: item.to_dict() for name, item in ordered}
+        return cls(ordered, stable_hash("observed_capability_constraints", material))
+
+    @classmethod
+    def from_mapping(cls, value: Any) -> "ObservedCapabilityConstraints":
+        if (
+            not isinstance(value, dict)
+            or set(value) != {"schema_version", "axes", "evidence_ref"}
+            or type(value["schema_version"]) is not int
+            or value["schema_version"] != 1
+            or not isinstance(value["axes"], dict)
+            or set(value["axes"]) != set(CAPABILITY_CONSTRAINT_AXES)
+        ):
+            raise ValueError("artifact constraint evidence fields are invalid")
+        axes: Dict[str, ObservedConstraintAxis] = {}
+        for name in CAPABILITY_CONSTRAINT_AXES:
+            axis = value["axes"][name]
+            if not isinstance(axis, dict) or set(axis) != {
+                "state", "source_ref", "value_ref",
+            }:
+                raise ValueError("artifact constraint axis fields are invalid")
+            axes[name] = ObservedConstraintAxis(**axis)
+        checked = cls.build(axes)
+        if checked.evidence_ref != value["evidence_ref"]:
+            raise ValueError("artifact constraint evidence reference changed")
+        return checked
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "schema_version": 1,
+            "axes": {name: item.to_dict() for name, item in self.axes},
+            "evidence_ref": self.evidence_ref,
+        }
+
+    def with_revocation_effect(
+        self, *, verdict: str, phase_evidence_ref: str,
+    ) -> "ObservedCapabilityConstraints":
+        if verdict not in {
+            "vulnerable_stale_artifact_effect", "secure_revocation_honored",
+            "inconclusive",
+        } or not _hash_ref(phase_evidence_ref, "derived_artifact_phase_evidence"):
+            raise ValueError("artifact revocation effect is invalid")
+        axes = dict(self.axes)
+        if axes["revocation"].state != "unknown":
+            raise ValueError("artifact revocation was already assessed")
+        if verdict != "inconclusive":
+            axes["revocation"] = ObservedConstraintAxis(
+                "effect_tested", phase_evidence_ref,
+                stable_hash("derived_artifact_revocation_effect", verdict),
+            )
+        return self.build(axes)
+
+    def with_use_count_effect(
+        self, *, verdict: str, phase_evidence_ref: str,
+    ) -> "ObservedCapabilityConstraints":
+        if verdict not in {
+            "vulnerable_one_use_replay_effect", "secure_one_use_honored",
+            "inconclusive",
+        } or not _hash_ref(phase_evidence_ref, "derived_one_use_phase_evidence"):
+            raise ValueError("artifact use count effect is invalid")
+        axes = dict(self.axes)
+        issued = axes["use_count"]
+        if issued.state != "issue_context":
+            raise ValueError("artifact use count issuance is unavailable")
+        if verdict != "inconclusive":
+            axes["use_count"] = ObservedConstraintAxis(
+                "effect_tested", phase_evidence_ref,
+                stable_hash("derived_one_use_effect", {
+                    "issued_value_ref": issued.value_ref,
+                    "verdict": verdict,
+                }),
+            )
+        return self.build(axes)
 
 
 def _contract_payload(

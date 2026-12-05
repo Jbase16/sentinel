@@ -19,6 +19,8 @@ from core.foundry.authorization import (
     AuthorizationEnvelope,
     get_envelope,
 )
+from core.foundry.recipe_store import load_recipe
+from core.foundry.h1_staged_signup import requires_h1_signup_review
 from core.foundry.vault import PersonaVault, ResearchPersona
 from core.wraith.bola_scale import _extract_owner, _first_object
 
@@ -46,6 +48,22 @@ _OBJECT_SEGMENT = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 class ElectionDenied(ValueError):
     """The signed envelope or observed operation cannot elect this avenue."""
+
+
+class SignupVerificationPending(ElectionDenied):
+    """A counted H1 signup needs independent account proof before capture."""
+
+    def __init__(self, job_id: str):
+        super().__init__("signup_account_verification_pending")
+        self.job_id = job_id
+
+
+class SignupAttemptRecoveryRequired(ElectionDenied):
+    """A durable H1 attempt exists but its in-memory job is unavailable."""
+
+    def __init__(self, attempt_id: str):
+        super().__init__("h1_signup_attempt_recovery_required")
+        self.attempt_id = attempt_id
 
 
 @dataclass(frozen=True)
@@ -118,8 +136,6 @@ def resolve_account_sources(
         not isinstance(recipe_id, str) or _PERSONA_ID.fullmatch(recipe_id) is None
     ):
         raise ElectionDenied("signup_not_explicitly_permitted")
-    if not provisioned:
-        raise ElectionDenied("insufficient_provisioned_accounts")
     return AccountSources(provisioned, signup, recipe_id, required)
 
 
@@ -250,15 +266,47 @@ def authorized_witness_election(
             target_origin=origin,
             workflow="behavioral_object_authorization",
         )
-        provisioned_ids = set(envelope.provisioned_persona_ids_by_origin.get(origin, []))
-        if ids[0] not in provisioned_ids:
-            return False
-        bound_ids = provisioned_ids | set(
-            envelope.signup_persona_ids_by_origin.get(origin, [])
+        vault = PersonaVault()
+        sources = resolve_account_sources(
+            envelope, target_origin=origin, vault=vault,
         )
+        bound_ids = {item.persona_id for item in (*sources.provisioned, *sources.signup)}
         if not set(ids) <= bound_ids:
             return False
         receipt = BehavioralReceiptStore().load(receipt_id.removeprefix("behavioral-"))
+        if receipt is None:
+            return False
+        if sources.signup:
+            recipe = load_recipe(sources.signup_recipe_id or "")
+            if recipe is None or _origin(recipe.origin) != origin:
+                return False
+            h1_signup = requires_h1_signup_review(recipe, envelope)
+            for persona in sources.signup:
+                if persona.persona_id not in ids:
+                    continue
+                successes = (
+                    vault.verified_h1_account_successes(
+                        persona_id=persona.persona_id,
+                        service_handle=recipe.service_handle,
+                        recipe_id=recipe.recipe_id,
+                    )
+                    if h1_signup else vault.active_account_successes(
+                        persona_id=persona.persona_id,
+                        service_handle=recipe.service_handle,
+                    )
+                )
+                if h1_signup:
+                    successes += vault.verified_h1_recovery_sessions(
+                        persona_id=persona.persona_id,
+                        service_handle=recipe.service_handle,
+                        recipe_id=recipe.recipe_id,
+                    )
+                if not any(
+                    record.recipe_id == recipe.recipe_id
+                    and record.created_at <= receipt.created_at
+                    for record in successes
+                ):
+                    return False
         expected = redacted_receipt_context(
             target_origin=origin,
             envelope_id=envelope_id,

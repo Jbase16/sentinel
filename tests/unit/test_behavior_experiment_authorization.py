@@ -52,7 +52,10 @@ from core.behavior.payout_goals import (
     WorldRequirement,
 )
 from core.behavior.proposals import compile_authorization_proposals
-from core.behavior.receipts import ABORTED, COMPLETED, BehavioralReceiptStore
+from core.behavior.receipts import (
+    ABORTED, COMPLETED, BehavioralReceiptStore, ReceiptStoreError,
+    redacted_proof_experiment_authorization_outcome,
+)
 from core.behavior.replanning import ConstraintReplanner
 from core.cortex.execution_policy import ExecutionPolicy, PolicyExecutor
 from core.foundry.authorization import AuthorizationEnvelope
@@ -425,6 +428,8 @@ async def test_confirmed_sequence_uses_four_reserved_actions_and_non_promoting_r
     assert result.requests_attempted == result.requests_sent == 4
     assert result.reserved_units_released == 0
     assert result.finding_candidate_ref is not None
+    with pytest.raises(ValueError, match="result contract is invalid"):
+        replace(result, finding_candidate_ref=None)
     assert result.finding_authority is False
     assert result.promotion_authority is False
     assert result.adversarial_triage_required is True
@@ -502,9 +507,27 @@ async def test_failed_independent_witness_downgrades_legacy_confirmation(
     assert result.legacy_verdict == "BOLA_CONFIRMED"
     assert result.oracle_evaluation.verdict is OracleVerdict.INCONCLUSIVE
     assert "independent_witness_failed" in result.oracle_evaluation.uncertainty_reasons
-    assert result.finding_candidate_ref is not None
+    assert result.finding_candidate_ref is None
     assert result.finding_authority is False
     assert result.requests_sent == 4
+    with pytest.raises(ValueError, match="result contract is invalid"):
+        replace(
+            result,
+            finding_candidate_ref=stable_hash(
+                "proof_experiment_finding_candidate", "unconfirmed"
+            ),
+        )
+    receipt = context["store"].load(context["claim"].contract.receipt_fingerprint)
+    assert receipt is not None and receipt.outcome is not None
+    assert receipt.outcome["status"] == "aborted"
+    assert receipt.outcome["finding_candidate_ref"] is None
+    with pytest.raises(ReceiptStoreError, match="outcome is inconsistent"):
+        redacted_proof_experiment_authorization_outcome({
+            **receipt.outcome,
+            "finding_candidate_ref": stable_hash(
+                "proof_experiment_finding_candidate", "unconfirmed"
+            ),
+        })
 
 
 @pytest.mark.asyncio

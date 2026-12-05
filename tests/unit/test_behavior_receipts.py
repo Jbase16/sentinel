@@ -257,6 +257,77 @@ def test_completed_receipt_returns_redacted_cached_outcome(tmp_path):
     assert "GetPrivateSecret" not in json.dumps(duplicate.receipt.to_dict())
 
 
+def test_native_artifact_leads_survive_receipt_replay_without_raw_material(tmp_path):
+    store = BehavioralReceiptStore(tmp_path)
+    fingerprint = request_fingerprint({"native_pair": "owned-capture"})
+    reservation = store.reserve(fingerprint, context=_context())
+    response = _response()
+    response["native_artifact_lineage"] = {
+        "schema_version": 1,
+        "mode": "native_ordered_artifact_lineage_shadow_v1",
+        "status": "analyzed",
+        "reason_code": None,
+        "capture_ref": "native_ordered_capture:" + "a" * 64,
+        "candidate_count": 1,
+        "candidates": [{
+            "candidate_id": "artifact_lineage_candidate:" + "b" * 64,
+            "artifact_ref": "derived_artifact:" + "c" * 64,
+            "dependency_chain_status": "bound",
+            "required_source_refs": [
+                "source_ref:" + "d" * 64,
+                "source_ref:" + "e" * 64,
+            ],
+            "raw_debug_value": "raw-secret-must-not-persist",
+        }],
+        "executable": False,
+        "finding_authority": False,
+        "promotion_authority": False,
+    }
+    store.complete(
+        fingerprint,
+        reservation_token=reservation.reservation_token,
+        outcome=redacted_outcome(response),
+    )
+    replay = store.reserve(fingerprint, context=_context())
+
+    assert replay.created is False
+    leads = replay.receipt.outcome["native_artifact_lineage"]
+    assert leads["candidate_count"] == 1
+    assert leads["candidates"][0]["required_source_refs"] == [
+        "source_ref:" + "d" * 64, "source_ref:" + "e" * 64,
+    ]
+    assert "raw-secret-must-not-persist" not in json.dumps(replay.receipt.to_dict())
+
+
+def test_native_artifact_receipt_rejects_authority_or_raw_source_ref():
+    response = _response()
+    summary = {
+        "schema_version": 1,
+        "mode": "native_ordered_artifact_lineage_shadow_v1",
+        "status": "analyzed",
+        "reason_code": None,
+        "capture_ref": "native_ordered_capture:" + "a" * 64,
+        "candidate_count": 1,
+        "candidates": [{
+            "candidate_id": "artifact_lineage_candidate:" + "b" * 64,
+            "artifact_ref": "derived_artifact:" + "c" * 64,
+            "dependency_chain_status": "bound",
+            "required_source_refs": ["source_ref:" + "d" * 64, "source_ref:" + "e" * 64],
+        }],
+        "executable": False,
+        "finding_authority": False,
+        "promotion_authority": False,
+    }
+    response["native_artifact_lineage"] = summary
+    summary["finding_authority"] = True
+    with pytest.raises(ReceiptStoreError, match="native artifact lineage summary"):
+        redacted_outcome(response)
+    summary["finding_authority"] = False
+    summary["candidates"][0]["required_source_refs"][0] = "raw-token"
+    with pytest.raises(ReceiptStoreError, match="native artifact lineage candidate"):
+        redacted_outcome(response)
+
+
 def test_read_exploration_receipt_persists_only_bounded_counters(tmp_path):
     response = _response()
     response["read_exploration"] = {
