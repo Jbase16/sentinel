@@ -352,8 +352,12 @@ existing windows. It refuses path-specific scopes where the origin-only native
 fence cannot enforce them before a request. The H1 S25 reviewed runner now
 requires anonymous-denied and authenticated-own-email identity checks before
 and after its ten proof phases, within an 18-request budget; VAL keeps 14.
-No external H1 one-use experiment has been run or promoted. A bounded
-[Privy read-only pilot](PRIVY_STAGING_READ_ONLY_PILOT_2026-12-04.md) confirmed
+The S25 runner has not been exercised on an external one-use target. A
+separate anonymous Doppler Share pilot later proved one owned first read and
+observed an expired-or-nonexistent replay error page; its public replay
+classification remains inconclusive, with no finding or report promoted.
+A bounded [Privy read-only pilot](PRIVY_STAGING_READ_ONLY_PILOT_2026-12-04.md)
+confirmed
 current H1 admission and observed an email-first signup surface through scoped
 GETs. No accounts were created; account-flow review and a target-specific
 experiment remain the active live-pilot work. The
@@ -385,8 +389,8 @@ separately sent three explicit read-only GETs, including one durable one-use
 read of the policy-named HTTPS pricing page outside structured scan scope.
 That page has an inline signup form with phone/SMS and email activation; no
 form was submitted, no target account was created, and the exception does not
-widen active scan or experiment scope. The external one-use effect gate
-remains open; the later Doppler dashboard pilot established two owned accounts
+widen active scan or experiment scope. The unambiguous external one-use replay
+gate remains open; the later Doppler dashboard pilot established two owned accounts
 and a paired no-finding capture, as recorded below.
 
 The [Doppler Share read-only pilot](H1_DOPPLER_SHARE_READONLY_PILOT_2026-12-04.md)
@@ -411,10 +415,19 @@ admission. The target replied with 2xx JSON, but Sentinel refused the unpinned
 link schema, aborted its durable one-use receipt, and recorded possible
 one-day owned residue. No link or read was retained, and no second POST was
 sent. Private response diagnostics and browser-compatible extra-metadata
-handling are now focused-tested for a future attempt, but cannot recover that
-discarded response. The next live boundary is a newly reviewed mutation
-budget after the possible residue resolves, then the exact receive protocol
-and independent expiry/cleanup evidence.
+handling could not recover that discarded response. The later
+[December 16 owned Share live effect pilot](H1_DOPPLER_SHARE_LIVE_EFFECT_2026-12-16.md)
+used a new reviewed one-share budget, retained a validated private link, and
+cryptographically verified the first returned ciphertext against its owned
+canary. That response declared the link expired but omitted refreshed CSRF, so
+the first effect route stopped before replay. A separately signed continuation
+sent one fresh homepage GET and one exact owned-link POST; the target returned
+an HTTP 400 page saying the link did not exist or had expired. Its durable
+public receipt records `replay_inconclusive`, because that response does not
+isolate a one-view denial from a CSRF or session issue. No repeated canary,
+bounty finding, report, or independent cleanup was established. A fresh
+reviewed share with two receive sessions prepared before the first read is
+the next unambiguous replay differential.
 
 The [Doppler dashboard account pilot](H1_DOPPLER_ACCOUNT_PILOT_2026-12-04.md)
 used three counted HackerOne-alias signup submissions, independently verified
@@ -442,8 +455,9 @@ sessions and completed a new admitted paired capture on `6336c30`. Its
 receipt recorded two HTTP observations per principal, zero derived-artifact
 candidates, zero canonical findings, and zero bounty-report items. The run
 resolved a restart account-source gap and an exact peer-page precondition.
-It did not test a live one-use effect or establish an accepted report; the
-first research bet above therefore remains open.
+The dashboard capture did not test a one-use effect or establish an accepted
+report. The separate Share pilot above later reached an owned first read and
+an inconclusive replay; the first research bet remains open.
 
 The [current-source background VAL acceptance](VAL_CURRENT_SOURCE_BACKGROUND_NATIVE_ACCEPTANCE_2026-12-05.md)
 passed the seven native zero-account, signup, email-code, S24, and S25 cases
