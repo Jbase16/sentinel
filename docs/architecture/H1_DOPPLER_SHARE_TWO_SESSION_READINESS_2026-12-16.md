@@ -103,6 +103,13 @@ and record any later exact-link access-unavailability observation separately.
 The target exposes no reviewed storage-deletion witness for an anonymous
 share, so `cleanup_verified` remains false even if an expired-link denial is
 observed. A repeated canary would require separate impact and reporting
-review; a denial or
-inconclusive result is an honest no-finding stop. No report is submitted by
-these routes.
+review; a denial or inconclusive result is an honest no-finding stop. No
+report is submitted by these routes.
+
+The prior v2 capture remains locally loadable for 36 hours after creation,
+approximately until December 18, 4:58 a.m. Pacific. Its first-response
+diagnostic has a 24-hour retention and will age out near the five-slot
+opening. Any later exact-link access observation for that prior share must
+bind to its completed creation receipt and retained capture, not require the
+expired raw response diagnostic. The existing receipt, response hash, and
+redacted live summary remain the historical first-read evidence.
