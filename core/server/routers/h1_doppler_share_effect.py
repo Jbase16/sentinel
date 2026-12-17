@@ -85,6 +85,7 @@ _REPLAY_REF = stable_hash("h1_doppler_share_replay", {
     "max_requests": 2,
 })
 _REPLAY_WORKFLOW = f"h1_doppler_share_replay_v1:{_REPLAY_REF}"
+_FIRST_EXHAUSTED = "This link has now expired."
 _ONE_VIEW_DENIAL = re.compile(
     r"(?:secret|share|link).{0,80}(?:expired|already viewed|view limit|views exhausted)"
     r"|(?:expired|already viewed|view limit|views exhausted).{0,80}(?:secret|share|link)",
@@ -120,6 +121,7 @@ _TWO_SESSION_REF = stable_hash("h1_doppler_share_two_session_effect", {
     "receive_js_sha256": "c3f18ecbe615c7e44f98e77bf2906204f60725384a1cf026e050cda53d554578",
     "request_order": ["GET A", "GET B", "POST A", "POST B"],
     "independent_clients_and_csrf": True,
+    "first_views_left": _FIRST_EXHAUSTED,
     "first_and_replay_decrypt_to_owned_canary": True,
     "max_requests": 4,
 })
@@ -1121,6 +1123,7 @@ async def doppler_share_two_session_profile(
         "maximum_application_requests": 4,
         "maximum_creates": 0,
         "independent_receive_sessions_required": True,
+        "first_read_exhaustion_signal_required": True,
         "cleanup_verified": False,
         "finding_authority": False,
         "promotion_authority": False,
@@ -1321,6 +1324,8 @@ async def run_doppler_share_two_session_effect(
                         or not _owned_canary(first_value, capture.payload)
                     ):
                         raise DopplerEffectDenied("doppler_two_session_first_canary_unconfirmed")
+                    if first_value.get("views_left") != _FIRST_EXHAUSTED:
+                        raise DopplerEffectDenied("doppler_two_session_first_exhaustion_unconfirmed")
                     replay_body = json.dumps({
                         "hashed_password": capture.payload.hashed_password,
                         "_csrf": csrf_b,

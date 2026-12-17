@@ -543,6 +543,8 @@ class _TwoSessionTarget:
             }
             if self.replay == "bad_first":
                 first["encrypted_secret"] = "invalid-ciphertext"
+            if self.replay == "unexpired_first":
+                first["views_left"] = 1
             return httpx.Response(200, json=first)
         assert len(self.post_bodies) == 2
         assert request.headers.get("cookie") == _COOKIE_B
@@ -1019,6 +1021,24 @@ def test_two_session_first_canary_failure_aborts_before_replay(monkeypatch, tmp_
     assert terminal["first_post_dispatched"] is True
     assert terminal["replay_post_dispatched"] is False
     assert terminal["private_first_response_ref"] is not None
+    assert terminal["private_replay_response_ref"] is None
+
+
+def test_two_session_nonexhausted_first_read_aborts_before_replay(monkeypatch, tmp_path):
+    setup = _setup_two_session(monkeypatch, tmp_path, replay="unexpired_first")
+    with pytest.raises(HTTPException) as denied:
+        _run_two_session(setup)
+    assert denied.value.status_code == 409
+    assert denied.value.detail == "doppler_two_session_first_exhaustion_unconfirmed"
+    assert [request.method for request in setup.target.requests] == [
+        "GET", "GET", "POST",
+    ]
+    spent = setup.receipts.load(effect._two_session_fingerprint(setup.capture.capture_ref))
+    assert spent.state == "aborted"
+    terminal = spent.terminal_evidence
+    assert terminal["first_post_dispatched"] is True
+    assert terminal["private_first_response_ref"] is not None
+    assert terminal["replay_post_dispatched"] is False
     assert terminal["private_replay_response_ref"] is None
 
 
