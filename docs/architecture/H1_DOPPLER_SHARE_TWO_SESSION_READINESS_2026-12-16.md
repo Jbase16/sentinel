@@ -82,6 +82,12 @@ needs a dedicated backend with the existing
 root so it can load the v2 creation receipt. Keep that root free of concurrent
 Share diagnostic writers between the five-slot create preflight and four-slot
 effect preflight; the capacity checks do not reserve slots across stages.
+An actual `60eaafd` backend started on loopback port 8770 with that Share
+root returned authenticated `200 ready` health and HTTP 200 for both mounted
+v3 creation and two-session effect profiles. Direct checks against the same
+root returned `doppler_trial_prior_v2_share_wait` and
+`doppler_private_response_limit` for the required five slots. This local
+smoke sent no Doppler target request; the backend was stopped afterward.
 
 ## Next live gate
 
