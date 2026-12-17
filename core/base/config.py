@@ -22,7 +22,9 @@ import os
 import secrets
 import threading
 import logging
+from logging.handlers import RotatingFileHandler
 import re
+import stat
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 from dataclasses import dataclass, field
@@ -61,6 +63,23 @@ class _SensitiveQueryLoggingFilter(logging.Filter):
 
 
 _SENSITIVE_QUERY_LOGGING_FILTER = _SensitiveQueryLoggingFilter()
+
+
+class _PrivateRotatingFileHandler(RotatingFileHandler):
+    """Open both the current and rolled system log as a private regular file."""
+
+    def _open(self):
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NONBLOCK
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(self.baseFilename, flags, 0o600)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("system log is not a regular file")
+            os.fchmod(fd, 0o600)
+            return os.fdopen(fd, self.mode, encoding=self.encoding, errors=self.errors)
+        except BaseException:
+            os.close(fd)
+            raise
 
 
 def _env_path(var_name: str) -> Optional[Path]:
@@ -1362,15 +1381,38 @@ def setup_logging(config: Optional[SentinelConfig] = None) -> None:
 
     # If file logging is enabled, write system-wide logs to logs/system.log
     if cfg.log.file_enabled:
-        from logging.handlers import RotatingFileHandler
-
         # Create logs directory if it doesn't exist
         log_dir = cfg.storage.base_dir / cfg.log.log_dir
-        log_dir.mkdir(parents=True, exist_ok=True)
+        log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory_fd = os.open(
+            log_dir,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+        try:
+            os.fchmod(directory_fd, 0o700)
+        finally:
+            os.close(directory_fd)
 
         # System log for non-scan events (startup, shutdown, config errors)
         system_log_path = log_dir / cfg.log.system_log_name
-        file_handler = RotatingFileHandler(
+        # Existing rotations may predate private file modes. Tighten them
+        # before the handler can reuse or rename any of these files.
+        for index in range(1, cfg.log.backup_count + 1):
+            backup_path = log_dir / f"{cfg.log.system_log_name}.{index}"
+            try:
+                backup_fd = os.open(
+                    backup_path,
+                    os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0),
+                )
+            except FileNotFoundError:
+                continue
+            try:
+                if not stat.S_ISREG(os.fstat(backup_fd).st_mode):
+                    raise OSError("system log backup is not a regular file")
+                os.fchmod(backup_fd, 0o600)
+            finally:
+                os.close(backup_fd)
+        file_handler = _PrivateRotatingFileHandler(
             system_log_path,
             maxBytes=cfg.log.max_file_size_mb * 1024 * 1024,  # Convert MB to bytes
             backupCount=cfg.log.backup_count,  # How many old files to keep
@@ -1390,6 +1432,16 @@ def setup_logging(config: Optional[SentinelConfig] = None) -> None:
     # per-scan handler attached after this function returns.
     uvicorn_access_logger = logging.getLogger("uvicorn.access")
     uvicorn_access_logger.addFilter(_SENSITIVE_QUERY_LOGGING_FILTER)
+
+    # Third-party HTTP logs can include full private-link paths, cookies, or
+    # traceback text. Sentinel's own bounded receipts retain request evidence.
+    # Keep these library records out of console, file, and later root handlers.
+    for name in ("httpx", "httpcore"):
+        transport_logger = logging.getLogger(name)
+        transport_logger.setLevel(logging.CRITICAL + 1)
+        transport_logger.propagate = False
+        if not any(isinstance(handler, logging.NullHandler) for handler in transport_logger.handlers):
+            transport_logger.addHandler(logging.NullHandler())
 
 
 # ============================================================================
