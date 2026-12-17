@@ -4275,6 +4275,8 @@ def redacted_terminal_evidence(
         return redacted_h1_doppler_share_trial_create_terminal_evidence(value)
     if value.get("kind") == "h1_doppler_share_trial_receive_page_terminal":
         return redacted_h1_doppler_share_trial_receive_page_terminal_evidence(value)
+    if value.get("kind") == "h1_doppler_share_effect_terminal":
+        return redacted_h1_doppler_share_effect_terminal_evidence(value)
     return redacted_graph_bound_prerequisite_denial_evidence(value)
 
 
@@ -5438,6 +5440,118 @@ def redacted_h1_doppler_share_trial_receive_page_terminal_evidence(
     return dict(value)
 
 
+def redacted_h1_doppler_share_effect_outcome(
+    value: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Retain one owned first read and replay classification without secret data."""
+
+    fields = {
+        "kind", "schema_version", "status", "target_ref", "reviewed_effect_ref",
+        "source_capture_ref", "source_page_ref", "h1_review_ref",
+        "page_contract_ref", "private_live_page_ref",
+        "private_first_response_ref", "private_replay_response_ref",
+        "application_request_count", "first_owned_canary_verified",
+        "replay_owned_canary_verified", "replay_denial_observed",
+        "cleanup_verified", "orphaned_owned_state_possible",
+        "finding_authority", "promotion_authority",
+    }
+    refs = {
+        "target_ref": "h1_doppler_share_target",
+        "reviewed_effect_ref": "h1_doppler_share_effect",
+        "source_capture_ref": "h1_doppler_share_capture",
+        "source_page_ref": "h1_doppler_share_diagnostic",
+        "h1_review_ref": "h1_active_review_sha256",
+        "page_contract_ref": "h1_doppler_receive_page",
+        "private_live_page_ref": "h1_doppler_share_diagnostic",
+        "private_first_response_ref": "h1_doppler_share_diagnostic",
+        "private_replay_response_ref": "h1_doppler_share_diagnostic",
+    }
+    status_flags = {
+        "replay_effect_observed": (True, False),
+        "replay_denied_observed": (False, True),
+        "replay_inconclusive": (False, False),
+    }
+    if (
+        not isinstance(value, Mapping) or set(value) != fields
+        or value["kind"] != "h1_doppler_share_effect"
+        or type(value["schema_version"]) is not int or value["schema_version"] != 1
+        or type(value["status"]) is not str
+        or value["status"] not in status_flags
+        or any(not _h1_share_trial_ref(value[key], prefix) for key, prefix in refs.items())
+        or type(value["application_request_count"]) is not int
+        or value["application_request_count"] != 3
+        or value["first_owned_canary_verified"] is not True
+        or type(value["replay_owned_canary_verified"]) is not bool
+        or type(value["replay_denial_observed"]) is not bool
+        or (
+            value["replay_owned_canary_verified"], value["replay_denial_observed"]
+        ) != status_flags[value["status"]]
+        or value["cleanup_verified"] is not False
+        or value["orphaned_owned_state_possible"] is not True
+        or value["finding_authority"] is not False
+        or value["promotion_authority"] is not False
+    ):
+        raise ReceiptStoreError("Doppler Share effect outcome is invalid")
+    return dict(value)
+
+
+def redacted_h1_doppler_share_effect_terminal_evidence(
+    value: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Record uncertain target dispatch and private response custody by stage."""
+
+    fields = {
+        "kind", "schema_version", "target_ref", "reviewed_effect_ref",
+        "source_capture_ref", "source_page_ref", "h1_review_ref",
+        "get_dispatched", "first_post_dispatched", "replay_post_dispatched",
+        "private_live_page_ref", "private_first_response_ref",
+        "private_replay_response_ref", "orphaned_owned_state_possible",
+        "finding_authority", "promotion_authority",
+    }
+    refs = {
+        "target_ref": "h1_doppler_share_target",
+        "reviewed_effect_ref": "h1_doppler_share_effect",
+        "source_capture_ref": "h1_doppler_share_capture",
+        "source_page_ref": "h1_doppler_share_diagnostic",
+        "h1_review_ref": "h1_active_review_sha256",
+    }
+    stages = (
+        ("get_dispatched", "private_live_page_ref"),
+        ("first_post_dispatched", "private_first_response_ref"),
+        ("replay_post_dispatched", "private_replay_response_ref"),
+    )
+    if (
+        not isinstance(value, Mapping) or set(value) != fields
+        or value["kind"] != "h1_doppler_share_effect_terminal"
+        or type(value["schema_version"]) is not int or value["schema_version"] != 1
+        or any(not _h1_share_trial_ref(value[key], prefix) for key, prefix in refs.items())
+        or any(type(value[dispatched]) is not bool for dispatched, _ in stages)
+        or any(
+            value[private_ref] is not None
+            and not _h1_share_trial_ref(
+                value[private_ref], "h1_doppler_share_diagnostic",
+            )
+            for _, private_ref in stages
+        )
+        or any(
+            value[private_ref] is not None and not value[dispatched]
+            for dispatched, private_ref in stages
+        )
+        or (value["first_post_dispatched"] and not value["get_dispatched"])
+        or (value["replay_post_dispatched"] and not value["first_post_dispatched"])
+        or (value["first_post_dispatched"] and value["private_live_page_ref"] is None)
+        or (
+            value["replay_post_dispatched"]
+            and value["private_first_response_ref"] is None
+        )
+        or value["orphaned_owned_state_possible"] is not True
+        or value["finding_authority"] is not False
+        or value["promotion_authority"] is not False
+    ):
+        raise ReceiptStoreError("Doppler Share effect terminal evidence is invalid")
+    return dict(value)
+
+
 def redacted_derived_artifact_one_use_cleanup_terminal_evidence(
     value: Mapping[str, Any],
 ) -> Dict[str, Any]:
@@ -5723,6 +5837,8 @@ def _redacted_outcome_without_native(
         return redacted_h1_doppler_share_trial_create_outcome(response)
     if response.get("kind") == "h1_doppler_share_trial_receive_page":
         return redacted_h1_doppler_share_trial_receive_page_outcome(response)
+    if response.get("kind") == "h1_doppler_share_effect":
+        return redacted_h1_doppler_share_effect_outcome(response)
     if response.get("kind") == "graph_bound_prerequisite_execution":
         return redacted_graph_bound_prerequisite_execution_outcome(response)
     if response.get("kind") == "role_protected_effect_execution":

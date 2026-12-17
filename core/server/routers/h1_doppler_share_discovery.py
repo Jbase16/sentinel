@@ -328,7 +328,10 @@ async def _bounded_request(
     body: bytes | None = None,
     on_dispatch: Any = None,
     pacer_slot_reserved: bool = False,
+    post_referer: str = HOME,
 ) -> tuple[int, bytes, dict[str, str]]:
+    if post_referer not in {HOME, url}:
+        raise DopplerDiscoveryDenied("doppler_post_referer_unreviewed")
     key = endpoint_key(url)
     reservation_id, _ = budget.try_reserve([(action_class, key)])
     if reservation_id is None:
@@ -346,7 +349,7 @@ async def _bounded_request(
             headers.update({
                 "Content-Type": "application/json; charset=utf-8",
                 "Origin": ORIGIN,
-                "Referer": HOME,
+                "Referer": post_referer,
             })
         request = client.build_request(method, url, content=body, headers=headers)
         dispatched = True

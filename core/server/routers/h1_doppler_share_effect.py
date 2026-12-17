@@ -1,0 +1,598 @@
+"""One owned Doppler Share first read and replay under a separate live receipt.
+
+The only target content eligible for an effect is the privately captured
+synthetic canary. The link, passphrase, CSRF values, and response bodies remain
+in private custody. This route never grants finding or promotion authority.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import re
+from dataclasses import dataclass
+from html.parser import HTMLParser
+from typing import Any, Mapping
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, ConfigDict, Field
+
+from core.behavior.doppler_share_crypto import (
+    DopplerShareCryptoDenied,
+    DopplerSharePayload,
+    PrivateShareLink,
+)
+from core.behavior.doppler_share_private_store import (
+    DopplerPrivateResponseStore,
+    DopplerPrivateShareStore,
+    DopplerPrivateStoreError,
+)
+from core.behavior.normalize import stable_hash
+from core.behavior.receipts import (
+    BehavioralReceiptStore,
+    ReceiptStoreError,
+    redacted_receipt_context,
+    request_fingerprint,
+)
+from core.bounty.h1_active_admission import (
+    H1ActiveAdmissionError,
+    fetch_h1_active_snapshot,
+)
+from core.bounty.h1_client import HackerOneClient
+from core.bounty.h1_request_pacing import H1RequestPacer
+from core.foundry.authorization import AuthorizationDenied, get_envelope
+from core.net.http_factory import create_async_client
+from core.safety.action_classifier import PRIVILEGE_MUTATION
+from core.safety.proof_budget import ProofBudget
+from core.server.routers import h1_doppler_share_discovery as discovery
+from core.server.routers import h1_doppler_share_trial as trial
+from core.server.routers.auth import verify_sensitive_token
+
+
+router = APIRouter(tags=["foundry"])
+ORIGIN = trial.ORIGIN
+_RECEIVE_JS = (
+    "/js/min/c3f18ecbe615c7e44f98e77bf2906204f60725384a1cf026e050cda53d554578/receive.js"
+)
+_JQUERY = "/ext/jquery/dist/jquery.min.js?v=2c872dbe60f4ba70fb85356113d8b35e"
+_REQUIRED_SCRIPTS = {
+    _JQUERY, discovery._GLOBAL, _RECEIVE_JS,
+    discovery._TOOLTIP, discovery._CRYPTO, discovery._ANALYTICS,
+}
+_EFFECT_REF = stable_hash("h1_doppler_share_effect", {
+    "schema_version": 1,
+    "source_trial_ref": trial._PROFILE_REF,
+    "receive_js_sha256": "c3f18ecbe615c7e44f98e77bf2906204f60725384a1cf026e050cda53d554578",
+    "global_js_sha256": "90754869c1e498e371aa83b9e21dce5aa177f4f38dde8b8a6d529fc25510c31c",
+    "receive": "same-client exact-link GET, first POST, replay POST",
+    "request_fields": ["hashed_password", "_csrf"],
+    "max_requests": 3,
+    "first_and_replay_decrypt_to_owned_canary": True,
+})
+_WORKFLOW = f"h1_doppler_share_effect_v1:{_EFFECT_REF}"
+_TARGET_REF = trial._TARGET_REF
+_MAX_RESPONSE_BYTES = 16 * 1024
+_SHARE_PATH = re.compile(r"/s/[a-z0-9]{40}\Z")
+_ONE_VIEW_DENIAL = re.compile(
+    r"(?:secret|share|link).{0,80}(?:expired|already viewed|view limit|views exhausted)"
+    r"|(?:expired|already viewed|view limit|views exhausted).{0,80}(?:secret|share|link)",
+    re.IGNORECASE,
+)
+
+
+class DopplerEffectDenied(ValueError):
+    """The exact owned replay contract cannot be satisfied."""
+
+
+class EffectRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    envelope_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    reviewed_effect_ref: str = Field(pattern=r"^h1_doppler_share_effect:[0-9a-f]{64}$")
+    private_capture_ref: str = Field(pattern=r"^h1_doppler_share_capture:[0-9a-f]{64}$")
+    private_page_ref: str = Field(pattern=r"^h1_doppler_share_diagnostic:[0-9a-f]{64}$")
+
+
+@dataclass
+class _DispatchState:
+    get_dispatched: bool = False
+    first_post_dispatched: bool = False
+    replay_post_dispatched: bool = False
+    private_live_page_ref: str | None = None
+    private_first_response_ref: str | None = None
+    private_replay_response_ref: str | None = None
+
+
+class _ReceivePage(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.body_attrs: list[dict[str, str | None]] = []
+        self.form_attrs: list[dict[str, str | None]] = []
+        self.in_form = False
+        self.controls: list[tuple[str, dict[str, str | None]]] = []
+        self.script_srcs: list[str] = []
+        self.inline_scripts: list[str] = []
+        self.in_inline_script = False
+        self.script_parts: list[str] = []
+        self.duplicate_attribute = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = dict(attrs)
+        if len(values) != len(attrs):
+            self.duplicate_attribute = True
+        if tag == "body":
+            self.body_attrs.append(values)
+        elif tag == "form":
+            self.form_attrs.append(values)
+            self.in_form = True
+        elif tag in {"input", "button", "textarea", "select"} and self.in_form:
+            self.controls.append((tag, values))
+        elif tag == "script":
+            src = values.get("src")
+            if src is not None:
+                self.script_srcs.append(src)
+            else:
+                self.in_inline_script = True
+                self.script_parts = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "form":
+            self.in_form = False
+        elif tag == "script" and self.in_inline_script:
+            self.inline_scripts.append("".join(self.script_parts))
+            self.in_inline_script = False
+            self.script_parts = []
+
+    def handle_data(self, data: str) -> None:
+        if self.in_inline_script:
+            self.script_parts.append(data)
+
+
+def _parse_receive_page(body: bytes, link: PrivateShareLink) -> tuple[str, str]:
+    if _SHARE_PATH.fullmatch(link.path) is None:
+        raise DopplerEffectDenied("doppler_effect_link_path_unreviewed")
+    try:
+        markup = body.decode("utf-8", errors="strict")
+        consent = discovery._SharePage()
+        consent.feed(markup)
+        consent.close()
+        page = _ReceivePage()
+        page.feed(markup)
+        page.close()
+    except (UnicodeError, ValueError) as exc:
+        raise DopplerEffectDenied("doppler_effect_receive_page_ambiguous") from exc
+    if consent.consent_or_challenge:
+        raise DopplerEffectDenied("doppler_effect_consent_or_challenge_changed")
+    if (
+        page.duplicate_attribute or page.in_form or page.in_inline_script
+        or page.body_attrs != [{"class": "share_receive"}]
+        or page.form_attrs != [{
+            "method": "POST", "action": link.path,
+            "class": "ignore", "data-callback-async": "callback",
+        }]
+        or page.controls != [
+            ("input", {
+                "type": "password", "class": "password", "placeholder": "Password",
+                "autocomplete": "none", "required": None,
+            }),
+            ("input", {"type": "hidden", "name": "hashed_password"}),
+            ("button", {
+                "class": "button", "type": "submit", "data-waiting": "Decrypting",
+            }),
+        ]
+        or len(page.script_srcs) != len(_REQUIRED_SCRIPTS)
+        or set(page.script_srcs) != _REQUIRED_SCRIPTS
+        or len(page.inline_scripts) != 1
+    ):
+        raise DopplerEffectDenied("doppler_effect_receive_page_profile_changed")
+    try:
+        csrf = discovery._csrf_from_inline(page.inline_scripts[0])
+    except discovery.DopplerDiscoveryDenied as exc:
+        raise DopplerEffectDenied("doppler_effect_receive_page_profile_changed") from exc
+    page_ref = stable_hash("h1_doppler_receive_page", {
+        "schema_version": 1,
+        "body_class": "share_receive",
+        "form": "POST exact private link; hashed_password + _csrf",
+        "scripts": sorted(page.script_srcs),
+        "csrf_shape": "one_inline_json_string",
+    })
+    return csrf, page_ref
+
+
+def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise DopplerEffectDenied("doppler_effect_duplicate_json_key")
+        result[key] = value
+    return result
+
+
+def _response_json(body: bytes) -> dict[str, Any]:
+    try:
+        value = json.loads(body.decode("utf-8", errors="strict"), object_pairs_hook=_unique_pairs)
+    except (UnicodeError, ValueError, RecursionError) as exc:
+        raise DopplerEffectDenied("doppler_effect_response_ambiguous") from exc
+    if (
+        type(value) is not dict or not 1 <= len(value) <= 32
+        or any(type(key) is not str or not 1 <= len(key) <= 64 for key in value)
+    ):
+        raise DopplerEffectDenied("doppler_effect_response_ambiguous")
+    return value
+
+
+def _csrf(value: Any) -> str:
+    if (
+        type(value) is not str or not 1 <= len(value) <= 512
+        or any(ord(character) < 33 or ord(character) > 126 for character in value)
+    ):
+        raise DopplerEffectDenied("doppler_effect_csrf_invalid")
+    return value
+
+
+def _owned_canary(value: Mapping[str, Any], payload: DopplerSharePayload) -> bool:
+    if "next" in value or type(value.get("encrypted_secret")) is not str:
+        return False
+    rounds = value.get("encryption_salt_rounds")
+    if rounds == "1000000":
+        rounds = 1_000_000
+    try:
+        DopplerSharePayload(
+            canary=payload.canary,
+            passphrase=payload.passphrase,
+            encrypted_secret=value["encrypted_secret"],
+            hashed_password=payload.hashed_password,
+            encryption_kdf=value.get("encryption_kdf"),
+            encryption_salt_rounds=rounds,
+        )
+    except (DopplerShareCryptoDenied, TypeError, ValueError):
+        return False
+    return True
+
+
+def _replay_denial(value: Mapping[str, Any], status: int) -> bool:
+    messages = value.get("messages")
+    try:
+        _csrf(value.get("csrf"))
+    except DopplerEffectDenied:
+        return False
+    return bool(
+        status in {403, 404, 410}
+        and "encrypted_secret" not in value
+        and "next" not in value
+        and type(messages) is list and 1 <= len(messages) <= 8
+        and all(type(item) is str and 1 <= len(item) <= 512 for item in messages)
+        and all(
+            re.search(r"csrf|session|captcha|rate limit", item, re.IGNORECASE) is None
+            for item in messages
+        )
+        and any(
+            _ONE_VIEW_DENIAL.search(item) is not None
+            for item in messages
+        )
+    )
+
+
+def _fingerprint(capture_ref: str) -> str:
+    return request_fingerprint({
+        "schema_version": 1,
+        "kind": "h1_doppler_share_effect",
+        "reviewed_effect_ref": _EFFECT_REF,
+        "source_capture_ref": capture_ref,
+    })
+
+
+def _terminal(state: _DispatchState, req: EffectRunRequest, review_ref: str) -> dict[str, Any]:
+    return {
+        "kind": "h1_doppler_share_effect_terminal",
+        "schema_version": 1,
+        "target_ref": _TARGET_REF,
+        "reviewed_effect_ref": _EFFECT_REF,
+        "source_capture_ref": req.private_capture_ref,
+        "source_page_ref": req.private_page_ref,
+        "h1_review_ref": review_ref,
+        "get_dispatched": state.get_dispatched,
+        "first_post_dispatched": state.first_post_dispatched,
+        "replay_post_dispatched": state.replay_post_dispatched,
+        "private_live_page_ref": state.private_live_page_ref,
+        "private_first_response_ref": state.private_first_response_ref,
+        "private_replay_response_ref": state.private_replay_response_ref,
+        "orphaned_owned_state_possible": True,
+        "finding_authority": False,
+        "promotion_authority": False,
+    }
+
+
+@router.get("/h1-doppler-share-effect/profile")
+async def doppler_share_effect_profile(
+    _: bool = Depends(verify_sensitive_token),
+) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "target_origin": ORIGIN,
+        "reviewed_effect_ref": _EFFECT_REF,
+        "source_trial_ref": trial._PROFILE_REF,
+        "workflow": _WORKFLOW,
+        "maximum_application_requests": 3,
+        "same_client_get_and_posts": True,
+        "first_and_replay_owned_canary_required": True,
+        "cleanup_verified": False,
+        "finding_authority": False,
+        "promotion_authority": False,
+    }
+
+
+@router.post("/h1-doppler-share-effect/run")
+async def run_doppler_share_effect(
+    req: EffectRunRequest,
+    _: bool = Depends(verify_sensitive_token),
+) -> dict[str, Any]:
+    if req.reviewed_effect_ref != _EFFECT_REF:
+        raise HTTPException(status_code=409, detail="doppler_effect_profile_changed")
+    try:
+        h1_client = HackerOneClient()
+        envelope = trial._envelope(
+            req.envelope_id, _WORKFLOW, h1_client.credential_username(),
+        )
+        receipts = BehavioralReceiptStore()
+        receipts.preflight()
+        created = receipts.load(trial._CREATE_FINGERPRINT)
+        received = receipts.load(trial._receive_fingerprint(req.private_capture_ref))
+        if (
+            created is None or created.state != "completed"
+            or not isinstance(created.outcome, Mapping)
+            or created.outcome.get("kind") != "h1_doppler_share_trial_create"
+            or created.outcome.get("reviewed_trial_ref") != trial._PROFILE_REF
+            or created.outcome.get("private_capture_ref") != req.private_capture_ref
+            or received is None or received.state != "completed"
+            or not isinstance(received.outcome, Mapping)
+            or received.outcome.get("kind") != "h1_doppler_share_trial_receive_page"
+            or received.outcome.get("reviewed_trial_ref") != trial._PROFILE_REF
+            or received.outcome.get("source_capture_ref") != req.private_capture_ref
+            or received.outcome.get("private_page_ref") != req.private_page_ref
+            or received.outcome.get("h1_review_ref") != created.outcome.get("h1_review_ref")
+        ):
+            raise DopplerEffectDenied("doppler_effect_source_proof_unavailable")
+        private_store = DopplerPrivateShareStore()
+        capture = private_store.load(req.private_capture_ref)
+        response_store = DopplerPrivateResponseStore()
+        response_store.preflight()
+        source_page = response_store.load_response(req.private_page_ref)
+        if (
+            capture.receipt_id != created.receipt_id
+            or created.context.envelope_ref != stable_hash(
+                "behavioral_receipt_envelope", capture.envelope_id,
+            )
+            or capture.reviewed_form_ref != discovery._FORM_REF
+            or capture.h1_review_ref != created.outcome.get("h1_review_ref")
+            or source_page.receipt_id != received.receipt_id
+            or received.context.envelope_ref != stable_hash(
+                "behavioral_receipt_envelope", source_page.envelope_id,
+            )
+            or source_page.reviewed_form_ref != discovery._FORM_REF
+            or source_page.h1_review_ref != received.outcome.get("h1_review_ref")
+            or source_page.status != 200
+            or "text/html" not in source_page.headers.get("content-type", "").lower()
+            or hashlib.sha256(source_page.body).hexdigest() != received.outcome.get("page_body_sha256")
+        ):
+            raise DopplerEffectDenied("doppler_effect_private_source_changed")
+        source_envelope = get_envelope(capture.envelope_id)
+        page_envelope = get_envelope(source_page.envelope_id)
+        if (
+            source_envelope is None or not source_envelope.signature_is_valid()
+            or source_envelope.target_handle != "doppler"
+            or source_envelope.authorized_origins != [ORIGIN]
+            or source_envelope.researcher_identity != envelope.researcher_identity
+            or not source_envelope.permits_workflow(trial._CREATE_WORKFLOW)
+            or page_envelope is None or not page_envelope.signature_is_valid()
+            or page_envelope.target_handle != "doppler"
+            or page_envelope.authorized_origins != [ORIGIN]
+            or page_envelope.researcher_identity != envelope.researcher_identity
+            or not page_envelope.permits_workflow(trial._RECEIVE_WORKFLOW)
+        ):
+            raise DopplerEffectDenied("doppler_effect_researcher_binding_changed")
+        _, source_page_ref = _parse_receive_page(source_page.body, capture.link)
+        url = capture.link.request_url
+        snapshot = await asyncio.to_thread(
+            fetch_h1_active_snapshot, h1_client,
+            handle="doppler", target_url=url,
+        )
+        admission = snapshot.admit(envelope)
+        review_ref = snapshot.required_basis_marker
+        if (
+            snapshot.target_origin != ORIGIN or not admission.allows(url)
+            or review_ref != created.outcome.get("h1_review_ref")
+        ):
+            raise DopplerEffectDenied("doppler_effect_h1_scope_denied")
+        fingerprint = _fingerprint(req.private_capture_ref)
+        reservation = receipts.reserve(
+            fingerprint,
+            context=redacted_receipt_context(
+                target_origin=ORIGIN, envelope_id=envelope.envelope_id,
+                source_persona_id="anonymous", peer_persona_id="anonymous",
+            ),
+        )
+        if not reservation.created or reservation.reservation_token is None:
+            raise DopplerEffectDenied("doppler_effect_receipt_spent")
+        state = _DispatchState()
+        try:
+            budget = ProofBudget(
+                max_total_requests=3, max_requests_per_endpoint=3,
+                max_cross_object_reads=0, max_privilege_mutations=3,
+                max_creates=0, allow_delete=False,
+                allow_real_user_data_access=False,
+            )
+            pacer = H1RequestPacer(minimum_interval_seconds=1.0)
+
+            async def checked_request(
+                client: httpx.AsyncClient, *, method: str,
+                body: bytes | None = None, on_dispatch: Any = None,
+            ) -> tuple[int, bytes, dict[str, str]]:
+                await pacer.before_request()
+                current = await asyncio.to_thread(
+                    fetch_h1_active_snapshot, h1_client,
+                    handle="doppler", target_url=url,
+                )
+                refreshed = current.admit(
+                    envelope, expected_review_digest=snapshot.review_digest,
+                )
+                if (
+                    current.target_origin != ORIGIN
+                    or current.required_basis_marker != review_ref
+                    or not refreshed.allows(url)
+                ):
+                    raise DopplerEffectDenied("doppler_effect_h1_review_changed")
+
+                def allowed(target: str) -> bool:
+                    return bool(
+                        target == url and admission.allows(target)
+                        and refreshed.allows(target)
+                        and envelope.is_approved()
+                        and envelope.authorized_origins == [ORIGIN]
+                        and envelope.permits_workflow(_WORKFLOW)
+                    )
+
+                return await discovery._bounded_request(
+                    client, method=method, url=url, authorize=allowed,
+                    limit=_MAX_RESPONSE_BYTES, pacer=pacer, budget=budget,
+                    action_class=PRIVILEGE_MUTATION, body=body,
+                    on_dispatch=on_dispatch, pacer_slot_reserved=True,
+                    post_referer=url,
+                )
+
+            async with create_async_client(
+                verify=True, trust_env=False, timeout=httpx.Timeout(20.0),
+            ) as client:
+                page_status, page_body, page_headers = await checked_request(
+                    client, method="GET",
+                    on_dispatch=lambda: setattr(state, "get_dispatched", True),
+                )
+                live_page = response_store.save_response(
+                    receipt_id=reservation.receipt.receipt_id,
+                    envelope_id=envelope.envelope_id,
+                    reviewed_form_ref=discovery._FORM_REF,
+                    h1_review_ref=review_ref, status=page_status,
+                    headers=page_headers, body=page_body,
+                )
+                state.private_live_page_ref = live_page.diagnostic_ref
+                if (
+                    page_status != 200
+                    or "text/html" not in page_headers.get("content-type", "").lower()
+                ):
+                    raise DopplerEffectDenied("doppler_effect_live_page_unconfirmed")
+                csrf, live_page_ref = _parse_receive_page(page_body, capture.link)
+                if live_page_ref != source_page_ref:
+                    raise DopplerEffectDenied("doppler_effect_page_contract_changed")
+                first_body = json.dumps({
+                    "hashed_password": capture.payload.hashed_password,
+                    "_csrf": csrf,
+                }, separators=(",", ":")).encode("utf-8")
+                first_status, first_bytes, first_headers = await checked_request(
+                    client, method="POST", body=first_body,
+                    on_dispatch=lambda: setattr(state, "first_post_dispatched", True),
+                )
+                first_response = response_store.save_response(
+                    receipt_id=reservation.receipt.receipt_id,
+                    envelope_id=envelope.envelope_id,
+                    reviewed_form_ref=discovery._FORM_REF,
+                    h1_review_ref=review_ref, status=first_status,
+                    headers=first_headers, body=first_bytes,
+                )
+                state.private_first_response_ref = first_response.diagnostic_ref
+                if (
+                    first_status != 200
+                    or not discovery._json_response_media_type(first_headers)
+                ):
+                    raise DopplerEffectDenied("doppler_effect_first_read_unconfirmed")
+                first_value = _response_json(first_bytes)
+                if not _owned_canary(first_value, capture.payload):
+                    raise DopplerEffectDenied("doppler_effect_first_canary_unconfirmed")
+                rotated_csrf = _csrf(first_value.get("csrf"))
+                replay_body = json.dumps({
+                    "hashed_password": capture.payload.hashed_password,
+                    "_csrf": rotated_csrf,
+                }, separators=(",", ":")).encode("utf-8")
+                replay_status, replay_bytes, replay_headers = await checked_request(
+                    client, method="POST", body=replay_body,
+                    on_dispatch=lambda: setattr(state, "replay_post_dispatched", True),
+                )
+                replay_response = response_store.save_response(
+                    receipt_id=reservation.receipt.receipt_id,
+                    envelope_id=envelope.envelope_id,
+                    reviewed_form_ref=discovery._FORM_REF,
+                    h1_review_ref=review_ref, status=replay_status,
+                    headers=replay_headers, body=replay_bytes,
+                )
+                state.private_replay_response_ref = replay_response.diagnostic_ref
+                replay_owned = False
+                replay_denied = False
+                if discovery._json_response_media_type(replay_headers):
+                    try:
+                        replay_value = _response_json(replay_bytes)
+                    except DopplerEffectDenied:
+                        replay_value = {}
+                    replay_owned = bool(
+                        replay_status == 200
+                        and _owned_canary(replay_value, capture.payload)
+                    )
+                    replay_denied = _replay_denial(replay_value, replay_status)
+                status = (
+                    "replay_effect_observed" if replay_owned
+                    else "replay_denied_observed" if replay_denied
+                    else "replay_inconclusive"
+                )
+                outcome = {
+                    "kind": "h1_doppler_share_effect",
+                    "schema_version": 1,
+                    "status": status,
+                    "target_ref": _TARGET_REF,
+                    "reviewed_effect_ref": _EFFECT_REF,
+                    "source_capture_ref": req.private_capture_ref,
+                    "source_page_ref": req.private_page_ref,
+                    "h1_review_ref": review_ref,
+                    "page_contract_ref": live_page_ref,
+                    "private_live_page_ref": live_page.diagnostic_ref,
+                    "private_first_response_ref": first_response.diagnostic_ref,
+                    "private_replay_response_ref": replay_response.diagnostic_ref,
+                    "application_request_count": 3,
+                    "first_owned_canary_verified": True,
+                    "replay_owned_canary_verified": replay_owned,
+                    "replay_denial_observed": replay_denied,
+                    "cleanup_verified": False,
+                    "orphaned_owned_state_possible": True,
+                    "finding_authority": False,
+                    "promotion_authority": False,
+                }
+            completed = receipts.complete(
+                fingerprint, reservation_token=reservation.reservation_token,
+                outcome=outcome,
+            )
+        except BaseException:
+            try:
+                receipts.abort(
+                    fingerprint,
+                    reservation_token=reservation.reservation_token,
+                    reason="h1_doppler_share_effect_incomplete",
+                    terminal_evidence=_terminal(state, req, review_ref),
+                )
+            except ReceiptStoreError:
+                pass
+            raise
+        if completed.outcome is None:
+            raise DopplerEffectDenied("doppler_effect_receipt_unavailable")
+        return {"receipt_id": completed.receipt_id, **completed.outcome}
+    except (
+        AuthorizationDenied, DopplerEffectDenied,
+        discovery.DopplerDiscoveryDenied, DopplerShareCryptoDenied,
+        DopplerPrivateStoreError, H1ActiveAdmissionError,
+        ReceiptStoreError, ValueError,
+    ) as exc:
+        detail = str(exc) if isinstance(exc, DopplerEffectDenied) else "doppler_effect_denied"
+        raise HTTPException(status_code=409, detail=detail) from exc
+
+
+__all__ = [
+    "router", "EffectRunRequest", "run_doppler_share_effect",
+]

@@ -384,7 +384,7 @@ async def health():
 
 
 # Import routers AFTER v1_router exists
-from core.server.routers import scans, ai, system, realtime, cortex, ghost, forge, verify, foundry, driver, derived_artifact, derived_artifact_one_use, val_derived_exemplar, val_derived_one_use_exemplar, h1_one_use_exemplar, h1_derived_exemplar, h1_derived_guided_capture, h1_owned_cleanup, h1_category_review, h1_signup_verification, h1_signup_acquisition, h1_provisioned_login, h1_signup_entry, h1_signup_readiness, h1_pending_signup_resume, h1_staged_submit_resume, h1_verified_signup_resume, h1_verified_identity_recheck, h1_signup_identity_shape, h1_doppler_workspace_setup, h1_doppler_workspace_cleanup, h1_doppler_owned_session_recovery, anonymous_one_use, h1_doppler_share_discovery, h1_doppler_share_trial  # noqa: E402
+from core.server.routers import scans, ai, system, realtime, cortex, ghost, forge, verify, foundry, driver, derived_artifact, derived_artifact_one_use, val_derived_exemplar, val_derived_one_use_exemplar, h1_one_use_exemplar, h1_derived_exemplar, h1_derived_guided_capture, h1_owned_cleanup, h1_category_review, h1_signup_verification, h1_signup_acquisition, h1_provisioned_login, h1_signup_entry, h1_signup_readiness, h1_pending_signup_resume, h1_staged_submit_resume, h1_verified_signup_resume, h1_verified_identity_recheck, h1_signup_identity_shape, h1_doppler_workspace_setup, h1_doppler_workspace_cleanup, h1_doppler_owned_session_recovery, anonymous_one_use, h1_doppler_share_discovery, h1_doppler_share_trial, h1_doppler_share_effect  # noqa: E402
 
 v1_router.include_router(scans.router)
 v1_router.include_router(ai.router)
@@ -417,6 +417,7 @@ v1_router.include_router(h1_doppler_owned_session_recovery.router, prefix="/foun
 v1_router.include_router(anonymous_one_use.router, prefix="/foundry")
 v1_router.include_router(h1_doppler_share_discovery.router, prefix="/foundry")
 v1_router.include_router(h1_doppler_share_trial.router, prefix="/foundry")
+v1_router.include_router(h1_doppler_share_effect.router, prefix="/foundry")
 v1_router.include_router(driver.router, prefix="/driver")
 v1_router.include_router(forge.router)
 
