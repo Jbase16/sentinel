@@ -44,7 +44,7 @@ from core.bounty.h1_client import HackerOneClient
 from core.bounty.h1_request_pacing import H1RequestPacer
 from core.foundry.authorization import AuthorizationDenied, get_envelope
 from core.net.http_factory import create_async_client
-from core.safety.action_classifier import PRIVILEGE_MUTATION
+from core.safety.action_classifier import PRIVILEGE_MUTATION, SAFE_READ
 from core.safety.proof_budget import ProofBudget
 from core.server.routers import h1_doppler_share_discovery as discovery
 from core.server.routers import h1_doppler_share_trial as trial
@@ -75,6 +75,16 @@ _WORKFLOW = f"h1_doppler_share_effect_v1:{_EFFECT_REF}"
 _TARGET_REF = trial._TARGET_REF
 _MAX_RESPONSE_BYTES = 16 * 1024
 _SHARE_PATH = re.compile(r"/s/[a-z0-9]{40}\Z")
+_REPLAY_REF = stable_hash("h1_doppler_share_replay", {
+    "schema_version": 1,
+    "source_effect_ref": _EFFECT_REF,
+    "source_state": "aborted after first owned canary read, before replay",
+    "source_views_left": "This link has now expired.",
+    "source_success_csrf": "absent",
+    "request": "fresh same-origin HOME GET, one exact owned-link POST",
+    "max_requests": 2,
+})
+_REPLAY_WORKFLOW = f"h1_doppler_share_replay_v1:{_REPLAY_REF}"
 _ONE_VIEW_DENIAL = re.compile(
     r"(?:secret|share|link).{0,80}(?:expired|already viewed|view limit|views exhausted)"
     r"|(?:expired|already viewed|view limit|views exhausted).{0,80}(?:secret|share|link)",
@@ -95,6 +105,15 @@ class EffectRunRequest(BaseModel):
     private_page_ref: str = Field(pattern=r"^h1_doppler_share_diagnostic:[0-9a-f]{64}$")
 
 
+class ReplayContinuationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    envelope_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    reviewed_replay_ref: str = Field(pattern=r"^h1_doppler_share_replay:[0-9a-f]{64}$")
+    private_capture_ref: str = Field(pattern=r"^h1_doppler_share_capture:[0-9a-f]{64}$")
+    private_first_response_ref: str = Field(pattern=r"^h1_doppler_share_diagnostic:[0-9a-f]{64}$")
+
+
 @dataclass
 class _DispatchState:
     get_dispatched: bool = False
@@ -102,6 +121,14 @@ class _DispatchState:
     replay_post_dispatched: bool = False
     private_live_page_ref: str | None = None
     private_first_response_ref: str | None = None
+    private_replay_response_ref: str | None = None
+
+
+@dataclass
+class _ReplayState:
+    home_get_dispatched: bool = False
+    replay_post_dispatched: bool = False
+    private_home_ref: str | None = None
     private_replay_response_ref: str | None = None
 
 
@@ -284,6 +311,15 @@ def _fingerprint(capture_ref: str) -> str:
     })
 
 
+def _replay_fingerprint(capture_ref: str) -> str:
+    return request_fingerprint({
+        "schema_version": 1,
+        "kind": "h1_doppler_share_replay_continuation",
+        "reviewed_replay_ref": _REPLAY_REF,
+        "source_capture_ref": capture_ref,
+    })
+
+
 def _terminal(state: _DispatchState, req: EffectRunRequest, review_ref: str) -> dict[str, Any]:
     return {
         "kind": "h1_doppler_share_effect_terminal",
@@ -298,6 +334,28 @@ def _terminal(state: _DispatchState, req: EffectRunRequest, review_ref: str) -> 
         "replay_post_dispatched": state.replay_post_dispatched,
         "private_live_page_ref": state.private_live_page_ref,
         "private_first_response_ref": state.private_first_response_ref,
+        "private_replay_response_ref": state.private_replay_response_ref,
+        "orphaned_owned_state_possible": True,
+        "finding_authority": False,
+        "promotion_authority": False,
+    }
+
+
+def _replay_terminal(
+    state: _ReplayState, req: ReplayContinuationRequest, review_ref: str,
+) -> dict[str, Any]:
+    return {
+        "kind": "h1_doppler_share_replay_continuation_terminal",
+        "schema_version": 1,
+        "target_ref": _TARGET_REF,
+        "reviewed_replay_ref": _REPLAY_REF,
+        "source_capture_ref": req.private_capture_ref,
+        "source_effect_ref": _EFFECT_REF,
+        "source_first_response_ref": req.private_first_response_ref,
+        "h1_review_ref": review_ref,
+        "home_get_dispatched": state.home_get_dispatched,
+        "replay_post_dispatched": state.replay_post_dispatched,
+        "private_home_ref": state.private_home_ref,
         "private_replay_response_ref": state.private_replay_response_ref,
         "orphaned_owned_state_possible": True,
         "finding_authority": False,
@@ -593,6 +651,309 @@ async def run_doppler_share_effect(
         raise HTTPException(status_code=409, detail=detail) from exc
 
 
+@router.get("/h1-doppler-share-effect/replay-continuation-profile")
+async def doppler_share_replay_continuation_profile(
+    _: bool = Depends(verify_sensitive_token),
+) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "target_origin": ORIGIN,
+        "reviewed_replay_ref": _REPLAY_REF,
+        "source_effect_ref": _EFFECT_REF,
+        "workflow": _REPLAY_WORKFLOW,
+        "maximum_application_requests": 2,
+        "maximum_replay_posts": 1,
+        "source_first_owned_canary_required": True,
+        "cleanup_verified": False,
+        "finding_authority": False,
+        "promotion_authority": False,
+    }
+
+
+@router.post("/h1-doppler-share-effect/replay-continuation")
+async def run_doppler_share_replay_continuation(
+    req: ReplayContinuationRequest,
+    _: bool = Depends(verify_sensitive_token),
+) -> dict[str, Any]:
+    if req.reviewed_replay_ref != _REPLAY_REF:
+        raise HTTPException(status_code=409, detail="doppler_replay_profile_changed")
+    try:
+        h1_client = HackerOneClient()
+        envelope = trial._envelope(
+            req.envelope_id, _REPLAY_WORKFLOW, h1_client.credential_username(),
+        )
+        receipts = BehavioralReceiptStore()
+        receipts.preflight()
+        created = receipts.load(trial._CREATE_FINGERPRINT)
+        received = receipts.load(trial._receive_fingerprint(req.private_capture_ref))
+        source = receipts.load(_fingerprint(req.private_capture_ref))
+        terminal = source.terminal_evidence if source is not None else None
+        if (
+            created is None or created.state != "completed"
+            or not isinstance(created.outcome, Mapping)
+            or created.outcome.get("kind") != "h1_doppler_share_trial_create"
+            or created.outcome.get("reviewed_trial_ref") != trial._PROFILE_REF
+            or created.outcome.get("private_capture_ref") != req.private_capture_ref
+            or received is None or received.state != "completed"
+            or not isinstance(received.outcome, Mapping)
+            or received.outcome.get("kind") != "h1_doppler_share_trial_receive_page"
+            or received.outcome.get("reviewed_trial_ref") != trial._PROFILE_REF
+            or received.outcome.get("source_capture_ref") != req.private_capture_ref
+            or source is None or source.state != "aborted"
+            or source.abort_reason != "h1_doppler_share_effect_incomplete"
+            or not isinstance(terminal, Mapping)
+            or terminal.get("kind") != "h1_doppler_share_effect_terminal"
+            or terminal.get("schema_version") != 1
+            or terminal.get("target_ref") != _TARGET_REF
+            or terminal.get("reviewed_effect_ref") != _EFFECT_REF
+            or terminal.get("source_capture_ref") != req.private_capture_ref
+            or terminal.get("source_page_ref") != received.outcome.get("private_page_ref")
+            or terminal.get("h1_review_ref") != created.outcome.get("h1_review_ref")
+            or terminal.get("h1_review_ref") != received.outcome.get("h1_review_ref")
+            or terminal.get("get_dispatched") is not True
+            or terminal.get("first_post_dispatched") is not True
+            or terminal.get("replay_post_dispatched") is not False
+            or terminal.get("private_live_page_ref") is None
+            or terminal.get("private_first_response_ref") != req.private_first_response_ref
+            or terminal.get("private_replay_response_ref") is not None
+        ):
+            raise DopplerEffectDenied("doppler_replay_source_proof_unavailable")
+        capture = DopplerPrivateShareStore().load(req.private_capture_ref)
+        response_store = DopplerPrivateResponseStore()
+        response_store.preflight()
+        source_page = response_store.load_response(terminal["source_page_ref"])
+        first = response_store.load_response(req.private_first_response_ref)
+        if (
+            capture.receipt_id != created.receipt_id
+            or created.context.envelope_ref != stable_hash(
+                "behavioral_receipt_envelope", capture.envelope_id,
+            )
+            or capture.reviewed_form_ref != discovery._FORM_REF
+            or capture.h1_review_ref != terminal.get("h1_review_ref")
+            or source_page.receipt_id != received.receipt_id
+            or received.context.envelope_ref != stable_hash(
+                "behavioral_receipt_envelope", source_page.envelope_id,
+            )
+            or source_page.reviewed_form_ref != discovery._FORM_REF
+            or source_page.h1_review_ref != terminal.get("h1_review_ref")
+            or source_page.status != 200
+            or "text/html" not in source_page.headers.get("content-type", "").lower()
+            or hashlib.sha256(source_page.body).hexdigest()
+            != received.outcome.get("page_body_sha256")
+            or first.receipt_id != source.receipt_id
+            or source.context.envelope_ref != stable_hash(
+                "behavioral_receipt_envelope", first.envelope_id,
+            )
+            or first.reviewed_form_ref != discovery._FORM_REF
+            or first.h1_review_ref != terminal.get("h1_review_ref")
+            or first.status != 200
+            or not discovery._json_response_media_type(first.headers)
+        ):
+            raise DopplerEffectDenied("doppler_replay_private_source_changed")
+        create_envelope = get_envelope(capture.envelope_id)
+        page_envelope = get_envelope(source_page.envelope_id)
+        first_envelope = get_envelope(first.envelope_id)
+        if (
+            create_envelope is None or not create_envelope.signature_is_valid()
+            or create_envelope.target_handle != "doppler"
+            or create_envelope.authorized_origins != [ORIGIN]
+            or create_envelope.researcher_identity != envelope.researcher_identity
+            or not create_envelope.permits_workflow(trial._CREATE_WORKFLOW)
+            or page_envelope is None or not page_envelope.signature_is_valid()
+            or page_envelope.target_handle != "doppler"
+            or page_envelope.authorized_origins != [ORIGIN]
+            or page_envelope.researcher_identity != envelope.researcher_identity
+            or not page_envelope.permits_workflow(trial._RECEIVE_WORKFLOW)
+            or first_envelope is None or not first_envelope.signature_is_valid()
+            or first_envelope.target_handle != "doppler"
+            or first_envelope.authorized_origins != [ORIGIN]
+            or first_envelope.researcher_identity != envelope.researcher_identity
+            or not first_envelope.permits_workflow(_WORKFLOW)
+        ):
+            raise DopplerEffectDenied("doppler_replay_researcher_binding_changed")
+        first_value = _response_json(first.body)
+        if (
+            not _owned_canary(first_value, capture.payload)
+            or first_value.get("success") is not True
+            or first_value.get("views_left") != "This link has now expired."
+            or "csrf" in first_value
+        ):
+            raise DopplerEffectDenied("doppler_replay_first_effect_unconfirmed")
+        url = capture.link.request_url
+        if _SHARE_PATH.fullmatch(capture.link.path) is None:
+            raise DopplerEffectDenied("doppler_replay_link_path_unreviewed")
+        snapshot = await asyncio.to_thread(
+            fetch_h1_active_snapshot, h1_client,
+            handle="doppler", target_url=trial.HOME,
+        )
+        admission = snapshot.admit(envelope)
+        review_ref = snapshot.required_basis_marker
+        if (
+            snapshot.target_origin != ORIGIN
+            or review_ref != terminal.get("h1_review_ref")
+            or not all(admission.allows(target) for target in (trial.HOME, url))
+        ):
+            raise DopplerEffectDenied("doppler_replay_h1_scope_denied")
+        fingerprint = _replay_fingerprint(req.private_capture_ref)
+        reservation = receipts.reserve(
+            fingerprint,
+            context=redacted_receipt_context(
+                target_origin=ORIGIN, envelope_id=envelope.envelope_id,
+                source_persona_id="anonymous", peer_persona_id="anonymous",
+            ),
+        )
+        if not reservation.created or reservation.reservation_token is None:
+            raise DopplerEffectDenied("doppler_replay_receipt_spent")
+        state = _ReplayState()
+        try:
+            budget = ProofBudget(
+                max_total_requests=2, max_requests_per_endpoint=1,
+                max_cross_object_reads=0, max_privilege_mutations=1,
+                max_creates=0, allow_delete=False,
+                allow_real_user_data_access=False,
+            )
+            pacer = H1RequestPacer(minimum_interval_seconds=1.0)
+
+            async def checked_request(
+                client: httpx.AsyncClient, *, method: str, target: str,
+                body: bytes | None = None, on_dispatch: Any = None,
+            ) -> tuple[int, bytes, dict[str, str]]:
+                await pacer.before_request()
+                current = await asyncio.to_thread(
+                    fetch_h1_active_snapshot, h1_client,
+                    handle="doppler", target_url=target,
+                )
+                refreshed = current.admit(
+                    envelope, expected_review_digest=snapshot.review_digest,
+                )
+                if (
+                    current.target_origin != ORIGIN
+                    or current.required_basis_marker != review_ref
+                    or not all(refreshed.allows(item) for item in (trial.HOME, url))
+                ):
+                    raise DopplerEffectDenied("doppler_replay_h1_review_changed")
+
+                def allowed(request_url: str) -> bool:
+                    return bool(
+                        request_url == target and admission.allows(request_url)
+                        and refreshed.allows(request_url)
+                        and envelope.is_approved()
+                        and envelope.authorized_origins == [ORIGIN]
+                        and envelope.permits_workflow(_REPLAY_WORKFLOW)
+                    )
+
+                return await discovery._bounded_request(
+                    client, method=method, url=target, authorize=allowed,
+                    limit=_MAX_RESPONSE_BYTES, pacer=pacer, budget=budget,
+                    action_class=SAFE_READ if method == "GET" else PRIVILEGE_MUTATION,
+                    body=body, on_dispatch=on_dispatch,
+                    pacer_slot_reserved=True, post_referer=url if method == "POST" else trial.HOME,
+                )
+
+            async with create_async_client(
+                verify=True, trust_env=False, timeout=httpx.Timeout(20.0),
+            ) as client:
+                home_status, home_body, home_headers = await checked_request(
+                    client, method="GET", target=trial.HOME,
+                    on_dispatch=lambda: setattr(state, "home_get_dispatched", True),
+                )
+                private_home = response_store.save_response(
+                    receipt_id=reservation.receipt.receipt_id,
+                    envelope_id=envelope.envelope_id,
+                    reviewed_form_ref=discovery._FORM_REF,
+                    h1_review_ref=review_ref, status=home_status,
+                    headers=home_headers, body=home_body,
+                )
+                state.private_home_ref = private_home.diagnostic_ref
+                if (
+                    home_status != 200
+                    or "text/html" not in home_headers.get("content-type", "").lower()
+                ):
+                    raise DopplerEffectDenied("doppler_replay_home_unconfirmed")
+                csrf, home_page_ref = discovery._parse_page(home_body)
+                wire = json.dumps({
+                    "hashed_password": capture.payload.hashed_password,
+                    "_csrf": csrf,
+                }, separators=(",", ":")).encode("utf-8")
+                replay_status, replay_bytes, replay_headers = await checked_request(
+                    client, method="POST", target=url, body=wire,
+                    on_dispatch=lambda: setattr(state, "replay_post_dispatched", True),
+                )
+                private_replay = response_store.save_response(
+                    receipt_id=reservation.receipt.receipt_id,
+                    envelope_id=envelope.envelope_id,
+                    reviewed_form_ref=discovery._FORM_REF,
+                    h1_review_ref=review_ref, status=replay_status,
+                    headers=replay_headers, body=replay_bytes,
+                )
+                state.private_replay_response_ref = private_replay.diagnostic_ref
+                replay_owned = False
+                replay_denied = False
+                if discovery._json_response_media_type(replay_headers):
+                    try:
+                        replay_value = _response_json(replay_bytes)
+                    except DopplerEffectDenied:
+                        replay_value = {}
+                    replay_owned = bool(
+                        replay_status == 200
+                        and _owned_canary(replay_value, capture.payload)
+                    )
+                    replay_denied = _replay_denial(replay_value, replay_status)
+                status = (
+                    "replay_effect_observed" if replay_owned
+                    else "replay_denied_observed" if replay_denied
+                    else "replay_inconclusive"
+                )
+                outcome = {
+                    "kind": "h1_doppler_share_replay_continuation",
+                    "schema_version": 1,
+                    "status": status,
+                    "target_ref": _TARGET_REF,
+                    "reviewed_replay_ref": _REPLAY_REF,
+                    "source_capture_ref": req.private_capture_ref,
+                    "source_effect_ref": _EFFECT_REF,
+                    "source_first_response_ref": req.private_first_response_ref,
+                    "h1_review_ref": review_ref,
+                    "home_page_ref": home_page_ref,
+                    "private_home_ref": private_home.diagnostic_ref,
+                    "private_replay_response_ref": private_replay.diagnostic_ref,
+                    "application_request_count": 2,
+                    "first_owned_canary_verified": True,
+                    "replay_owned_canary_verified": replay_owned,
+                    "replay_denial_observed": replay_denied,
+                    "cleanup_verified": False,
+                    "orphaned_owned_state_possible": True,
+                    "finding_authority": False,
+                    "promotion_authority": False,
+                }
+            completed = receipts.complete(
+                fingerprint, reservation_token=reservation.reservation_token,
+                outcome=outcome,
+            )
+        except BaseException:
+            try:
+                receipts.abort(
+                    fingerprint, reservation_token=reservation.reservation_token,
+                    reason="h1_doppler_share_replay_continuation_incomplete",
+                    terminal_evidence=_replay_terminal(state, req, review_ref),
+                )
+            except ReceiptStoreError:
+                pass
+            raise
+        if completed.outcome is None:
+            raise DopplerEffectDenied("doppler_replay_receipt_unavailable")
+        return {"receipt_id": completed.receipt_id, **completed.outcome}
+    except (
+        AuthorizationDenied, DopplerEffectDenied,
+        discovery.DopplerDiscoveryDenied, DopplerShareCryptoDenied,
+        DopplerPrivateStoreError, H1ActiveAdmissionError,
+        ReceiptStoreError, ValueError,
+    ) as exc:
+        detail = str(exc) if isinstance(exc, DopplerEffectDenied) else "doppler_replay_denied"
+        raise HTTPException(status_code=409, detail=detail) from exc
+
+
 __all__ = [
     "router", "EffectRunRequest", "run_doppler_share_effect",
+    "ReplayContinuationRequest", "run_doppler_share_replay_continuation",
 ]

@@ -39,6 +39,7 @@ _FIRST_CSRF = "synthetic-after-first-csrf"
 _REPLAY_CSRF = "synthetic-after-replay-csrf"
 _COOKIE = "session=synthetic-owned-cookie"
 _ROTATED_COOKIE = "session=synthetic-after-first-cookie"
+_HOME_CSRF = "synthetic-home-csrf"
 _PAYLOAD = _encrypt_synthetic_canary(
     "sentinel-owned-share-0123456789abcdef0123456789abcdef",
     "A" * 64, bytes(range(16)), bytes(range(16, 28)),
@@ -67,6 +68,41 @@ def _receive_page(csrf: str = _PAGE_CSRF) -> bytes:
     ).encode()
 
 
+def _homepage(csrf: str = _HOME_CSRF) -> bytes:
+    config = json.dumps({
+        "host": "share.doppler.com", "title": "Share", "name": "Share",
+        "delimeter": "-", "media": "", "csrf": csrf,
+        "page_analytics": False,
+    })
+    controls = "".join(
+        f'<input type="hidden" name="{name}" value="">'
+        for name in sorted(discovery._HIDDEN)
+    )
+    views = "".join(
+        f'<option value="{value}">{value}</option>'
+        for value in discovery._VIEW_OPTIONS
+    )
+    days = "".join(
+        f'<option value="{value}">{value}</option>'
+        for value in discovery._DAY_OPTIONS
+    )
+    return (
+        f'<html><script>  window.config = {config};  </script>'
+        '<script src="/ext/jquery/dist/jquery.min.js?v=0123456789abcdef0123456789abcdef"></script>'
+        f'<script src="{discovery._GLOBAL}"></script>'
+        f'<script src="{discovery._TOOLTIP}"></script>'
+        f'<script src="{discovery._SEND_JS}"></script>'
+        f'<script src="{discovery._CRYPTO}"></script>'
+        f'<script src="{discovery._ANALYTICS}"></script>'
+        '<form method="POST" action="/send" class="ignore share-send" data-callback="callback">'
+        '<textarea class="raw-secret" placeholder="Enter sensitive data to securely share..." autofocus required></textarea>'
+        f'{controls}'
+        f'<select name="expire_views">{views}</select>'
+        f'<select name="expire_days">{days}</select>'
+        '</form></html>'
+    ).encode()
+
+
 def _encrypted_response(csrf: str) -> dict[str, object]:
     return {
         "encrypted_secret": _PAYLOAD.encrypted_secret,
@@ -89,7 +125,7 @@ class _Admission:
             not self.denied
             and self.envelope.is_approved()
             and self.review in self.envelope.authorization_basis.split()
-            and url == _LINK
+            and url in {_LINK, discovery.HOME}
         )
 
 
@@ -180,6 +216,54 @@ class _Target:
                 "messages": ["This share has expired", "Invalid CSRF token"],
             })
         raise AssertionError("unexpected replay mode")
+
+
+class _ContinuationTarget:
+    def __init__(self, *, replay: str):
+        self.replay = replay
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if request.method == "GET":
+            assert str(request.url) == discovery.HOME
+            assert len(self.requests) == 1
+            return httpx.Response(
+                200, content=_homepage(),
+                headers={
+                    "content-type": "text/html; charset=utf-8",
+                    "set-cookie": _COOKIE + "; Path=/; Secure; HttpOnly",
+                },
+            )
+        assert request.method == "POST" and str(request.url) == _LINK
+        assert len(self.requests) == 2
+        assert request.headers.get("referer") == _LINK
+        assert request.headers.get("cookie") == _COOKIE
+        assert request.headers.get("content-type") == "application/json; charset=utf-8"
+        body = json.loads(request.content)
+        assert body == {
+            "hashed_password": _PAYLOAD.hashed_password,
+            "_csrf": _HOME_CSRF,
+        }
+        if self.replay == "owned":
+            return httpx.Response(200, json={
+                "encrypted_secret": _PAYLOAD.encrypted_secret,
+                "encryption_kdf": "pbkdf2",
+                "encryption_salt_rounds": 1_000_000,
+                "views_left": "This link has now expired.",
+                "success": True,
+            })
+        if self.replay == "expired":
+            return httpx.Response(403, json={
+                "csrf": "synthetic-new-csrf",
+                "messages": ["This share has expired"],
+            })
+        if self.replay == "csrf":
+            return httpx.Response(403, json={
+                "csrf": "synthetic-new-csrf",
+                "messages": ["Invalid CSRF token"],
+            })
+        raise AssertionError("unexpected continuation mode")
 
 
 def _envelope(identifier: str, workflow: str) -> AuthorizationEnvelope:
@@ -335,6 +419,64 @@ def _run(setup):
     return asyncio.run(effect.run_doppler_share_effect(setup.request, True))
 
 
+def _setup_continuation(monkeypatch, tmp_path, *, replay: str):
+    setup = _setup(monkeypatch, tmp_path, replay="owned")
+    setup.target.first_response = {
+        "encrypted_secret": _PAYLOAD.encrypted_secret,
+        "encryption_kdf": "pbkdf2",
+        "encryption_salt_rounds": 1_000_000,
+        "views_left": "This link has now expired.",
+        "show_reshare_button": True,
+        "success": True,
+    }
+    with pytest.raises(HTTPException) as stopped:
+        _run(setup)
+    assert stopped.value.status_code == 409
+    assert stopped.value.detail == "doppler_effect_csrf_invalid"
+    first = setup.receipts.load(effect._fingerprint(setup.capture.capture_ref))
+    assert first.state == "aborted"
+    assert first.terminal_evidence["get_dispatched"] is True
+    assert first.terminal_evidence["first_post_dispatched"] is True
+    assert first.terminal_evidence["replay_post_dispatched"] is False
+    first_ref = first.terminal_evidence["private_first_response_ref"]
+    assert first_ref is not None
+
+    replay_envelope = _envelope("e" * 32, effect._REPLAY_WORKFLOW)
+    envelopes = {item.envelope_id: item for item in (*setup.envelopes, replay_envelope)}
+    monkeypatch.setattr(effect, "get_envelope", envelopes.get)
+    monkeypatch.setattr(trial, "get_envelope", envelopes.get)
+    target = _ContinuationTarget(replay=replay)
+    snapshot_calls = []
+
+    def fetch(_client, *, handle, target_url):
+        snapshot_calls.append((handle, target_url))
+        assert handle == "doppler" and target_url in {discovery.HOME, _LINK}
+        return setup.snapshot
+
+    monkeypatch.setattr(effect, "fetch_h1_active_snapshot", fetch)
+    monkeypatch.setattr(
+        effect, "create_async_client",
+        lambda **_kwargs: httpx.AsyncClient(
+            transport=httpx.MockTransport(target), follow_redirects=False,
+            trust_env=False,
+        ),
+    )
+    request = effect.ReplayContinuationRequest(
+        envelope_id=replay_envelope.envelope_id,
+        reviewed_replay_ref=effect._REPLAY_REF,
+        private_capture_ref=setup.capture.capture_ref,
+        private_first_response_ref=first_ref,
+    )
+    return SimpleNamespace(
+        setup=setup, target=target, snapshot_calls=snapshot_calls,
+        request=request, first=first, replay_envelope=replay_envelope,
+    )
+
+
+def _run_continuation(setup):
+    return asyncio.run(effect.run_doppler_share_replay_continuation(setup.request, True))
+
+
 def test_effect_routes_are_mounted_sensitive_and_nonauthoritative(monkeypatch):
     paths = app.openapi()["paths"]
     for suffix in ("profile", "run"):
@@ -486,3 +628,119 @@ def test_wrong_private_page_binding_refuses_before_target(monkeypatch, tmp_path)
     assert denied.value.status_code == 409
     assert setup.target.requests == []
     assert setup.receipts.load(effect._fingerprint(setup.capture.capture_ref)) is None
+
+
+def test_replay_continuation_is_mounted_sensitive_and_nonauthoritative(monkeypatch):
+    paths = app.openapi()["paths"]
+    assert "/v1/foundry/h1-doppler-share-effect/replay-continuation-profile" in paths
+    assert "/v1/foundry/h1-doppler-share-effect/replay-continuation" in paths
+    profile = asyncio.run(effect.doppler_share_replay_continuation_profile(True))
+    assert profile["reviewed_replay_ref"] == effect._REPLAY_REF
+    assert profile["maximum_application_requests"] == 2
+    assert profile["finding_authority"] is False
+    monkeypatch.setattr(
+        auth, "get_config",
+        lambda: SimpleNamespace(
+            api_host="0.0.0.0",
+            security=SimpleNamespace(require_auth=True, api_token="unit-test-token"),
+        ),
+    )
+
+    async def requests():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://sentinel.test",
+        ) as client:
+            return [
+                await client.get(
+                    "/v1/foundry/h1-doppler-share-effect/replay-continuation-profile"
+                ),
+                await client.post(
+                    "/v1/foundry/h1-doppler-share-effect/replay-continuation"
+                ),
+            ]
+
+    assert [response.status_code for response in asyncio.run(requests())] == [401, 401]
+
+
+def test_replay_continuation_verifies_owned_canary_without_new_share(monkeypatch, tmp_path):
+    setup = _setup_continuation(monkeypatch, tmp_path, replay="owned")
+    outcome = _run_continuation(setup)
+    assert outcome["status"] == "replay_effect_observed"
+    assert outcome["first_owned_canary_verified"] is True
+    assert outcome["replay_owned_canary_verified"] is True
+    assert outcome["finding_authority"] is False
+    assert outcome["promotion_authority"] is False
+    assert [request.method for request in setup.target.requests] == ["GET", "POST"]
+    assert [str(request.url) for request in setup.target.requests] == [discovery.HOME, _LINK]
+    assert all(str(request.url) != discovery.SEND for request in setup.target.requests)
+    spent = setup.setup.receipts.load(effect._replay_fingerprint(setup.setup.capture.capture_ref))
+    assert spent.state == "completed"
+    public = json.dumps(outcome) + "".join(
+        path.read_text() for path in (tmp_path / "receipts").glob("*.json")
+    )
+    for secret in (_LINK, _PAYLOAD.canary, _PAYLOAD.passphrase,
+                   _PAYLOAD.encrypted_secret, _HOME_CSRF, _COOKIE):
+        assert secret not in public
+    with pytest.raises(HTTPException) as denied:
+        _run_continuation(setup)
+    assert denied.value.status_code == 409
+    assert [request.method for request in setup.target.requests] == ["GET", "POST"]
+
+
+@pytest.mark.parametrize("replay,expected", [
+    ("expired", "replay_denied_observed"),
+    ("csrf", "replay_inconclusive"),
+])
+def test_replay_continuation_distinguishes_expiry_from_csrf(
+    monkeypatch, tmp_path, replay, expected,
+):
+    setup = _setup_continuation(monkeypatch, tmp_path, replay=replay)
+    outcome = _run_continuation(setup)
+    assert outcome["status"] == expected
+    assert outcome["first_owned_canary_verified"] is True
+    assert outcome["replay_owned_canary_verified"] is False
+    assert outcome["replay_denial_observed"] is (replay == "expired")
+    assert [request.method for request in setup.target.requests] == ["GET", "POST"]
+
+
+def test_replay_continuation_requires_private_first_response_before_traffic(
+    monkeypatch, tmp_path,
+):
+    setup = _setup_continuation(monkeypatch, tmp_path, replay="owned")
+    setup.request.private_first_response_ref = "h1_doppler_share_diagnostic:" + "f" * 64
+    with pytest.raises(HTTPException) as denied:
+        _run_continuation(setup)
+    assert denied.value.status_code == 409
+    assert setup.target.requests == []
+    assert setup.setup.receipts.load(
+        effect._replay_fingerprint(setup.setup.capture.capture_ref)
+    ) is None
+
+
+def test_replay_continuation_rejects_swapped_source_page_before_traffic(
+    monkeypatch, tmp_path,
+):
+    setup = _setup_continuation(monkeypatch, tmp_path, replay="owned")
+    path = tmp_path / "receipts" / f"{setup.first.receipt_id}.json"
+    record = json.loads(path.read_text())
+    record["terminal_evidence"]["source_page_ref"] = (
+        "h1_doppler_share_diagnostic:" + "f" * 64
+    )
+    path.write_text(json.dumps(record, sort_keys=True))
+    with pytest.raises(HTTPException) as denied:
+        _run_continuation(setup)
+    assert denied.value.status_code == 409
+    assert setup.target.requests == []
+    assert setup.setup.receipts.load(
+        effect._replay_fingerprint(setup.setup.capture.capture_ref)
+    ) is None
+
+
+def test_replay_continuation_h1_scope_change_refuses_before_traffic(monkeypatch, tmp_path):
+    setup = _setup_continuation(monkeypatch, tmp_path, replay="owned")
+    setup.setup.snapshot.denied = True
+    with pytest.raises(HTTPException) as denied:
+        _run_continuation(setup)
+    assert denied.value.status_code == 409
+    assert setup.target.requests == []
