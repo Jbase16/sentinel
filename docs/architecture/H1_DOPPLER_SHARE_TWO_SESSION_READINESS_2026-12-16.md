@@ -143,6 +143,10 @@ receipt, and left the six existing response diagnostics unchanged. The
 backend was stopped afterward. On the same source, owned VAL URL-to-report
 acceptance passed one ordinary Scan case and seven native cases with clean
 terminal cleanup; that lab result does not prove the external Share effect.
+A separate `44ed188` S26 run also passed its secure and vulnerable owned
+HTTPS one-use twins with target-side ledgers and clean independent cleanup.
+It exercises the mounted anonymous one-use route, not this Doppler-specific
+two-session route.
 
 ## Next live gate
 

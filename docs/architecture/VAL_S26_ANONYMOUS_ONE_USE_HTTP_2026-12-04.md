@@ -1,8 +1,9 @@
 # Owned VAL S26 anonymous one-use HTTP acceptance, 2026-12-04
 
-Status: **lab-attested HTTP path**, on a dirty Sentinel worktree. This is not a
-native browser run, external HackerOne proof, canonical finding, report, or
-payout result.
+Status: **lab-attested HTTP path on committed implementation source
+`44ed188`**. Earlier dirty-worktree runs are retained below as historical
+evidence. This is not a native browser run, external HackerOne proof,
+canonical finding, report, or payout result.
 
 ## Exact local build and authority
 
@@ -95,3 +96,41 @@ read after the test reported `terminal_state=clean`, zero outstanding owned
 objects, and restoration of the pretest S24 vulnerable scenario. The result
 still grants no finding or promotion authority and is not native UI or live
 H1 proof.
+
+## 44ed188 committed-source renewal
+
+The opt-in mounted S26 route ran again against the owned VAL HTTPS target on
+Sentinel implementation commit `44ed1887cc01a0223bbd36d7026f7a58eeaa1747`.
+Repository HEAD was `01fca83`, which changed documentation only after that
+implementation commit. A private pre-run manifest selected 1,046 Sentinel
+files and 260 VAL files, SHA-256
+`33c5afd43f0f84c477ce9d04cbd3670775bc135b243d1ad7b719294d7139b65e`.
+Post-run rehash found zero changed or missing files in either set.
+
+`SENTINEL_RUN_LIVE_VAL_S26=1` with a fresh isolated data root ran
+`tests/acceptance/test_val_s26_anonymous_one_use_live.py`: **one passed in
+23.28 seconds**, with zero failures, skips, deselections, or warnings. The
+target-side ledgers independently recorded 11 bounded requests per twin:
+
+| Twin | Run ID | Target status sequence | Ledger SHA-256 |
+| --- | --- | --- | --- |
+| secure | `val-s26-sentinel-secure-f5c956ad0b00` | `201, 201, 403, 403, 200, 200, 403, 200, 200, 404, 404` | `b262cc5b15c0df39bfddca8269feecf696a98b5f8e66cae23d1d7fc0a65f594d` |
+| vulnerable | `val-s26-sentinel-vulnerable-4a94eae4abea` | `201, 201, 403, 403, 200, 200, 200, 200, 200, 404, 404` | `ce3a4b0c302460aa00c7ffdbfe94daab5c7acf2a75ff15aca2672677f299cc6b` |
+
+The public receipts classify the secure twin as `secure_one_use_honored` and
+the vulnerable twin as `replay_effect_observed_cleanup_unverified`. Both keep
+`finding_authority=false`, `promotion_authority=false`, and the route's
+`cleanup_verified=false`. Independent VAL admin cleanup after the run was
+`clean` with zero outstanding artifacts; the initial S25 secure scenario was
+restored. Pre-run and post-run `make lab-health` exited 0. No native app or
+separate backend was launched for this ASGI-to-owned-HTTPS test, and the H1
+native app was preserved.
+
+Private `0700` evidence with `0600` files is under
+`/Users/jason/Library/Application Support/SentinelForge/acceptance-evidence/val-s26-44ed188-20261217T0550Z/`.
+The acceptance summary SHA-256 is
+`dd8216267cf5615280ca344924a8e4d871528c41c0de63d9cfd2acd03e986da8`;
+the evidence-index SHA-256 is
+`fba924a3ccb39aa519f0581114c321d8958dc2da8c9709a6a49e302357e35cb2`.
+This renews the controlled anonymous one-use effect evidence on the named
+source. It does not observe the separate Doppler Share two-session effect.

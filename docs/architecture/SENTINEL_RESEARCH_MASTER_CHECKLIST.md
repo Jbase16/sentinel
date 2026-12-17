@@ -409,7 +409,12 @@ Independent ledgers recorded eleven target requests per twin and distinguish
 secure replay denial from a vulnerable owned-canary replay. The lab reported
 clean final state; the public route receipt remains nonpromoting and marks
 cleanup unverified because it has no independent admin witness. The
-[Doppler one-shot live discovery](H1_DOPPLER_SHARE_ONE_SHOT_2026-12-04.md)
+current-source `44ed188` renewal also passed the mounted S26 owned HTTPS
+acceptance: one test, 11 target requests per secure and vulnerable twin,
+secure replay denial versus vulnerable owned-canary replay, and clean
+independent terminal cleanup. It remains a lab result, not the Doppler effect.
+
+The [Doppler one-shot live discovery](H1_DOPPLER_SHARE_ONE_SHOT_2026-12-04.md)
 then dispatched one synthetic encrypted share POST under current signed H1
 admission. The target replied with 2xx JSON, but Sentinel refused the unpinned
 link schema, aborted its durable one-use receipt, and recorded possible
