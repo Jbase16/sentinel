@@ -149,3 +149,35 @@ Tracked source remained clean during the run. No account was created and no
 workspace was deleted. Both workspace cleanup obligations remain open by the
 operator's earlier choice; the current backend and native app were left
 running behind the operator's other windows.
+
+## 60eaafd first-view-contract renewal
+
+After the Share effect contract changed, the Doppler account backend was
+restarted from exact implementation commit
+`60eaafd045bee7f95c051ea176db108440e13fc5` with the same private account
+pilot data root. The retained native app reconnected to its authenticated
+bridge. Both recovered windows passed read-only owner-proof and exact signed
+URL checks. A fresh authenticated HackerOne API review still found the
+program open, both exact owned URLs admitted under the signed marker, and no
+report hold.
+
+One saved paired Scan request was accepted. Session
+`9fafdb55-c4eb-4831-8dcf-e9ad462bf24b` finished `completed` with
+behavioral `completed_no_finding` / `captured_no_proposal`. Its completed
+receipt is
+`behavioral-f7c2ca590383198eec31e1c18861a6a4a21c4d94f0926cf3d0574e5ebdc025ea`,
+file SHA-256
+`ff5de7bbaf9dd7c5ec4aec22d70d133fbb60bbd8b8812753c427f58463ecaa0d`.
+It recorded two native HTTP observations per persona and zero candidates,
+canonical findings, evidence items, bounty report items, or triage holds. No
+report was submitted; no account was created or workspace deleted. Both
+workspace cleanup obligations remain open by operator choice.
+
+The private `0700` evidence directory with `0600` files is
+`/Users/jason/.sentinelforge/pilots/doppler-account-pilot-20261204/continuation-20261216/current-build-60eaafd-20261216/`.
+Its acceptance summary SHA-256 is
+`eeabae8a252108a5a2dcb987df835067a3dfbfae0e27b48ff815a39654249570`.
+Tracked source remained clean before and after the run. The isolated backend
+was stopped after evidence capture; the native app remained behind the
+operator's windows. This renews the no-finding capture on the named build,
+but does not test the anonymous Share replay effect.

@@ -217,3 +217,33 @@ the evidence-index SHA-256 is
 `27ebf62eaa139dffd266a4f055282f4024998cd35356f5f878085eb399f13415`.
 This renews owned-lab acceptance for the named build, not an external Share
 effect or bounty outcome.
+
+## 60eaafd first-view-contract renewal
+
+A later Share effect contract requires the first owned response to report its
+single view exhausted before any replay. That source change was committed as
+`60eaafd045bee7f95c051ea176db108440e13fc5` and again source-locked before
+owned VAL traffic. The pre-run manifest covered 1,014 Sentinel and 260 VAL
+files, SHA-256
+`f4c8ca9714f9795452ea93943f5f7ea37228690841e8943c7c1ae5dd6971ae6b`;
+post-run rehash found zero changed or missing files and HEAD remained the
+same. The retained background native app had unchanged code dylib SHA-256
+`2fec11c860bff997f109c2ef09707cc7248d15c66096630ae5976602cc81e94a`.
+
+The ordinary S05/S06 URL-to-report test exited 0, **one passed in 8.42
+seconds**: vulnerable S05 produced one confirmed finding and report, secure
+S06 none. The six-file native partition exited 0, **seven passed in 69.57
+seconds**; neither run had failures, skips, deselections, or warnings.
+Independent database reads confirmed the two Scan outcomes. Pre-run and
+post-run VAL health checks passed, and independent cleanup was `clean` with
+zero outstanding items. All 127 frontmost samples showed Safari, with no
+sample errors. Only the isolated VAL app/backend were stopped afterward.
+
+Private `0700` evidence with `0600` files is under
+`/Users/jason/Library/Application Support/SentinelForge/acceptance-evidence/val-60eaafd-20261217T020423Z/`.
+The summary SHA-256 is
+`0510718d0523df7a4352038f299ac4cc24181b87fb84be7155828688c57496d4`;
+the index SHA-256 is
+`f6069f246503f9f9682089aa1332828c31cdabd52399866fd036c5f39305a6b5`.
+This is lab-attested current-source behavior; the external Share two-session
+effect remains unobserved.

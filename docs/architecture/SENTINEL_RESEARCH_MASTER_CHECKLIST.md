@@ -435,7 +435,10 @@ exact `GET A, GET B, POST A, POST B` route with independent sessions, canary
 decryption, current H1 admission, four private response captures, and strict
 nonpromoting receipts. Its focused tests pass and retained live responses fit
 its page and response parsers. The live two-session result is still open. The
-prior one-day creation wait and private evidence capacity prevent a new share
+later `60eaafd` source also requires the first owned read to report its
+one-view exhaustion before a second POST; the final Share partition passed
+140 tests. The prior one-day creation wait and private evidence capacity
+prevent a new share
 before approximately December 17, 5:13 p.m. Pacific, subject to a fresh
 capacity and program review; that wait is not cleanup proof.
 
@@ -473,6 +476,9 @@ An [exact-build Doppler renewal](H1_DOPPLER_CURRENT_BUILD_PILOT_2026-12-16.md#75
 then completed another admitted paired capture on `75a220b` with the same
 two verified accounts: zero candidates, findings, evidence items, or reports.
 The two owned workspace cleanup obligations remain open by operator choice.
+A later [60eaafd exact-build renewal](H1_DOPPLER_CURRENT_BUILD_PILOT_2026-12-16.md#60eaafd-first-view-contract-renewal)
+also ended `completed_no_finding` with two observations per account and zero
+findings or report items. It did not exercise the separate Share effect.
 
 The [current-source background VAL acceptance](VAL_CURRENT_SOURCE_BACKGROUND_NATIVE_ACCEPTANCE_2026-12-05.md)
 passed the seven native zero-account, signup, email-code, S24, and S25 cases
@@ -485,6 +491,11 @@ The denied-call assertion was unchanged. The rerun ended with zero outstanding
 owned state, and the native app stayed behind the operator's windows. This
 lab-attested proof is specific to the recorded source and build; it does not
 establish a live H1 one-use effect or an accepted bounty report.
+
 The later [75a220b URL-to-report renewal](VAL_URL_TO_REPORT_NATIVE_ACCEPTANCE_2026-12-16.md#75a220b-two-session-source-renewal)
 passed the ordinary S05/S06 Scan and all seven native cases on unchanged
 source with clean owned state; the external Share effect remains open.
+
+The final [60eaafd VAL renewal](VAL_URL_TO_REPORT_NATIVE_ACCEPTANCE_2026-12-16.md#60eaafd-first-view-contract-renewal)
+again passed S05/S06 URL-to-report and all seven native cases with clean owned
+state and unchanged source; the Share two-session live result remains open.

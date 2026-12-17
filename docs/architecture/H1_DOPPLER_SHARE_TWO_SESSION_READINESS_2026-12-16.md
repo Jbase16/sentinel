@@ -3,9 +3,11 @@
 Status: **focused-tested and source-locked; external two-session effect not yet
 observed**. Sentinel commit `75a220b9dc7c38c283a7041dfde1d8a9c399f0d7`
 adds a fresh one-share creation stage and a four-request, two-session effect
-stage. This change sent no new Doppler Share target request. The prior live
-receipt remains `replay_inconclusive`; no bounty finding, report, or cleanup
-verification has been promoted.
+stage. Commit `60eaafd045bee7f95c051ea176db108440e13fc5` also requires
+the first read to report that its requested single view is exhausted before
+the second POST. Neither change sent a new Doppler Share target request. The
+prior live receipt remains `replay_inconclusive`; no bounty finding, report,
+or cleanup verification has been promoted.
 
 ## Why the next trial differs
 
@@ -20,6 +22,11 @@ and CSRF tokens before either reads the share: **GET A, GET B, POST A, POST B**
 to the same privately held, exact-scope link. It requires distinct cookies and
 CSRF values, the reviewed page contract on both GETs, and independent
 decryption of the first POST to the locally generated canary before POST B.
+The first response must also return `success=true` and the exact observed
+`views_left` exhaustion signal; otherwise the route stops before POST B. A
+second successful read without that first-view condition would not isolate a
+one-view control failure.
+
 The second response is classified as repeated owned access, an exact observed
 denial, or inconclusive. A denial page does not establish which internal check
 rejected the request. All results keep `finding_authority=false`,
@@ -39,18 +46,19 @@ custody; public receipts retain redacted references and dispatch order.
 
 ## Local and retained-response proof
 
-The final touched-path partition passed **81 tests** after the storage-capacity
-negative case. A preceding broader Share partition passed **139 tests**.
+The final Share partition passed **140 tests** after both the storage-capacity
+and first-view-exhaustion negative cases.
 The repository security gate passed: no new prohibited calls or hardcoded
 secret patterns, Python syntax passed for 511 files, and no new Bandit or Ruff
 findings relative to the recorded baselines. The final tracked implementation
-worktree was clean at `75a220b`.
+worktree was clean at `60eaafd`.
 
 A read-only check of retained private December 16 responses found two
 different CSRF values under the same strict receive-page contract. The actual
 first response was HTTP 200, `success=true`, and decrypted to the owned
 canary without a refreshed CSRF field. The later retained HTML response
-matched the exact denial-page classifier. These are local interpretations of
+matched the exact denial-page classifier. The retained first response also
+matched the new exact exhaustion signal. These are local interpretations of
 already captured traffic, not a new two-session live observation.
 
 The private response store permits eight active diagnostics. Independent
@@ -67,14 +75,28 @@ five slots become available after approximately `2026-12-18T01:13:00Z`
 written. This is a local capacity estimate, not target expiry or cleanup
 proof.
 
+The port 8766 Doppler account-pilot backend used a separate **account** data
+root and was stopped after its current-build evidence. The next Share run
+needs a dedicated backend with the existing
+`/Users/jason/.sentinelforge/pilots/doppler-share-discovery-20261204-t1`
+root so it can load the v2 creation receipt. Keep that root free of concurrent
+Share diagnostic writers between the five-slot create preflight and four-slot
+effect preflight; the capacity checks do not reserve slots across stages.
+
 ## Next live gate
 
 After the wait and capacity checks pass, obtain a new current authenticated
-HackerOne program/scope review and separately signed, exact-origin v3 create
-and two-session effect envelopes. Run one v3 create and one effect against its
-privately captured synthetic share. Preserve both receipts and all four
+HackerOne program/scope review. A separately admitted, bounded homepage GET
+and strict page-profile check before the one-use v3 route can avoid spending
+its receipt on a changed form before any creation POST. Then sign separate,
+exact-origin v3 create and two-session effect envelopes and run one v3 create
+followed promptly by one effect against its privately captured synthetic
+share. Preserve both receipts and all four
 private responses, verify the owned canary and second-response classification,
-and independently check the owned share's cleanup/expiry state. A repeated
-canary would require separate impact and reporting review; a denial or
+and record any later exact-link access-unavailability observation separately.
+The target exposes no reviewed storage-deletion witness for an anonymous
+share, so `cleanup_verified` remains false even if an expired-link denial is
+observed. A repeated canary would require separate impact and reporting
+review; a denial or
 inconclusive result is an honest no-finding stop. No report is submitted by
 these routes.
