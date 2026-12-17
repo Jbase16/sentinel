@@ -134,6 +134,18 @@ A fresh authenticated HackerOne API review at
 owned Share link admitted, the same active-review marker, `report_hold=false`,
 and zero reviewed report prohibitions. This was a read-only review with no
 Share target request; scope must be checked again for the next-day run.
+A second read-only conduct review at `2026-12-17T05:58:56.538955Z`
+confirmed the exact `share.doppler.com` URL asset is bounty eligible for
+access to shared secrets or bypass of secret-access controls. The program
+rules prohibit brute force, spam, disruption, privacy violations, social
+engineering, and unowned-account interaction; they give no numerical rate
+limit or blanket automation ban. The planned one homepage preflight GET,
+create GET and POST, and four effect requests total **seven** bounded target
+requests with one synthetic share and no retry. The current reviewed rules
+show no concrete conflict with that sequence. A positive replay would still
+need detailed reproduction and supporting validation material, impact
+review, and a separate reporting decision. The rules and scope must be
+refreshed at dispatch time.
 
 An actual `44ed188` backend using the existing Share data root on loopback
 port 8770 returned authenticated HTTP 200 `ready`, HTTP 200 for the v3 and
