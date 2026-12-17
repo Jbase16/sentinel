@@ -29,6 +29,9 @@ from core.server.routers import h1_doppler_share_discovery as route
 
 _CSRF = "synthetic-csrf-value"
 _LINK = "https://share.doppler.com/s/owned_123"
+_LEGAL_ANCHOR = (
+    '<a href="https://www.doppler.com/legal/website-terms" tabindex="-1">Legal</a>'
+)
 _PAYLOAD = _encrypt_synthetic_canary(
     "sentinel-owned-share-0123456789abcdef0123456789abcdef",
     "A" * 64, bytes(range(16)), bytes(range(16, 28)),
@@ -303,10 +306,26 @@ def test_success_spends_receipt_and_privately_stores_link_without_csrf(monkeypat
     assert [item.method for item in target.requests] == ["GET", "POST"]
 
 
+def test_passive_legal_anchor_outside_send_form_does_not_block_create(monkeypatch, tmp_path):
+    target = _Target()
+    target.homepage = _homepage().replace(
+        b"</form></html>",
+        ("</form><footer>" + _LEGAL_ANCHOR + "</footer></html>").encode(),
+    )
+    req, _, receipts, _, _, _ = _setup(monkeypatch, tmp_path, target)
+
+    result = asyncio.run(route.discover_doppler_share(req, _=True))
+
+    assert result["status"] == "created_link_observed"
+    assert [item.method for item in target.requests] == ["GET", "POST"]
+    assert receipts.load(result["receipt_id"].removeprefix("behavioral-")).state == "completed"
+
+
 @pytest.mark.parametrize("change", [
     "duplicate_name", "changed_global", "changed_send", "changed_crypto",
     "extra_inline", "missing_csrf", "changed_textarea_class", "disabled_one_view",
-    "terms_notice", "agree_notice", "captcha_marker",
+    "terms_notice", "agree_notice", "captcha_marker", "legal_anchor_inside_form",
+    "actionable_consent_outside_form",
 ])
 def test_changed_page_refuses_before_mutation(monkeypatch, tmp_path, change):
     target = _Target()
@@ -330,6 +349,13 @@ def test_changed_page_refuses_before_mutation(monkeypatch, tmp_path, change):
         target.homepage = _homepage().replace(b"</form>", b"</form><p>By continuing you agree.</p>")
     elif change == "captcha_marker":
         target.homepage = _homepage().replace(b"</form>", b"</form><div class='g-recaptcha'></div>")
+    elif change == "legal_anchor_inside_form":
+        target.homepage = _homepage(extra_control=_LEGAL_ANCHOR)
+    elif change == "actionable_consent_outside_form":
+        target.homepage = _homepage().replace(
+            b"</form>",
+            b'</form><button type="button" id="accept-terms">Accept terms</button>',
+        )
     else:
         target.homepage = _homepage().replace(b'"csrf": "synthetic-csrf-value", ', b"")
     req, _, _, _, _, calls = _setup(monkeypatch, tmp_path, target)

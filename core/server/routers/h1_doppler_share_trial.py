@@ -54,19 +54,28 @@ router = APIRouter(tags=["foundry"])
 ORIGIN = discovery.ORIGIN
 HOME = discovery.HOME
 SEND = discovery.SEND
-WORKFLOW = "h1_doppler_share_trial_v1"
+WORKFLOW = "h1_doppler_share_trial_v2"
 # The first discovery receipt recorded a dispatched one-day share POST at
 # 2026-12-04 13:19:22 UTC without a retained link. This gate only leaves the
 # requested day to elapse; it does not verify target expiry or cleanup.
 _CREATE_NOT_BEFORE_EPOCH = 1796476800  # 2026-12-05 13:20:00 UTC
+_PRIOR_V1_CREATE_FINGERPRINT = (
+    "a50a2dcf165ac594e2b55ab4c4e0963c2007824c297bb0013d732426f668136f"
+)
+_PRIOR_V1_PROFILE_REF = (
+    "h1_doppler_share_trial:"
+    "57605fea67ef7b9efcc5bc10c6f7e2f3ffb32c7edcc02d7b9a51f99ed96ab786"
+)
 _PROFILE_REF = stable_hash("h1_doppler_share_trial", {
-    "schema_version": 1,
+    "schema_version": 2,
     "target_origin": ORIGIN,
     "reviewed_form_ref": discovery._FORM_REF,
     "create": "one synthetic encrypted share, one view, one day",
     "receive_page": "one exact private-link GET, possible view consumption",
     "first_secret_read": False,
     "create_not_before_epoch": _CREATE_NOT_BEFORE_EPOCH,
+    "homepage_consent_policy": "exact outside-form static Legal href only",
+    "prior_nonmutating_create_fingerprint": _PRIOR_V1_CREATE_FINGERPRINT,
 })
 _TARGET_REF = stable_hash("h1_doppler_share_target", ORIGIN)
 # The first share attempt has no retained link. Requiring its exact spent
@@ -216,6 +225,32 @@ def _prior_discovery_elapsed(receipts: BehavioralReceiptStore) -> None:
         raise DopplerTrialDenied("doppler_trial_prior_share_wait")
 
 
+def _prior_v1_create_nonmutating(receipts: BehavioralReceiptStore) -> None:
+    prior = receipts.load(_PRIOR_V1_CREATE_FINGERPRINT)
+    if (
+        prior is None or prior.state != "aborted"
+        or prior.receipt_id != f"behavioral-{_PRIOR_V1_CREATE_FINGERPRINT}"
+        or prior.abort_reason != "h1_doppler_share_trial_create_incomplete"
+        or not isinstance(prior.terminal_evidence, Mapping)
+        or prior.terminal_evidence != {
+            "kind": "h1_doppler_share_trial_create_terminal",
+            "schema_version": 1,
+            "target_ref": _TARGET_REF,
+            "reviewed_trial_ref": _PRIOR_V1_PROFILE_REF,
+            "h1_review_ref": _PRIOR_DISCOVERY_REVIEW_REF,
+            "post_dispatched": False,
+            "one_day_requested": False,
+            "orphaned_owned_state_possible": False,
+            "pending_payload_ref": None,
+            "private_response_ref": None,
+            "private_capture_ref": None,
+            "finding_authority": False,
+            "promotion_authority": False,
+        }
+    ):
+        raise DopplerTrialDenied("doppler_trial_prior_nonmutating_receipt_unavailable")
+
+
 def _receive_terminal(
     state: _ReceiveState, capture_ref: str, review_ref: str,
 ) -> dict[str, Any]:
@@ -240,10 +275,11 @@ async def doppler_share_trial_profile(
     _: bool = Depends(verify_sensitive_token),
 ) -> dict[str, Any]:
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "target_origin": ORIGIN,
         "reviewed_trial_ref": _PROFILE_REF,
         "reviewed_form_ref": discovery._FORM_REF,
+        "prior_nonmutating_create_receipt_required": True,
         "create_workflow": _CREATE_WORKFLOW,
         "receive_page_workflow": _RECEIVE_WORKFLOW,
         "maximum_create_stage_requests": 2,
@@ -279,6 +315,7 @@ async def create_doppler_share_trial(
         receipts = BehavioralReceiptStore()
         receipts.preflight()
         _prior_discovery_elapsed(receipts)
+        _prior_v1_create_nonmutating(receipts)
         private_store = DopplerPrivateShareStore()
         private_store.preflight()
         pending_store = DopplerPrivatePendingPayloadStore()

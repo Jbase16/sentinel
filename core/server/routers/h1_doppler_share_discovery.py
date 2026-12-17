@@ -69,6 +69,7 @@ _CONSENT_DRIFT = re.compile(
     r"\b(?:terms|privacy|consent|agree|agreement|accept|captcha|recaptcha|hcaptcha|turnstile)\b",
     re.IGNORECASE,
 )
+_STATIC_LEGAL_HREF = "https://www.doppler.com/legal/website-terms"
 _HIDDEN = frozenset({
     "encrypted_secret", "hashed_password", "encryption_kdf",
     "encryption_salt_rounds",
@@ -119,6 +120,7 @@ class _SharePage(HTMLParser):
         self.inline_scripts: list[str] = []
         self.in_inline_script = False
         self.script_parts: list[str] = []
+        self.consent_or_challenge = False
 
     @staticmethod
     def _attrs(attrs: list[tuple[str, str | None]]) -> dict[str, str | None]:
@@ -127,6 +129,18 @@ class _SharePage(HTMLParser):
         return dict(attrs)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if _CONSENT_DRIFT.search(tag):
+            self.consent_or_challenge = True
+        for name, value in attrs:
+            if _CONSENT_DRIFT.search(name) or (
+                value is not None
+                and not (
+                    tag == "a" and not self.in_form
+                    and name == "href" and value == _STATIC_LEGAL_HREF
+                )
+                and _CONSENT_DRIFT.search(value)
+            ):
+                self.consent_or_challenge = True
         if tag not in {"form", "input", "select", "option", "textarea", "script"}:
             return
         values = self._attrs(attrs)
@@ -192,6 +206,8 @@ class _SharePage(HTMLParser):
             self.in_form = False
 
     def handle_data(self, data: str) -> None:
+        if _CONSENT_DRIFT.search(data):
+            self.consent_or_challenge = True
         if self.in_inline_script:
             self.script_parts.append(data)
 
@@ -231,13 +247,13 @@ def _csrf_from_inline(script: str) -> str:
 def _parse_page(body: bytes) -> tuple[str, str]:
     try:
         markup = body.decode("utf-8", errors="strict")
-        if _CONSENT_DRIFT.search(markup):
-            raise DopplerDiscoveryDenied("doppler_consent_or_challenge_changed")
         parser = _SharePage()
         parser.feed(markup)
         parser.close()
     except (UnicodeError, ValueError) as exc:
         raise DopplerDiscoveryDenied("doppler_homepage_ambiguous") from exc
+    if parser.consent_or_challenge:
+        raise DopplerDiscoveryDenied("doppler_consent_or_challenge_changed")
     if (
         parser.form_count != 1 or parser.in_form
         or parser.form_attrs != {

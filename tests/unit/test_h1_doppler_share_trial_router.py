@@ -30,6 +30,17 @@ from core.server.routers import h1_doppler_share_trial as trial
 
 _CSRF = "synthetic-csrf-value"
 _LINK = "https://share.doppler.com/s/owned_123"
+_REVIEW = (
+    "h1_active_review_sha256:"
+    "a8d1c6b094e1c256d522bac8500c3cbeed43a40a59edb968ef96a148d7bb8cd4"
+)
+_V1_PROFILE_REF = (
+    "h1_doppler_share_trial:"
+    "57605fea67ef7b9efcc5bc10c6f7e2f3ffb32c7edcc02d7b9a51f99ed96ab786"
+)
+_V1_CREATE_FINGERPRINT = (
+    "a50a2dcf165ac594e2b55ab4c4e0963c2007824c297bb0013d732426f668136f"
+)
 _PAYLOAD = _encrypt_synthetic_canary(
     "sentinel-owned-share-0123456789abcdef0123456789abcdef",
     "A" * 64, bytes(range(16)), bytes(range(16, 28)),
@@ -125,6 +136,7 @@ class _Target:
     def __init__(self):
         self.requests: list[httpx.Request] = []
         self.request_times: list[float] = []
+        self.homepage = _homepage()
         self.post_response = httpx.Response(200, json={"link": _LINK})
         self.view_response = httpx.Response(
             200, content=_VIEW_HTML,
@@ -137,7 +149,7 @@ class _Target:
         assert request.url.host == "share.doppler.com"
         if request.method == "GET" and request.url.path == "/":
             return httpx.Response(
-                200, content=_homepage(),
+                200, content=self.homepage,
                 headers={
                     "content-type": "text/html; charset=utf-8",
                     "set-cookie": "session=synthetic-cookie; Path=/; Secure; HttpOnly",
@@ -177,10 +189,43 @@ def _envelope(
     return envelope
 
 
-def _setup(monkeypatch, tmp_path, *, seed_prior=True):
+def _seed_v1_pre_post_abort(receipts):
+    reservation = receipts.reserve(
+        _V1_CREATE_FINGERPRINT,
+        context=redacted_receipt_context(
+            target_origin=trial.ORIGIN,
+            envelope_id="a" * 32,
+            source_persona_id="anonymous",
+            peer_persona_id="anonymous",
+        ),
+    )
+    assert reservation.created and reservation.reservation_token is not None
+    receipts.abort(
+        _V1_CREATE_FINGERPRINT,
+        reservation_token=reservation.reservation_token,
+        reason="h1_doppler_share_trial_create_incomplete",
+        terminal_evidence={
+            "kind": "h1_doppler_share_trial_create_terminal",
+            "schema_version": 1,
+            "target_ref": trial._TARGET_REF,
+            "reviewed_trial_ref": _V1_PROFILE_REF,
+            "h1_review_ref": _REVIEW,
+            "post_dispatched": False,
+            "one_day_requested": False,
+            "orphaned_owned_state_possible": False,
+            "pending_payload_ref": None,
+            "private_response_ref": None,
+            "private_capture_ref": None,
+            "finding_authority": False,
+            "promotion_authority": False,
+        },
+    )
+
+
+def _setup(monkeypatch, tmp_path, *, seed_prior=True, seed_v1=True):
     monkeypatch.setattr(trial, "_CREATE_NOT_BEFORE_EPOCH", 0)
     monkeypatch.setattr(trial, "_now", lambda: 1796477000)
-    review = "h1_active_review_sha256:" + "a" * 64
+    review = _REVIEW
     create_envelope = _envelope("b" * 32, review, trial._CREATE_WORKFLOW)
     receive_envelope = _envelope("c" * 32, review, trial._RECEIVE_WORKFLOW)
     envelopes = {
@@ -222,6 +267,8 @@ def _setup(monkeypatch, tmp_path, *, seed_prior=True):
         recorded["created_at"] = 1796390362.260559
         recorded["updated_at"] = 1796390365.3711529
         prior_path.write_text(json.dumps(recorded, sort_keys=True))
+        if seed_v1:
+            _seed_v1_pre_post_abort(receipts)
     private = DopplerPrivateShareStore(tmp_path / "private")
     pending = DopplerPrivatePendingPayloadStore(tmp_path / "pending")
     response = DopplerPrivateResponseStore(tmp_path / "diagnostics")
@@ -285,6 +332,8 @@ def test_mounted_profile_is_nonauthoritative_and_sensitive(monkeypatch):
         assert f"/v1/foundry/h1-doppler-share-trial/{suffix}" in paths
     profile = asyncio.run(trial.doppler_share_trial_profile(True))
     assert profile["reviewed_trial_ref"] == trial._PROFILE_REF
+    assert trial._PROFILE_REF != _V1_PROFILE_REF
+    assert trial._CREATE_FINGERPRINT != _V1_CREATE_FINGERPRINT
     assert profile["maximum_create_stage_mutations"] == 1
     assert profile["maximum_receive_page_requests"] == 1
     assert profile["receive_page_may_consume_view"] is True
@@ -409,6 +458,77 @@ def test_prior_receipt_must_show_post_and_elapsed_day(monkeypatch, tmp_path):
         _create(setup)
     assert denied.value.detail == "doppler_trial_prior_share_wait"
     assert setup.calls == [] and setup.target.requests == []
+
+
+def test_v2_create_preserves_spent_v1_pre_post_receipt(monkeypatch, tmp_path):
+    setup = _setup(monkeypatch, tmp_path)
+    v1_path = setup.receipts_path / f"behavioral-{_V1_CREATE_FINGERPRINT}.json"
+    before = v1_path.read_bytes()
+
+    created = _create(setup)
+
+    assert created["status"] == "created_link_observed"
+    assert v1_path.read_bytes() == before
+    assert setup.receipts.load(_V1_CREATE_FINGERPRINT).state == "aborted"
+    assert setup.receipts.load(trial._CREATE_FINGERPRINT).state == "completed"
+    assert [request.method for request in setup.target.requests] == ["GET", "POST"]
+
+
+@pytest.mark.parametrize("alteration", [
+    "missing", "post_dispatched", "private_ref", "review_ref", "profile_ref",
+])
+def test_v2_create_requires_exact_spent_v1_pre_post_record(
+    monkeypatch, tmp_path, alteration,
+):
+    setup = _setup(monkeypatch, tmp_path, seed_v1=alteration != "missing")
+    v1_path = setup.receipts_path / f"behavioral-{_V1_CREATE_FINGERPRINT}.json"
+    if alteration != "missing":
+        recorded = json.loads(v1_path.read_text())
+        terminal = recorded["terminal_evidence"]
+        if alteration == "post_dispatched":
+            terminal["post_dispatched"] = True
+            terminal["one_day_requested"] = True
+            terminal["orphaned_owned_state_possible"] = True
+        elif alteration == "private_ref":
+            terminal["private_response_ref"] = "h1_doppler_share_diagnostic:" + "a" * 64
+        elif alteration == "review_ref":
+            terminal["h1_review_ref"] = "h1_active_review_sha256:" + "d" * 64
+        else:
+            terminal["reviewed_trial_ref"] = "h1_doppler_share_trial:" + "d" * 64
+        v1_path.write_text(json.dumps(recorded, sort_keys=True))
+
+    with pytest.raises(HTTPException) as denied:
+        _create(setup)
+
+    assert denied.value.status_code == 409
+    assert setup.calls == [] and setup.target.requests == []
+    assert setup.receipts.load(trial._CREATE_FINGERPRINT) is None
+
+
+def test_failed_homepage_preflight_spends_v2_create_without_post(monkeypatch, tmp_path):
+    setup = _setup(monkeypatch, tmp_path)
+    v1_path = setup.receipts_path / f"behavioral-{_V1_CREATE_FINGERPRINT}.json"
+    before = v1_path.read_bytes()
+    setup.target.homepage = _homepage().replace(
+        b"</form>", b"</form><div class='g-recaptcha'></div>",
+    )
+
+    with pytest.raises(HTTPException):
+        _create(setup)
+
+    assert [request.method for request in setup.target.requests] == ["GET"]
+    spent = setup.receipts.load(trial._CREATE_FINGERPRINT)
+    assert spent.state == "aborted"
+    assert spent.terminal_evidence["post_dispatched"] is False
+    assert spent.terminal_evidence["orphaned_owned_state_possible"] is False
+    assert v1_path.read_bytes() == before
+
+    setup.target.homepage = _homepage()
+    with pytest.raises(HTTPException) as denied:
+        _create(setup)
+    assert denied.value.detail == "doppler_trial_create_receipt_spent"
+    assert [request.method for request in setup.target.requests] == ["GET"]
+    assert v1_path.read_bytes() == before
 
 
 def test_create_spent_across_restart_and_changed_h1_review(monkeypatch, tmp_path):
@@ -542,7 +662,7 @@ def test_receive_refuses_different_researcher_custody_before_h1_or_get(
     setup = _setup(monkeypatch, tmp_path)
     created = _create(setup)
     other = _envelope(
-        "d" * 32, "h1_active_review_sha256:" + "a" * 64,
+        "d" * 32, _REVIEW,
         trial._RECEIVE_WORKFLOW, researcher="other-owned-researcher",
     )
     setup.envelopes[other.envelope_id] = other
