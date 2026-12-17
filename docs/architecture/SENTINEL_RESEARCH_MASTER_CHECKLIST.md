@@ -436,6 +436,15 @@ obligations remain open. The third account's recovered window ended at a later
 host restart; any further target action must use a live verified session and
 current HackerOne admission.
 
+The [December 16 current-build Doppler pilot](H1_DOPPLER_CURRENT_BUILD_PILOT_2026-12-16.md)
+recovered both existing owned accounts into independently proved native
+sessions and completed a new admitted paired capture on `6336c30`. Its
+receipt recorded two HTTP observations per principal, zero derived-artifact
+candidates, zero canonical findings, and zero bounty-report items. The run
+resolved a restart account-source gap and an exact peer-page precondition.
+It did not test a live one-use effect or establish an accepted report; the
+first research bet above therefore remains open.
+
 The [current-source background VAL acceptance](VAL_CURRENT_SOURCE_BACKGROUND_NATIVE_ACCEPTANCE_2026-12-05.md)
 passed the seven native zero-account, signup, email-code, S24, and S25 cases
 after the Doppler recovery edits on the recorded 1,063-file source manifest
