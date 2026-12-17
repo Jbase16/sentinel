@@ -29,6 +29,8 @@ def test_exact_observed_expired_or_not_found_page_is_a_response_denial():
     [
         (403, _HEADERS, _EXPIRED_PAGE),
         (400, {"content-type": "application/json"}, _EXPIRED_PAGE),
+        (400, _HEADERS, _EXPIRED_PAGE + b" " * (16 * 1024)),
+        (400, _HEADERS, _EXPIRED_PAGE + b"\xff"),
         (400, _HEADERS, _EXPIRED_PAGE.replace(b"Share Something", b"Bad Request")),
         (400, _HEADERS, _EXPIRED_PAGE.replace(b"has expired", b"is invalid")),
         (

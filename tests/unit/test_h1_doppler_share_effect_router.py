@@ -263,6 +263,19 @@ class _ContinuationTarget:
                 "csrf": "synthetic-new-csrf",
                 "messages": ["Invalid CSRF token"],
             })
+        if self.replay in {"html_expired", "html_mixed"}:
+            suffix = "<p>Invalid CSRF token</p>" if self.replay == "html_mixed" else ""
+            page = (
+                "<!doctype html><html><head><title>Share Something | Doppler Share"
+                "</title></head><body class=\"page_not_found\">"
+                "<main class=\"main-content-container\"><div class=\"error-container\">"
+                "<h1 class=\"error\">This link does not exist or has expired.</h1>"
+                f"</div></main>{suffix}</body></html>"
+            )
+            return httpx.Response(
+                400, content=page.encode(),
+                headers={"content-type": "text/html; charset=utf-8"},
+            )
         raise AssertionError("unexpected continuation mode")
 
 
@@ -690,7 +703,9 @@ def test_replay_continuation_verifies_owned_canary_without_new_share(monkeypatch
 
 @pytest.mark.parametrize("replay,expected", [
     ("expired", "replay_denied_observed"),
+    ("html_expired", "replay_denied_observed"),
     ("csrf", "replay_inconclusive"),
+    ("html_mixed", "replay_inconclusive"),
 ])
 def test_replay_continuation_distinguishes_expiry_from_csrf(
     monkeypatch, tmp_path, replay, expected,
@@ -700,7 +715,9 @@ def test_replay_continuation_distinguishes_expiry_from_csrf(
     assert outcome["status"] == expected
     assert outcome["first_owned_canary_verified"] is True
     assert outcome["replay_owned_canary_verified"] is False
-    assert outcome["replay_denial_observed"] is (replay == "expired")
+    assert outcome["replay_denial_observed"] is (
+        replay in {"expired", "html_expired"}
+    )
     assert [request.method for request in setup.target.requests] == ["GET", "POST"]
 
 
