@@ -2558,6 +2558,50 @@ def load_recovered_doppler_owned_session(
     }
 
 
+def load_recovered_doppler_session_for_native(
+    *, persona_id: str, native_session_id: str,
+) -> dict[str, Any]:
+    """Find one fully proved recovery for an already bound native persona.
+
+    The active-file catalog is only a lookup hint. Each matching record is
+    revalidated through the original verified signup, signed recovery
+    envelope, identity capsule, and append-only proof before use.
+    """
+
+    if not isinstance(persona_id, str) or re.fullmatch(r"[0-9a-f]{32}", persona_id) is None:
+        raise ValueError("Doppler recovered persona invalid")
+    if not isinstance(native_session_id, str) or not native_session_id:
+        raise ValueError("Doppler recovered native session invalid")
+    matches = []
+    for path in _private_root().glob("active-*.json"):
+        candidate = _read_private(path, max_bytes=8192)
+        if (
+            candidate.get("persona_id") != persona_id
+            or candidate.get("native_session_id") != native_session_id
+        ):
+            continue
+        session_ref = candidate.get("session_ref")
+        job_id = candidate.get("job_id")
+        if (
+            not isinstance(session_ref, str)
+            or _SESSION_REF.fullmatch(session_ref) is None
+            or path != _active_path(session_ref)
+            or not isinstance(job_id, str)
+            or re.fullmatch(r"[0-9a-f]{32}", job_id) is None
+        ):
+            raise ValueError("Doppler recovered active record changed")
+        active = load_recovered_doppler_owned_session(session_ref, job_id=job_id)
+        if (
+            active["persona_id"] != persona_id
+            or active["native_session_id"] != native_session_id
+        ):
+            raise ValueError("Doppler recovered native binding changed")
+        matches.append(active)
+    if len(matches) != 1:
+        raise ValueError("Doppler recovered native session unavailable")
+    return matches[0]
+
+
 async def _activate(session_ref: str) -> dict[str, Any]:
     proof, pending, context = await asyncio.to_thread(_proof, session_ref)
     try:

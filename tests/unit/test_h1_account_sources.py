@@ -283,6 +283,41 @@ async def test_verified_signup_pair_is_usable_only_in_exact_native_sessions(
 
 
 @pytest.mark.asyncio
+async def test_doppler_recovered_pair_is_checked_after_restart_without_jobs(
+    account_sources, monkeypatch,
+):
+    case = account_sources
+    envelope = case.capture_envelope([CONTROLLED_WORKFLOW])
+    envelope.target_handle = "doppler"
+    envelope.sign()
+    case.jobs.clear()  # The process-wide signup orchestrator starts empty.
+    calls = []
+
+    async def recovered(persona, *, recipe_id, target_origin, envelope, vault):
+        calls.append((persona.persona_id, recipe_id, target_origin))
+        return case.sessions[persona.persona_id]
+
+    monkeypatch.setattr(
+        h1_account_sources, "_checked_doppler_recovery_session", recovered,
+    )
+    assert await checked_h1_account_sessions(
+        envelope, target_origin=ORIGIN, target_handle="doppler",
+        personas=(case.owner, case.member), vault=case.vault,
+    ) == case.sessions
+    assert {persona_id for persona_id, _, _ in calls} == {
+        case.owner.persona_id, case.member.persona_id,
+    }
+
+    envelope.target_handle = HANDLE
+    envelope.sign()
+    with pytest.raises(H1AccountSourceDenied, match="account_truth_unverified"):
+        await checked_h1_account_sessions(
+            envelope, target_origin=ORIGIN, target_handle=HANDLE,
+            personas=(case.owner, case.member), vault=case.vault,
+        )
+
+
+@pytest.mark.asyncio
 async def test_mixed_provisioned_and_verified_signup_sources(account_sources):
     case = account_sources
     envelope = case.capture_envelope([CONTROLLED_WORKFLOW])
