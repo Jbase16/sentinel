@@ -348,7 +348,7 @@ def _preflight(setup):
 def _ready_preflight(setup, monkeypatch):
     _create(setup)
     prior = setup.receipts.load(trial._CREATE_FINGERPRINT)
-    monkeypatch.setattr(trial, "_now", lambda: prior.updated_at + 24 * 60 * 60 + 1)
+    monkeypatch.setattr(trial, "_now", lambda: prior.updated_at)
     setup.target.requests.clear()
     setup.target.request_times.clear()
     setup.calls.clear()
@@ -389,7 +389,7 @@ def test_mounted_profile_is_nonauthoritative_and_sensitive(monkeypatch):
     assert v3_profile["homepage_preflight_one_shot"] is True
     assert v3_profile["homepage_preflight_private_response_slots"] == 1
     assert v3_profile["prior_completed_create_ref"] == trial._PROFILE_REF
-    assert v3_profile["prior_create_wait_seconds"] == 24 * 60 * 60
+    assert v3_profile["prior_create_wait_seconds"] == 0
     assert v3_profile["required_private_response_slots"] == 5
     assert v3_profile["prior_share_cleanup_verified"] is False
     assert v3_profile["finding_authority"] is False
@@ -423,7 +423,16 @@ def test_homepage_preflight_mounted_auth_path_only_gets_target_home(
 ):
     setup = _setup(monkeypatch, tmp_path)
     _ready_preflight(setup, monkeypatch)
+    for number in range(5):
+        setup.response.save_response(
+            receipt_id="behavioral-" + f"{number + 80:064x}",
+            envelope_id=f"{number + 80:032x}",
+            reviewed_form_ref=discovery._FORM_REF,
+            h1_review_ref=_REVIEW,
+            status=200, headers={"content-type": "application/json"}, body=b"{}",
+        )
     regular_before = set((tmp_path / "diagnostics").glob("*.json"))
+    assert len(regular_before) == 6
     monkeypatch.setattr(
         auth, "get_config",
         lambda: SimpleNamespace(
@@ -507,7 +516,7 @@ def test_homepage_preflight_denies_scope_change_before_target_or_receipt(
     assert setup.receipts.load(trial._HOME_PREFLIGHT_FINGERPRINT) is None
 
 
-def test_homepage_preflight_requires_v2_wait_before_h1_or_target(
+def test_homepage_preflight_requires_completed_v2_receipt_before_h1_or_target(
     monkeypatch, tmp_path,
 ):
     setup = _setup(monkeypatch, tmp_path)
@@ -525,7 +534,7 @@ def test_homepage_preflight_requires_create_effect_capacity_before_h1(
 ):
     setup = _setup(monkeypatch, tmp_path)
     _ready_preflight(setup, monkeypatch)
-    for number in range(3):
+    for number in range(11):
         setup.response.save_response(
             receipt_id="behavioral-" + f"{number + 80:064x}",
             envelope_id=f"{number + 80:032x}",
@@ -538,6 +547,7 @@ def test_homepage_preflight_requires_create_effect_capacity_before_h1(
         _preflight(setup)
 
     assert denied.value.status_code == 409
+    assert len(list((tmp_path / "diagnostics").glob("*.json"))) == 12
     assert setup.calls == [] and setup.target.requests == []
     assert setup.receipts.load(trial._HOME_PREFLIGHT_FINGERPRINT) is None
 
@@ -689,23 +699,14 @@ def test_v3_create_requires_completed_v2_receipt_before_h1_or_target(
     assert setup.receipts.load(trial._CREATE_FINGERPRINT_V3) is None
 
 
-def test_v3_create_waits_one_day_then_creates_one_receipted_share(
+def test_v3_create_immediately_after_completed_v2_receipt_is_one_shot(
     monkeypatch, tmp_path,
 ):
     setup = _setup(monkeypatch, tmp_path)
     v2 = _create(setup)
     prior = setup.receipts.load(trial._CREATE_FINGERPRINT)
     request = _v3_request(setup)
-    monkeypatch.setattr(trial, "_now", lambda: prior.updated_at + 24 * 60 * 60 - 1)
-
-    with pytest.raises(HTTPException) as denied:
-        _create_v3(request)
-
-    assert denied.value.detail == "doppler_trial_prior_v2_share_wait"
-    assert [sent.method for sent in setup.target.requests] == ["GET", "POST"]
-    assert setup.receipts.load(trial._CREATE_FINGERPRINT_V3) is None
-
-    monkeypatch.setattr(trial, "_now", lambda: prior.updated_at + 24 * 60 * 60 + 1)
+    monkeypatch.setattr(trial, "_now", lambda: prior.updated_at)
     created = _create_v3(request)
 
     assert created["status"] == "created_link_observed"
@@ -732,8 +733,8 @@ def test_v3_create_refuses_when_effect_diagnostics_would_exceed_capacity(
     _create(setup)
     prior = setup.receipts.load(trial._CREATE_FINGERPRINT)
     request = _v3_request(setup)
-    monkeypatch.setattr(trial, "_now", lambda: prior.updated_at + 24 * 60 * 60 + 1)
-    for number in range(5):
+    monkeypatch.setattr(trial, "_now", lambda: prior.updated_at)
+    for number in range(11):
         setup.response.save_response(
             receipt_id="behavioral-" + f"{number + 50:064x}",
             envelope_id=f"{number + 50:032x}",
@@ -748,6 +749,7 @@ def test_v3_create_refuses_when_effect_diagnostics_would_exceed_capacity(
         _create_v3(request)
 
     assert denied.value.status_code == 409
+    assert len(list((tmp_path / "diagnostics").glob("*.json"))) == 12
     assert len(setup.calls) == calls_before
     assert len(setup.target.requests) == requests_before
     assert setup.receipts.load(trial._CREATE_FINGERPRINT_V3) is None
@@ -758,7 +760,7 @@ def test_v3_create_scope_drift_aborts_before_second_post(monkeypatch, tmp_path):
     _create(setup)
     prior = setup.receipts.load(trial._CREATE_FINGERPRINT)
     request = _v3_request(setup)
-    monkeypatch.setattr(trial, "_now", lambda: prior.updated_at + 24 * 60 * 60 + 1)
+    monkeypatch.setattr(trial, "_now", lambda: prior.updated_at)
     setup.snapshots[trial.SEND].forbidden.add(trial.SEND)
 
     with pytest.raises(HTTPException) as denied:

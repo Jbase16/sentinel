@@ -1168,7 +1168,7 @@ def test_two_session_requires_four_private_response_slots_before_target(
 ):
     setup = _setup_two_session(monkeypatch, tmp_path, replay="owned")
     diagnostics = DopplerPrivateResponseStore(tmp_path / "diagnostics")
-    for index in range(4):
+    for index in range(12):
         diagnostics.save_response(
             receipt_id=setup.capture.receipt_id,
             envelope_id=setup.capture.envelope_id,
@@ -1178,7 +1178,7 @@ def test_two_session_requires_four_private_response_slots_before_target(
             headers={"content-type": "text/plain"},
             body=f"owned diagnostic {index}".encode(),
         )
-    assert len(list((tmp_path / "diagnostics").glob("h1_doppler_share_diagnostic:*.json"))) == 5
+    assert len(list((tmp_path / "diagnostics").glob("h1_doppler_share_diagnostic:*.json"))) == 13
 
     with pytest.raises(HTTPException) as denied:
         _run_two_session(setup)

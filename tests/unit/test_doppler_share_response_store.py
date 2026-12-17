@@ -81,9 +81,11 @@ def test_tampered_response_refused_by_load_and_preflight(tmp_path, change):
 def test_response_capacity_ttl_and_symlink_boundaries(tmp_path):
     root = tmp_path / "diagnostics"
     store = DopplerPrivateResponseStore(root)
-    saves = [_save(store, number) for number in range(8)]
+    saves = [_save(store, number) for number in range(16)]
     with pytest.raises(DopplerPrivateStoreError, match="limit"):
         store.preflight()
+    with pytest.raises(DopplerPrivateStoreError, match="limit"):
+        _save(store, 16)
     path = root / f"{saves[0].diagnostic_ref}.json"
     record = json.loads(path.read_text())
     record["created_at"] = float(time.time() - 24 * 60 * 60 - 1)
@@ -116,10 +118,11 @@ def test_sequence_capacity_preflight_requires_all_response_slots(tmp_path):
         _save(store, number)
 
     store.preflight()
-    store.preflight_capacity(2)
+    store.preflight_capacity(5)
+    store.preflight_capacity(10)
     with pytest.raises(DopplerPrivateStoreError, match="limit"):
-        store.preflight_capacity(5)
-    for invalid in (0, 9, True, 1.0):
+        store.preflight_capacity(11)
+    for invalid in (0, 17, True, 1.0):
         with pytest.raises(DopplerPrivateStoreError, match="capacity_invalid"):
             store.preflight_capacity(invalid)
 
@@ -129,7 +132,9 @@ def test_sequence_capacity_preflight_requires_all_response_slots(tmp_path):
         record = json.loads(path.read_text())
         record["created_at"] = float(time.time() - 24 * 60 * 60 - 1)
         path.write_text(json.dumps(record))
-    store.preflight_capacity(5)
+    store.preflight_capacity(13)
+    with pytest.raises(DopplerPrivateStoreError, match="limit"):
+        store.preflight_capacity(14)
     assert len(list((tmp_path / "diagnostics").glob(
         "h1_doppler_share_diagnostic:*.json"
     ))) == 3

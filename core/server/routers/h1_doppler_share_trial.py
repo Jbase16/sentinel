@@ -105,7 +105,7 @@ _PROFILE_REF_V3 = stable_hash("h1_doppler_share_trial", {
     "create": "one fresh synthetic encrypted share, one view, one day",
     "prior_completed_create_ref": _PROFILE_REF,
     "prior_completed_create_fingerprint": _CREATE_FINGERPRINT,
-    "prior_create_wait_seconds": 24 * 60 * 60,
+    "prior_create_wait_seconds": 0,
     "receive_page": False,
 })
 _CREATE_WORKFLOW_V3 = f"h1_doppler_share_trial_v3:create:{_PROFILE_REF_V3}"
@@ -314,8 +314,8 @@ def _prior_v1_create_nonmutating(receipts: BehavioralReceiptStore) -> None:
         raise DopplerTrialDenied("doppler_trial_prior_nonmutating_receipt_unavailable")
 
 
-def _prior_v2_create_elapsed(receipts: BehavioralReceiptStore) -> None:
-    """A prior one-day request is a wait gate, not proof of target cleanup."""
+def _prior_v2_create_confirmed(receipts: BehavioralReceiptStore) -> None:
+    """Bind the next owned share to its prior receipt without assuming cleanup."""
 
     prior = receipts.load(_CREATE_FINGERPRINT)
     if (
@@ -339,8 +339,6 @@ def _prior_v2_create_elapsed(receipts: BehavioralReceiptStore) -> None:
         or prior.updated_at > now + 60
     ):
         raise DopplerTrialDenied("doppler_trial_prior_v2_clock_invalid")
-    if now < prior.updated_at + 24 * 60 * 60:
-        raise DopplerTrialDenied("doppler_trial_prior_v2_share_wait")
 
 
 def _receive_terminal(
@@ -404,7 +402,7 @@ async def doppler_share_trial_profile_v3(
         "homepage_preflight_one_shot": True,
         "homepage_preflight_private_response_slots": 1,
         "prior_completed_create_ref": _PROFILE_REF,
-        "prior_create_wait_seconds": 24 * 60 * 60,
+        "prior_create_wait_seconds": 0,
         "maximum_create_stage_requests": 2,
         "maximum_create_stage_mutations": 1,
         "required_private_response_slots": 5,
@@ -435,7 +433,7 @@ async def preflight_doppler_share_homepage(
         receipts = BehavioralReceiptStore()
         receipts.preflight()
         _prior_discovery_elapsed(receipts)
-        _prior_v2_create_elapsed(receipts)
+        _prior_v2_create_confirmed(receipts)
         DopplerPrivateResponseStore().preflight_capacity(5)
         response_store = _home_preflight_response_store()
         response_store.preflight_capacity(1)
@@ -571,7 +569,7 @@ async def create_doppler_share_trial_v3(
         raise HTTPException(status_code=409, detail="doppler_trial_profile_changed")
     return await _create_trial(
         req, profile_ref=_PROFILE_REF_V3, workflow=_CREATE_WORKFLOW_V3,
-        fingerprint=_CREATE_FINGERPRINT_V3, prior_gate=_prior_v2_create_elapsed,
+        fingerprint=_CREATE_FINGERPRINT_V3, prior_gate=_prior_v2_create_confirmed,
     )
 
 

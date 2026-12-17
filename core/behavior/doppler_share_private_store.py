@@ -44,6 +44,7 @@ _RESPONSE_HEADERS = frozenset({
 })
 _MAX_HEADER_VALUE_CHARS = 768
 _MAX_ENTRIES = 8
+_MAX_RESPONSE_ENTRIES = 16
 _CAPTURE_MAX_AGE_SECONDS = 36 * 60 * 60
 _DIAGNOSTIC_MAX_AGE_SECONDS = 24 * 60 * 60
 
@@ -704,7 +705,7 @@ class DopplerPrivateResponseStore(DopplerPrivateShareStore):
                 cls._validated_response(record, diagnostic_ref, now)
                 active += 1
         os.fsync(root_fd)
-        if active >= _MAX_ENTRIES:
+        if active >= _MAX_RESPONSE_ENTRIES:
             raise DopplerPrivateStoreError("doppler_private_response_limit")
         return active
 
@@ -714,7 +715,7 @@ class DopplerPrivateResponseStore(DopplerPrivateShareStore):
     def preflight_capacity(self, additional: int) -> None:
         """Require room for a whole bounded response sequence before target work."""
 
-        if type(additional) is not int or not 1 <= additional <= _MAX_ENTRIES:
+        if type(additional) is not int or not 1 <= additional <= _MAX_RESPONSE_ENTRIES:
             raise DopplerPrivateStoreError("doppler_private_response_capacity_invalid")
         self._check_parent_links()
         try:
@@ -724,7 +725,7 @@ class DopplerPrivateResponseStore(DopplerPrivateShareStore):
                 lock_fd = self._lock(root_fd)
                 try:
                     active = self._sweep_responses_locked(root_fd, time.time())
-                    if active + additional > _MAX_ENTRIES:
+                    if active + additional > _MAX_RESPONSE_ENTRIES:
                         raise DopplerPrivateStoreError("doppler_private_response_limit")
                 finally:
                     fcntl.flock(lock_fd, fcntl.LOCK_UN)

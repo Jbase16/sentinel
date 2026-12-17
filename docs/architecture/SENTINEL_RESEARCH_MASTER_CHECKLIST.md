@@ -442,10 +442,10 @@ nonpromoting receipts. Its focused tests pass and retained live responses fit
 its page and response parsers. The live two-session result is still open. The
 later `60eaafd` source also requires the first owned read to report its
 one-view exhaustion before a second POST; the final Share partition passed
-140 tests. The prior one-day creation wait and private evidence capacity
-prevent a new share
-before approximately December 17, 5:13 p.m. Pacific, subject to a fresh
-capacity and program review; that wait is not cleanup proof.
+140 tests. At `91a6307`, Sentinel's own one-day creation wait and eight-entry
+private response capacity would have blocked a new share until approximately
+December 17, 5:13 p.m. Pacific. These were usage and evidence-custody limits,
+not HackerOne or Doppler policy or cleanup proof.
 The `44ed188` follow-on requires distinct outgoing POST Cookie headers,
 rejects a denial response that also says `success=true`, and adds a signed
 one-shot homepage form preflight before creation. It also provides a read-only offline
@@ -454,6 +454,14 @@ passed 221 tests and the local security gate passed. The same committed
 source passed renewed owned VAL URL-to-report acceptance (one ordinary case
 and seven native cases, clean terminal cleanup). These checks prepare the
 next exact-scope Share trial; they do not supply its live two-session result.
+The revised v3 contract keeps the exact completed-v2 receipt and one-shot
+trial but removes the elapsed wait for a separate synthetic share. Its
+response-only diagnostic cap is 16, leaving room for the six retained and
+five planned responses while preserving the full-sequence capacity check.
+The changed source passed 221 focused Share tests and the repository security
+gate. The existing Share data root passed the completed-receipt and five-slot
+preflight without target traffic. A fresh H1 review is required before the
+target trial; the live two-session effect remains unobserved.
 
 The [Doppler dashboard account pilot](H1_DOPPLER_ACCOUNT_PILOT_2026-12-04.md)
 used three counted HackerOne-alias signup submissions, independently verified

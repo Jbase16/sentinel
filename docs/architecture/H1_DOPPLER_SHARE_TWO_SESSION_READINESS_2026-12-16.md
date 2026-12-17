@@ -1,7 +1,9 @@
 # Doppler Share two-session effect readiness, 2026-12-16
 
-Status: **focused-tested and source-locked at `44ed188`; external two-session
-effect not yet observed**. Sentinel commit `75a220b9dc7c38c283a7041dfde1d8a9c399f0d7`
+Status: **external two-session effect not yet observed**. The `44ed188`
+source passed focused tests and owned VAL acceptance; the revised v3 usage
+controls passed 221 Share tests and the repository security gate. Sentinel commit
+`75a220b9dc7c38c283a7041dfde1d8a9c399f0d7`
 adds a fresh one-share creation stage and a four-request, two-session effect
 stage. Commit `60eaafd045bee7f95c051ea176db108440e13fc5` also requires
 the first read to report that its requested single view is exhausted before
@@ -38,9 +40,9 @@ denial, or inconclusive. A denial page does not establish which internal check
 rejected the request. All results keep `finding_authority=false`,
 `promotion_authority=false`, and `cleanup_verified=false`.
 
-The additive v3 creation route needs the completed v2 creation receipt and at
-least 24 hours after its completion. It has a new reviewed profile, signed
-workflow, and durable one-use fingerprint; it can create at most one new
+The additive v3 creation route needs the completed v2 creation receipt, with
+no elapsed-time wait for a separate synthetic share. It has a new reviewed
+profile, signed workflow, and durable one-use fingerprint; it can create at most one new
 synthetic encrypted share with one requested view and one requested day. The
 effect route binds that new capture and its signed creation envelope to a
 current HackerOne review and a separate exact-origin signed effect workflow.
@@ -74,19 +76,27 @@ matched the exact denial-page classifier. The retained first response also
 matched the new exact exhaustion signal. These are local interpretations of
 already captured traffic, not a new two-session live observation.
 
-The private response store permits eight active diagnostics. Independent
-review found that the six retained December 16 diagnostics would leave too
-little room to retain the new create response plus all four effect responses
-at the first 24-hour opening. A locked capacity preflight now requires five
-free slots before v3 creation reaches HackerOne or the target, and rechecks
-four free slots before the effect. In the current private root, both the
-24-hour wait and five-slot preflight refuse a new run. The v2 creation receipt
-completed at `2026-12-17T00:58:02.916613Z`, so its wait ends at
-`2026-12-18T00:58:02.916613Z`. Based on the present diagnostic timestamps,
-five slots become available after approximately `2026-12-18T01:13:00Z`
-(December 17, 5:13 p.m. Pacific), assuming no intervening diagnostic is
-written. This is a local capacity estimate, not target expiry or cleanup
-proof.
+At `91a6307`, the private response store permitted eight active diagnostics.
+Independent review found that the six retained December 16 diagnostics left
+too little room for a new create response and four effect responses. That
+source also waited 24 hours after the completed v2 creation receipt. The
+receipt completed at `2026-12-17T00:58:02.916613Z`; the old wait would have
+ended at `2026-12-18T00:58:02.916613Z`. Under the old eight-slot limit, five
+slots would have become available after approximately
+`2026-12-18T01:13:00Z` (December 17, 5:13 p.m. Pacific), assuming no new
+diagnostics. These were Sentinel usage and evidence-custody controls, not
+HackerOne or Doppler policy or proof of target expiry or cleanup.
+
+The revised v3 contract keeps the completed-v2 receipt prerequisite but does
+not wait for its requested one-day expiry. The response diagnostic store alone
+has a bounded 16-entry capacity; private capture and pending-payload stores
+retain their eight-entry limits. Six retained diagnostics plus the five
+planned new responses fit within 16. A locked preflight still requires room
+for all five before v3 creation reaches HackerOne or the target, and rechecks
+four free slots before the effect. Diagnostics retain their 24-hour lifetime.
+An isolated check against the existing Share data root confirmed the completed
+v2 receipt and five available response slots under the revised bound, without
+making a Share application request.
 
 The port 8766 Doppler account-pilot backend used a separate **account** data
 root and was stopped after its current-build evidence. The next Share run
@@ -108,8 +118,8 @@ The local API call dispatches only one admitted, paced, TLS-verified target
 `GET /`, capped at 16 KiB. It stores the bounded response in a separate 0600
 private diagnostic root before checking the strict form contract, then writes
 a nonpromoting fixed one-shot receipt bound to the v3 trial profile. The route
-requires the prior v2 creation wait and five free create/effect diagnostic
-slots before any HackerOne or target request. A changed form
+requires the completed v2 creation receipt and five free create/effect
+diagnostic slots before any HackerOne or target request. A changed form
 leaves a terminal receipt and private diagnostic; it does not create a share.
 The separate root preserves all five available slots needed by v3 creation
 and the four-response effect sequence. The route and strict receipt shapes
@@ -133,7 +143,7 @@ A fresh authenticated HackerOne API review at
 `2026-12-17T05:28:59.955910Z` found the Doppler program open, the retained
 owned Share link admitted, the same active-review marker, `report_hold=false`,
 and zero reviewed report prohibitions. This was a read-only review with no
-Share target request; scope must be checked again for the next-day run.
+Share target request; scope must be checked again for the next live run.
 A second read-only conduct review at `2026-12-17T05:58:56.538955Z`
 confirmed the exact `share.doppler.com` URL asset is bounty eligible for
 access to shared secrets or bypass of secret-access controls. The program
@@ -162,9 +172,10 @@ two-session route.
 
 ## Next live gate
 
-After the wait and capacity checks pass, obtain a new current authenticated
-HackerOne program/scope review. Sign the separate exact-origin homepage
-preflight workflow and run its one bounded target GET and strict page-profile
+After the revised source passes focused and exact-build checks, verify the
+completed v2 receipt and diagnostic capacity, then obtain a new current
+authenticated HackerOne program/scope review. Sign the separate exact-origin
+homepage preflight workflow and run its one bounded target GET and strict page-profile
 check before the one-use v3 route; a changed form then does not spend the
 create receipt. Then sign separate, exact-origin v3 create and two-session
 effect envelopes and run one v3 create followed promptly by one effect
