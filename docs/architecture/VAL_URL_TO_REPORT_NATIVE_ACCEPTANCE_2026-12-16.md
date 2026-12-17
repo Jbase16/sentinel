@@ -282,3 +282,36 @@ the evidence-index SHA-256 is
 `71bfb91d39630f6cea502354c775bc8e410257f2dd5f2f53874e8bb4e28b09cb`.
 This renews owned-lab URL-to-report acceptance for the named source. The
 external Share two-session effect remains unobserved.
+
+## e92902c revised Share usage-control renewal
+
+The v3 Share trial removed its Sentinel-imposed elapsed wait for a separate
+synthetic share while retaining the completed prior receipt, one-shot stages,
+and five-slot response preflight. The response-only diagnostic bound became
+16. Source `e92902c` was locked before owned VAL traffic: the private manifest
+selected **1,046 Sentinel files** and **260 VAL files**, SHA-256
+`1baa3be1b60aa8230b6f811edb06480c82ed38065541c2f4a3f092cae019e9b9`.
+Post-run rehash found zero changed or missing files and HEAD remained
+`e92902c`.
+
+On the isolated native backend at `127.0.0.1:8769`, the ordinary entered-URL
+S05/S06 Scan test exited 0: **one passed in 8.19 seconds**. Independent
+database and authenticated report reads found one finding and one redacted
+report for vulnerable S05, and zero findings or reports for secure S06; both
+report checks had zero holds. The six-file native partition exited 0:
+**seven passed in 71.06 seconds**, with no failures, skips, or warnings.
+Pre-run and post-run VAL health passed. Independent cleanup was `clean` with
+zero outstanding state. All 140 frontmost-window samples showed Safari with
+no sample errors; the isolated app/backend stopped and the separate H1 app
+remained running.
+
+Private `0700` evidence with `0600` files is under
+`/Users/jason/Library/Application Support/SentinelForge/acceptance-evidence/val-e92902c-20261217T0701Z/`.
+The summary SHA-256 is
+`a18df2df606b460833156e00f2b8fdae20072946c1279100a1ef51e0a27896fd`;
+the index SHA-256 is
+`c7eb72d9fc59f916998c40d0be7ec4aca618e07e91722bd2a7bdb35fb9573578`.
+This establishes the owned VAL URL-to-report path on `e92902c`. The later
+live Doppler Share run on that source observed a denied second-session read,
+not a bounty finding. The logging-only follow-on source at `1ec3e6d` was
+verified with focused tests and backend smoke, not a renewed native VAL run.

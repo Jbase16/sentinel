@@ -1,6 +1,7 @@
 # Doppler Share two-session effect readiness, 2026-12-16
 
-Status: **external two-session effect not yet observed**. The `44ed188`
+Status: **completed as a live-observed replay denial on `e92902c`**. See the
+[live result](H1_DOPPLER_SHARE_TWO_SESSION_LIVE_2026-12-16.md). The `44ed188`
 source passed focused tests and owned VAL acceptance; the revised v3 usage
 controls passed 221 Share tests and the repository security gate. Sentinel commit
 `75a220b9dc7c38c283a7041dfde1d8a9c399f0d7`
@@ -170,7 +171,10 @@ HTTPS one-use twins with target-side ledgers and clean independent cleanup.
 It exercises the mounted anonymous one-use route, not this Doppler-specific
 two-session route.
 
-## Next live gate
+## Planned live gate, completed on `e92902c`
+
+The procedure below is retained as the pre-run plan; its observed outcome is
+recorded at the end of this section and in the linked live record.
 
 After the revised source passes focused and exact-build checks, verify the
 completed v2 receipt and diagnostic capacity, then obtain a new current
@@ -196,3 +200,10 @@ opening. Any later exact-link access observation for that prior share must
 bind to its completed creation receipt and retained capture, not require the
 expired raw response diagnostic. The existing receipt, response hash, and
 redacted live summary remain the historical first-read evidence.
+
+The current-source trial completed the planned homepage preflight, synthetic
+creation, and four-request two-session route. It observed a first owned-canary
+read and a second-session denial, with no finding or report promoted. The
+separate [live record](H1_DOPPLER_SHARE_TWO_SESSION_LIVE_2026-12-16.md)
+contains the bounded request counts, independent retained-response check,
+source-specific owned VAL result, and private-link logging remediation.

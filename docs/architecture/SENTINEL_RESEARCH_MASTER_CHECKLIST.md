@@ -439,7 +439,7 @@ now identifies commit `75a220b`: a new one-share creation receipt and an
 exact `GET A, GET B, POST A, POST B` route with independent sessions, canary
 decryption, current H1 admission, four private response captures, and strict
 nonpromoting receipts. Its focused tests pass and retained live responses fit
-its page and response parsers. The live two-session result is still open. The
+its page and response parsers. That result is now recorded below. The
 later `60eaafd` source also requires the first owned read to report its
 one-view exhaustion before a second POST; the final Share partition passed
 140 tests. At `91a6307`, Sentinel's own one-day creation wait and eight-entry
@@ -460,8 +460,16 @@ response-only diagnostic cap is 16, leaving room for the six retained and
 five planned responses while preserving the full-sequence capacity check.
 The changed source passed 221 focused Share tests and the repository security
 gate. The existing Share data root passed the completed-receipt and five-slot
-preflight without target traffic. A fresh H1 review is required before the
-target trial; the live two-session effect remains unobserved.
+preflight. The [live two-session result](H1_DOPPLER_SHARE_TWO_SESSION_LIVE_2026-12-16.md)
+then completed all seven bounded target requests on `e92902c`: first owned
+canary and exhausted view, then a second-session denial. The offline verifier
+agreed. No access-control bypass, bounty finding, report, or target cleanup
+was established. Same-source owned VAL acceptance passed one ordinary Scan,
+seven native cases, and the separate S26 twin. Private-link request logging
+was identified and its existing system log secured and redacted. Follow-on
+commit `1ec3e6d` suppresses third-party transport logs and secures active and
+rotated system logs; related tests, the security gate, and a no-target backend
+smoke passed. The VAL and live-effect evidence remain bound to `e92902c`.
 
 The [Doppler dashboard account pilot](H1_DOPPLER_ACCOUNT_PILOT_2026-12-04.md)
 used three counted HackerOne-alias signup submissions, independently verified
@@ -515,8 +523,8 @@ establish a live H1 one-use effect or an accepted bounty report.
 
 The later [75a220b URL-to-report renewal](VAL_URL_TO_REPORT_NATIVE_ACCEPTANCE_2026-12-16.md#75a220b-two-session-source-renewal)
 passed the ordinary S05/S06 Scan and all seven native cases on unchanged
-source with clean owned state; the external Share effect remains open.
+source with clean owned state; the external Share effect was then open.
 
-The final [60eaafd VAL renewal](VAL_URL_TO_REPORT_NATIVE_ACCEPTANCE_2026-12-16.md#60eaafd-first-view-contract-renewal)
+The [60eaafd VAL renewal](VAL_URL_TO_REPORT_NATIVE_ACCEPTANCE_2026-12-16.md#60eaafd-first-view-contract-renewal)
 again passed S05/S06 URL-to-report and all seven native cases with clean owned
-state and unchanged source; the Share two-session live result remains open.
+state and unchanged source; the Share two-session live result was then open.

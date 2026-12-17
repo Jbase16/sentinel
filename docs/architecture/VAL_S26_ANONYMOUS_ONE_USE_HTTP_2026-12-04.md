@@ -134,3 +134,31 @@ the evidence-index SHA-256 is
 `fba924a3ccb39aa519f0581114c321d8958dc2da8c9709a6a49e302357e35cb2`.
 This renews the controlled anonymous one-use effect evidence on the named
 source. It does not observe the separate Doppler Share two-session effect.
+
+## e92902c revised Share usage-control renewal
+
+The opt-in mounted S26 route ran against the owned VAL HTTPS secure and
+vulnerable twins on committed Sentinel source `e92902c`. A private pre-run
+manifest selected 1,046 Sentinel and 260 VAL files, SHA-256
+`ae93821a09626ef6d9c571fc93aaba6e8b15056055e8c83cc00a5b7c6ea5bca4`;
+post-run rehash found zero changed or missing files and HEAD remained
+`e92902c`. The test exited 0: **one passed in 23.17 seconds**, with 11
+bounded target requests per twin.
+
+| Twin | Verdict | Target status sequence | Ledger SHA-256 |
+| --- | --- | --- | --- |
+| secure | `secure_one_use_honored` | `201, 201, 403, 403, 200, 200, 403, 200, 200, 404, 404` | `a7992f2d89fefb5c109a74fdbe0f0da020107491d37759b6dcbe405fc4af310e` |
+| vulnerable | `replay_effect_observed_cleanup_unverified` | `201, 201, 403, 403, 200, 200, 200, 200, 200, 404, 404` | `aafe66afe374dbaff99b68aa51dbb81f3a3fbe78f545b79360c505257b2b8583` |
+
+Pre-run and post-run `make lab-health` passed. Independent VAL admin cleanup
+was `clean` with zero outstanding items, and the initial S25 secure scenario
+was restored. The H1 native app remained running. Both public receipts
+withheld finding and promotion authority. Private `0700` evidence with
+`0600` files is under
+`/Users/jason/Library/Application Support/SentinelForge/acceptance-evidence/val-s26-e92902c-20261217T0706Z/`.
+The summary SHA-256 is
+`2eb555f05c9d590b9c8dc62e67f512edd6317475ba31e1ea80c1980c1fe57f7b`;
+the index SHA-256 is
+`23dd6bbabf1db984d87cd2c7ddb0901d2f43523a6643684a058989e187cbfee8`.
+This is owned-lab evidence for the anonymous one-use route, separate from
+the later Doppler Share two-session live denial on the same source.
