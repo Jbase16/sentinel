@@ -68,6 +68,7 @@ _VERIFY_PREFIX = "h1_doppler_owned_session_verify_v1:"
 _EMAIL_STAGE_PREFIX = "h1_doppler_owned_session_email_stage_v1:"
 _PASSWORD_STAGE_PREFIX = "h1_doppler_owned_session_password_stage_v1:"
 _MFA_STAGE_PREFIX = "h1_doppler_owned_session_mfa_email_stage_v1:"
+_OWNED_PAGE_PREFIX = "h1_doppler_owned_page_navigate_v1:"
 _MFA_URL = _ORIGIN + "/login/mfa/email"
 _MFA_FORM = "form:has(input[name='code'])"
 _MFA_CODE = _MFA_FORM + " input[name='code']"
@@ -96,6 +97,11 @@ class RecoveryAbandonRequest(RecoverySessionRequest):
 
 class RecoveryVerifyRequest(RecoverySessionRequest):
     shape_ref: str = Field(pattern=r"^h1_doppler_login_shape:[0-9a-f]{64}$")
+    envelope_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+
+
+class RecoveryOwnedPageRequest(RecoverySessionRequest):
+    review_ref: str = Field(pattern=r"^h1_doppler_owned_page_review:[0-9a-f]{64}$")
     envelope_id: str = Field(pattern=r"^[0-9a-f]{32}$")
 
 
@@ -2875,5 +2881,177 @@ async def retry_doppler_owned_session_activation(
         "active_session_ref": active["session_ref"],
         "identity_ref": active["identity_ref"],
         "state": "verified", "account_created": False,
+        "target_mutation_sent": False,
+    }
+
+
+def _owned_page_claim_path(session_ref: str) -> Path:
+    return _active_path(session_ref).with_name(
+        "owned-page-claim-" + session_ref.split(":", 1)[1] + ".json"
+    )
+
+
+def _owned_page_observation_path(session_ref: str) -> Path:
+    return _active_path(session_ref).with_name(
+        "owned-page-observation-" + session_ref.split(":", 1)[1] + ".json"
+    )
+
+
+async def _owned_page_context(
+    job_id: str, session_ref: str,
+) -> tuple[dict[str, Any], _Context, str, str]:
+    active = await asyncio.to_thread(
+        load_recovered_doppler_owned_session, session_ref, job_id=job_id,
+    )
+    context = await asyncio.to_thread(_context, job_id)
+    binding = await persona_session_binding(active["persona_id"])
+    origin = canonical_origin(binding.current_url)
+    target_url = context.receipt["verification_identity_url"]
+    if (
+        not 0 <= time.time() - active["verified_at"] <= 6 * 3600
+        or active["persona_id"] != context.receipt["persona_id"]
+        or active["review_ref"] != context.review_ref
+        or active["review_marker"] != context.login.required_basis_marker
+        or binding.session_id != active["native_session_id"]
+        or origin is None or origin.as_url() != _ORIGIN
+        or urlsplit(target_url).query or urlsplit(target_url).fragment
+        or _OWNED_PATH.fullmatch(urlsplit(target_url).path) is None
+    ):
+        raise ValueError("Doppler owned page context changed")
+    review_ref = stable_hash("h1_doppler_owned_page_review", {
+        "version": 1, "session_ref": session_ref, "job_id": job_id,
+        "native_session_id": active["native_session_id"],
+        "identity_ref": active["identity_ref"],
+        "review_ref": context.review_ref,
+        "review_marker": active["review_marker"],
+        "target_url": target_url,
+    })
+    return active, context, review_ref, binding.current_url
+
+
+@router.post("/signup/{job_id}/doppler-owned-session-recovery/owned-page-review")
+async def review_doppler_recovered_owned_page(
+    job_id: str, req: RecoverySessionRequest,
+    _: bool = Depends(verify_sensitive_token),
+) -> dict[str, Any]:
+    """Review one exact owned URL after a proved native account recovery."""
+
+    try:
+        active, context, review_ref, _ = await _owned_page_context(
+            job_id, req.session_ref,
+        )
+        if _owned_page_claim_path(req.session_ref).exists():
+            raise ValueError("Doppler owned page navigation already claimed")
+    except (H1ActiveAdmissionError, AuthorizationDenied, OSError, ValueError,
+            TypeError, KeyError, RuntimeError, TimeoutError,
+            DriverUnavailable, PersonaWindowUnavailable) as exc:
+        raise HTTPException(
+            status_code=409, detail="h1_doppler_owned_page_review_unavailable",
+        ) from exc
+    return {
+        "session_ref": req.session_ref,
+        "review_ref": review_ref,
+        "recovery_review_ref": active["review_ref"],
+        "review_marker": active["review_marker"],
+        "identity_ref": active["identity_ref"],
+        "workflow": _OWNED_PAGE_PREFIX + review_ref,
+        "target_url": context.receipt["verification_identity_url"],
+        "navigation_action_budget": {"exact_url": context.receipt["verification_identity_url"],
+                                     "maximum_actions": 1},
+        "identity_verified": True,
+        "target_mutation_sent": False,
+    }
+
+
+@router.post("/signup/{job_id}/doppler-owned-session-recovery/owned-page-navigate-once")
+async def navigate_doppler_recovered_owned_page_once(
+    job_id: str, req: RecoveryOwnedPageRequest,
+    _: bool = Depends(verify_sensitive_token),
+) -> dict[str, Any]:
+    """Position the proved native window at its signed exact owned URL."""
+
+    async with _LOCK:
+        try:
+            active, context, review_ref, current_url = await _owned_page_context(
+                job_id, req.session_ref,
+            )
+            if req.review_ref != review_ref:
+                raise ValueError("Doppler owned page review changed")
+            envelope = _envelope(
+                req.envelope_id, context, _OWNED_PAGE_PREFIX + review_ref,
+                req.session_ref, review_ref, active["identity_ref"],
+            )
+            target_url = context.receipt["verification_identity_url"]
+            if not context.identity.admit(envelope).allows(target_url):
+                raise ValueError("Doppler owned page outside current H1 scope")
+            _write_once(_owned_page_claim_path(req.session_ref), {
+                "version": 1, "job_id": job_id, "session_ref": req.session_ref,
+                "persona_id": active["persona_id"],
+                "native_session_id": active["native_session_id"],
+                "identity_ref": active["identity_ref"],
+                "review_ref": review_ref,
+                "envelope_id": envelope.envelope_id,
+                "envelope_signature": envelope.attestation_signature,
+                "target_url_sha256": hashlib.sha256(target_url.encode()).hexdigest(),
+                "state": "navigation_may_have_dispatched",
+                "claimed_at": time.time(),
+            }, max_bytes=8192)
+        except (H1ActiveAdmissionError, AuthorizationDenied, OSError, ValueError,
+                TypeError, KeyError, RuntimeError, TimeoutError,
+                DriverUnavailable, PersonaWindowUnavailable) as exc:
+            raise HTTPException(
+                status_code=409, detail="h1_doppler_owned_page_navigation_unavailable",
+            ) from exc
+
+        observed_url = None
+        try:
+            driver = await GhostNativeDriver.from_pending_window(
+                active["native_session_id"], active["persona_id"],
+            )
+            driver.set_h1_research_username(context.username)
+            if await driver.current_url() != current_url:
+                raise ValueError("Doppler owned page changed before navigation")
+            await _PACERS.setdefault(
+                "doppler", H1RequestPacer(minimum_interval_seconds=1.0),
+            ).before_request()
+            await driver.navigate(target_url)
+            observed_url = await driver.current_url()
+            binding = await persona_session_binding(active["persona_id"])
+            if (
+                observed_url != target_url
+                or binding.session_id != active["native_session_id"]
+                or binding.current_url != target_url
+            ):
+                raise ValueError("Doppler owned page did not settle at exact URL")
+            outcome = "positioned"
+        except Exception:
+            outcome = "unconfirmed"
+        try:
+            _write_once(_owned_page_observation_path(req.session_ref), {
+                "version": 1, "job_id": job_id, "session_ref": req.session_ref,
+                "native_session_id": active["native_session_id"],
+                "review_ref": review_ref,
+                "envelope_id": envelope.envelope_id,
+                "state": outcome,
+                "observed_url_sha256": (
+                    hashlib.sha256(observed_url.encode()).hexdigest()
+                    if isinstance(observed_url, str) else None
+                ),
+                "observed_at": time.time(),
+            }, max_bytes=8192)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(
+                status_code=409, detail="h1_doppler_owned_page_outcome_unavailable",
+            ) from exc
+        if outcome != "positioned":
+            raise HTTPException(
+                status_code=409, detail="h1_doppler_owned_page_outcome_unavailable",
+            )
+    return {
+        "session_ref": req.session_ref,
+        "state": "positioned",
+        "target_url_sha256": hashlib.sha256(target_url.encode()).hexdigest(),
+        "identity_verified": True,
+        "account_created": False,
         "target_mutation_sent": False,
     }

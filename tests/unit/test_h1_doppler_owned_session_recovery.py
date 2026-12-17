@@ -1918,6 +1918,113 @@ def test_active_recovery_loader_rejects_wrong_job_or_proof(private_root, monkeyp
         recovery.load_recovered_doppler_owned_session(SESSION, job_id=JOB)
 
 
+@pytest.mark.parametrize("changed", ["none", "stale", "wrong_native", "off_origin"])
+@pytest.mark.asyncio
+async def test_owned_page_review_requires_live_fresh_proved_session(
+    private_root, monkeypatch, changed,
+):
+    context = _context()
+    active = {
+        "persona_id": PERSONA, "native_session_id": "native-new",
+        "review_ref": context.review_ref, "review_marker": MARKER,
+        "identity_ref": "h1_doppler_owned_session_proof:" + "a" * 64,
+        "verified_at": time.time() - (7 * 3600 if changed == "stale" else 5),
+    }
+    monkeypatch.setattr(recovery, "load_recovered_doppler_owned_session",
+                        lambda _ref, *, job_id: active)
+    monkeypatch.setattr(recovery, "_context", lambda _job: context)
+    async def binding(_persona):
+        return SimpleNamespace(
+            session_id="other-native" if changed == "wrong_native" else "native-new",
+            current_url=("https://example.test/" if changed == "off_origin"
+                         else recovery._ORIGIN + "/login/mfa/setup"),
+        )
+    monkeypatch.setattr(recovery, "persona_session_binding", binding)
+    req = recovery.RecoverySessionRequest(session_ref=SESSION)
+    if changed == "none":
+        reviewed = await recovery.review_doppler_recovered_owned_page(JOB, req, True)
+        assert reviewed["target_url"] == URL
+        assert reviewed["recovery_review_ref"] == context.review_ref
+        assert reviewed["navigation_action_budget"]["maximum_actions"] == 1
+        assert reviewed["workflow"] == recovery._OWNED_PAGE_PREFIX + reviewed["review_ref"]
+        assert not recovery._owned_page_claim_path(SESSION).exists()
+    else:
+        with pytest.raises(HTTPException) as stopped:
+            await recovery.review_doppler_recovered_owned_page(JOB, req, True)
+        assert stopped.value.status_code == 409
+        assert not recovery._owned_page_claim_path(SESSION).exists()
+
+
+@pytest.mark.parametrize("outcome", ["positioned", "redirect", "native_changed", "bad_envelope"])
+@pytest.mark.asyncio
+async def test_owned_page_navigation_is_exact_claimed_and_one_use(
+    private_root, monkeypatch, outcome,
+):
+    context = _context()
+    identity_ref = "h1_doppler_owned_session_proof:" + "a" * 64
+    active = {
+        "persona_id": PERSONA, "native_session_id": "native-new",
+        "identity_ref": identity_ref, "review_marker": MARKER,
+    }
+    review_ref = "h1_doppler_owned_page_review:" + "b" * 64
+    current = recovery._ORIGIN + "/login/mfa/setup"
+    page = {"url": current}
+    calls = []
+    async def owned_context(_job, _ref):
+        return active, context, review_ref, current
+    monkeypatch.setattr(recovery, "_owned_page_context", owned_context)
+    envelope = _envelope(context, recovery._OWNED_PAGE_PREFIX + review_ref)
+    envelope.authorization_basis += f" {review_ref} {identity_ref}"
+    if outcome == "bad_envelope":
+        envelope.max_accounts_per_service = 1
+    monkeypatch.setattr(recovery, "get_envelope", lambda _id: envelope)
+
+    class Driver:
+        def set_h1_research_username(self, username):
+            calls.append(("researcher", username))
+        async def current_url(self):
+            return page["url"]
+        async def navigate(self, url):
+            calls.append(("navigate", url))
+            page["url"] = recovery._LOGIN_URL if outcome == "redirect" else url
+
+    monkeypatch.setattr(recovery.GhostNativeDriver, "from_pending_window",
+                        lambda *_args: _async(Driver()))
+    async def binding(_persona):
+        return SimpleNamespace(
+            session_id="other-native" if outcome == "native_changed" else "native-new",
+            current_url=page["url"],
+        )
+    monkeypatch.setattr(recovery, "persona_session_binding", binding)
+    monkeypatch.setitem(recovery._PACERS, "doppler", SimpleNamespace(
+        before_request=lambda: _async(None),
+    ))
+    req = recovery.RecoveryOwnedPageRequest(
+        session_ref=SESSION, review_ref=review_ref, envelope_id=envelope.envelope_id,
+    )
+    if outcome == "positioned":
+        result = await recovery.navigate_doppler_recovered_owned_page_once(JOB, req, True)
+        assert result["state"] == "positioned"
+        assert calls == [("researcher", context.username), ("navigate", URL)]
+        observation = recovery._read_private(recovery._owned_page_observation_path(SESSION), max_bytes=8192)
+        assert observation["state"] == "positioned"
+    else:
+        with pytest.raises(HTTPException) as stopped:
+            await recovery.navigate_doppler_recovered_owned_page_once(JOB, req, True)
+        assert stopped.value.status_code == 409
+        if outcome == "bad_envelope":
+            assert not recovery._owned_page_claim_path(SESSION).exists()
+            assert calls == []
+            return
+        observation = recovery._read_private(recovery._owned_page_observation_path(SESSION), max_bytes=8192)
+        assert observation["state"] == "unconfirmed"
+    assert recovery._owned_page_claim_path(SESSION).exists()
+    with pytest.raises(HTTPException) as spent:
+        await recovery.navigate_doppler_recovered_owned_page_once(JOB, req, True)
+    assert spent.value.status_code == 409
+    assert [call for call in calls if call[0] == "navigate"] == [("navigate", URL)]
+
+
 def test_proof_requires_linked_capsule_request_and_body_hash(private_root, monkeypatch):
     context = _context()
     pending = _pending(context)
