@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
+import httpx
 import pytest
 from fastapi import HTTPException
 
@@ -1207,13 +1208,15 @@ async def test_post_password_state_is_passive_and_bound_to_pending_owner(
         assert result["path_category"] == "owned_workspace"
         assert result["control_count"] == 1
         assert result["identity_verified"] is False
+        assert result["state_ref"].startswith("h1_doppler_post_password_state:")
         assert "owned@example.test" not in json.dumps(result)
         assert "synthetic-password" not in json.dumps(result)
-        screenshot_path = recovery._post_password_state_path(
-            recovery.stable_hash("h1_doppler_post_password_state", {
-                **json.loads(next(private_root.glob("post-password-state-*.json")).read_text()),
-            }),
-        ).with_suffix(".png")
+        state_path = recovery._post_password_state_path(result["state_ref"])
+        assert state_path.exists()
+        assert recovery.stable_hash(
+            "h1_doppler_post_password_state", json.loads(state_path.read_text()),
+        ) == result["state_ref"]
+        screenshot_path = state_path.with_suffix(".png")
         assert screenshot_path.exists()
         assert screenshot_path.stat().st_mode & 0o777 == 0o600
         assert result["screenshot_sha256"] == hashlib.sha256(screenshot_path.read_bytes()).hexdigest()
@@ -1226,6 +1229,88 @@ async def test_post_password_state_is_passive_and_bound_to_pending_owner(
         assert stopped.value.status_code == 409
         assert not list(private_root.glob("post-password-state-*.json"))
     assert "fill" not in calls and "click" not in calls
+
+
+@pytest.mark.asyncio
+async def test_mounted_post_password_state_hands_ref_to_mfa_review(
+    private_root, monkeypatch,
+):
+    from core.server.api import app
+
+    context = _context()
+    context.login.admit = lambda _envelope: SimpleNamespace(
+        allows=lambda url: url in {recovery._LOGIN_URL, recovery._MFA_URL, URL},
+    )
+    pending = _pending(context)
+    stage_ref = "h1_doppler_password_stage_evidence:" + "a" * 64
+    envelope = _envelope(context, recovery._PASSWORD_STAGE_PREFIX + "x")
+    monkeypatch.setattr(
+        recovery, "_bound_pending", lambda _ref: _async((pending, context)),
+    )
+    monkeypatch.setattr(
+        recovery, "_password_stage_evidence", lambda *_args: (stage_ref, envelope),
+    )
+    png = recovery._PNG_SIGNATURE + b"mfa-before-code"
+
+    class Driver:
+        async def current_url(self):
+            return recovery._MFA_URL
+
+        async def screenshot(self):
+            return png
+
+    monkeypatch.setattr(
+        recovery.GhostNativeDriver, "from_pending_window",
+        lambda *_args: _async(Driver()),
+    )
+    monkeypatch.setattr(
+        recovery, "persona_session_binding", lambda _id: _async(SimpleNamespace(
+            session_id=pending["native_session_id"], current_url=recovery._MFA_URL,
+        )),
+    )
+    monkeypatch.setattr(
+        recovery, "_persona_interaction_controls", lambda _id: _async(_mfa_controls()),
+    )
+    monkeypatch.setattr(
+        recovery, "_native_mfa_email_form", lambda _driver: _async(_mfa_descriptor()),
+    )
+    monkeypatch.setitem(app.dependency_overrides, recovery.verify_sensitive_token, lambda: True)
+    prefix = f"/v1/foundry/signup/{JOB}/doppler-owned-session-recovery"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://sentinel.test",
+    ) as client:
+        observed = await client.post(
+            prefix + "/post-password-state", json={"session_ref": SESSION},
+        )
+        assert observed.status_code == 200
+        state_ref = observed.json()["state_ref"]
+        assert recovery._post_password_state_path(state_ref).exists()
+
+        reviewed = await client.post(
+            prefix + "/mfa-email-form-review",
+            json={"session_ref": SESSION, "state_ref": state_ref},
+        )
+        assert reviewed.status_code == 200
+        assert reviewed.json()["state_ref"] == state_ref
+        assert reviewed.json()["password_stage_ref"] == stage_ref
+        assert reviewed.json()["form_eligible"] is True
+
+        changed = await client.post(
+            prefix + "/mfa-email-form-review",
+            json={
+                "session_ref": SESSION,
+                "state_ref": "h1_doppler_post_password_state:" + "0" * 64,
+            },
+        )
+        assert changed.status_code == 409
+        assert changed.json()["detail"] == "h1_doppler_mfa_email_form_unavailable"
+
+        wrong_job = await client.post(
+            prefix.replace(JOB, "0" * 32) + "/post-password-state",
+            json={"session_ref": SESSION},
+        )
+        assert wrong_job.status_code == 409
+        assert "state_ref" not in wrong_job.json()
 
 
 def test_mfa_saved_state_requires_exact_controls_and_private_capture(
@@ -1302,6 +1387,7 @@ async def test_mfa_form_review_is_read_only_and_binds_exact_native_page(
     req = recovery.RecoveryMfaFormReviewRequest(session_ref=SESSION, state_ref=state_ref)
     result = await recovery.review_doppler_owned_mfa_email_form(JOB, req, True)
     assert result["form_eligible"] is True
+    assert result["password_stage_ref"] == stage_ref
     assert result["action_workflow"] == recovery._MFA_STAGE_PREFIX + result["form_ref"]
     assert result["identity_verified"] is False
     assert (recovery._MFA_CODE, "value") not in extracted

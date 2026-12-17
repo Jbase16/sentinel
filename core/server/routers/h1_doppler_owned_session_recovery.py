@@ -2035,6 +2035,7 @@ async def review_doppler_owned_mfa_email_form(
     return {
         "session_ref": req.session_ref,
         "state_ref": req.state_ref,
+        "password_stage_ref": password_stage_ref,
         "form_ref": form_ref,
         "action_workflow": _MFA_STAGE_PREFIX + form_ref,
         "form_selector": _MFA_FORM,
@@ -2130,6 +2131,7 @@ async def observe_doppler_post_password_state(
                 detail="h1_doppler_post_password_state_unavailable",
             ) from exc
     return {
+        "state_ref": state_ref,
         "path_category": _post_password_path_category(current_url, context),
         "control_count": len(controls),
         "screenshot_sha256": screenshot_sha256,
