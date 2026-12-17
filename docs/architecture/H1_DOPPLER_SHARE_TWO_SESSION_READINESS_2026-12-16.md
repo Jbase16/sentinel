@@ -1,7 +1,7 @@
 # Doppler Share two-session effect readiness, 2026-12-16
 
-Status: **focused-tested and source-locked; external two-session effect not yet
-observed**. Sentinel commit `75a220b9dc7c38c283a7041dfde1d8a9c399f0d7`
+Status: **focused-tested and source-locked at `44ed188`; external two-session
+effect not yet observed**. Sentinel commit `75a220b9dc7c38c283a7041dfde1d8a9c399f0d7`
 adds a fresh one-share creation stage and a four-request, two-session effect
 stage. Commit `60eaafd045bee7f95c051ea176db108440e13fc5` also requires
 the first read to report that its requested single view is exhausted before
@@ -26,6 +26,7 @@ The first response must also return `success=true` and the exact observed
 `views_left` exhaustion signal; otherwise the route stops before POST B. A
 second successful read without that first-view condition would not isolate a
 one-view control failure.
+
 The effect route also requires distinct, nonempty Cookie headers on the two
 planned POST requests, then refuses if the actual dispatch builds different
 Cookie headers. Different cookie-jar contents alone cannot establish that the
@@ -45,9 +46,10 @@ effect route binds that new capture and its signed creation envelope to a
 current HackerOne review and a separate exact-origin signed effect workflow.
 It checks the current program before each of at most four application
 requests, with a shared one-second pacer, verified TLS, bounded responses,
-no redirects or retries, and no other target URL. Both stages keep the link,
-fragment, ciphertext, canary, cookies, CSRF, and response bodies in private
-custody; public receipts retain redacted references and dispatch order.
+no redirects or retries, and no other target URL. The link, fragment,
+ciphertext, canary, and response bodies stay in private custody. Cookies and
+CSRF values are used in memory and are not retained; public receipts contain
+redacted references and dispatch order.
 
 ## Local and retained-response proof
 
@@ -57,6 +59,12 @@ The repository security gate passed: no new prohibited calls or hardcoded
 secret patterns, Python syntax passed for 511 files, and no new Bandit or Ruff
 findings relative to the recorded baselines. The final tracked implementation
 worktree was clean at `60eaafd`.
+
+The `44ed1887cc01a0223bbd36d7026f7a58eeaa1747` follow-on Share
+partition passed **221 tests**. Its security gate passed with no new
+prohibited calls, hardcoded secret patterns, Bandit findings, or Ruff findings;
+Python syntax passed for 512 files. These are focused checks, not a new
+two-session target observation.
 
 A read-only check of retained private December 16 responses found two
 different CSRF values under the same strict receive-page contract. The actual
@@ -107,6 +115,7 @@ The separate root preserves all five available slots needed by v3 creation
 and the four-response effect sequence. The route and strict receipt shapes
 have focused positive and negative tests; no new Doppler Share traffic has
 been sent through this preflight.
+
 The v3 create route waits at least one second after a completed or
 GET-dispatched aborted preflight receipt before its own homepage GET. An
 unsettled preflight receipt refuses creation before HackerOne or target
@@ -126,6 +135,15 @@ owned Share link admitted, the same active-review marker, `report_hold=false`,
 and zero reviewed report prohibitions. This was a read-only review with no
 Share target request; scope must be checked again for the next-day run.
 
+An actual `44ed188` backend using the existing Share data root on loopback
+port 8770 returned authenticated HTTP 200 `ready`, HTTP 200 for the v3 and
+two-session profiles, and a mounted homepage-preflight route in OpenAPI. The
+smoke made no HackerOne or Share target request, created no v3/preflight
+receipt, and left the six existing response diagnostics unchanged. The
+backend was stopped afterward. On the same source, owned VAL URL-to-report
+acceptance passed one ordinary Scan case and seven native cases with clean
+terminal cleanup; that lab result does not prove the external Share effect.
+
 ## Next live gate
 
 After the wait and capacity checks pass, obtain a new current authenticated
@@ -133,10 +151,10 @@ HackerOne program/scope review. Sign the separate exact-origin homepage
 preflight workflow and run its one bounded target GET and strict page-profile
 check before the one-use v3 route; a changed form then does not spend the
 create receipt. Then sign separate, exact-origin v3 create and two-session
-effect envelopes and run one v3 create
-followed promptly by one effect against its privately captured synthetic
-share. Preserve both receipts and all four
-private responses, verify the owned canary and second-response classification,
+effect envelopes and run one v3 create followed promptly by one effect
+against its privately captured synthetic share. Preserve both receipts and
+all four private responses, verify the owned canary and second-response
+classification,
 and record any later exact-link access-unavailability observation separately.
 The target exposes no reviewed storage-deletion witness for an anonymous
 share, so `cleanup_verified` remains false even if an expired-link denial is

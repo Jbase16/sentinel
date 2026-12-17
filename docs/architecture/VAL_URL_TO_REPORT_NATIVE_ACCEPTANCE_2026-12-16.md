@@ -1,8 +1,8 @@
 # Owned VAL URL-to-report native acceptance, 2026-12-16
 
-Status: **lab-attested for committed Sentinel implementation source `6336c30`**,
-with the earlier `aa50196`, intermediate post-fix, and `d42f8e6` runs retained
-below as separate results. Each exercised the ordinary entered-URL Scan path against owned
+Status: **lab-attested for committed Sentinel implementation source `44ed188`**,
+with the earlier committed and intermediate runs retained below as separate
+results. Each exercised the ordinary entered-URL Scan path against owned
 S05/S06 twins and the seven-case native account and derived-artifact partition.
 None establishes an external HackerOne finding, accepted report, or payout.
 
@@ -247,3 +247,38 @@ the index SHA-256 is
 `f6069f246503f9f9682089aa1332828c31cdabd52399866fd036c5f39305a6b5`.
 This is lab-attested current-source behavior; the external Share two-session
 effect remains unobserved.
+
+## 44ed188 Share readiness renewal
+
+The signed Share homepage preflight, outgoing POST Cookie-header checks,
+cross-stage pacing, and offline effect verifier were committed at
+`44ed1887cc01a0223bbd36d7026f7a58eeaa1747`. The unchanged native code
+binary was reused, with code-bearing dylib SHA-256
+`2fec11c860bff997f109c2ef09707cc7248d15c66096630ae5976602cc81e94a`.
+Before owned traffic, a private manifest selected **1,046 tracked Sentinel
+files** and **260 VAL files**, SHA-256
+`6a1fafd57440448692a895c65371449f3b5f16b7411f5e0c55b40193dd6cafe2`.
+The post-run rehash found zero changed or missing files in either set; HEAD
+remained `44ed188` and the tracked worktree stayed clean.
+
+On a fresh isolated backend at `127.0.0.1:8769`, the ordinary entered-URL
+Scan test exited 0: **one passed in 8.28 seconds**. Independent database and
+authenticated report reads found one completed S05 `confirmed_finding`
+session with one finding and one redacted report, and one completed secure S06
+`completed_no_finding` session with zero findings and reports. Both report
+requests returned HTTP 200 with zero triage holds. The six-file native
+partition exited 0: **seven passed in 70.62 seconds**, with zero failures,
+skips, deselections, or warnings.
+
+Pre-run and post-run `make lab-health` passed. Independent VAL cleanup was
+`clean` with zero outstanding items. All 165 frontmost-window samples showed
+ChatGPT, with zero sample errors. The isolated VAL app and backend were
+stopped; the separate H1 native app was preserved. Private `0700` evidence
+with `0600` files is under
+`/Users/jason/Library/Application Support/SentinelForge/acceptance-evidence/val-44ed188-20261217T0541Z/`.
+The acceptance summary SHA-256 is
+`e2812645a6abb71ae2473867a719834381bbdc64ee851e0a424e52ead6c3f69d`;
+the evidence-index SHA-256 is
+`71bfb91d39630f6cea502354c775bc8e410257f2dd5f2f53874e8bb4e28b09cb`.
+This renews owned-lab URL-to-report acceptance for the named source. The
+external Share two-session effect remains unobserved.

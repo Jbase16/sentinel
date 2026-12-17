@@ -441,6 +441,14 @@ one-view exhaustion before a second POST; the final Share partition passed
 prevent a new share
 before approximately December 17, 5:13 p.m. Pacific, subject to a fresh
 capacity and program review; that wait is not cleanup proof.
+The `44ed188` follow-on requires distinct outgoing POST Cookie headers,
+rejects a denial response that also says `success=true`, and adds a signed
+one-shot homepage form preflight before creation. It also provides a read-only offline
+check of the retained canary and response evidence. The Share partition
+passed 221 tests and the local security gate passed. The same committed
+source passed renewed owned VAL URL-to-report acceptance (one ordinary case
+and seven native cases, clean terminal cleanup). These checks prepare the
+next exact-scope Share trial; they do not supply its live two-session result.
 
 The [Doppler dashboard account pilot](H1_DOPPLER_ACCOUNT_PILOT_2026-12-04.md)
 used three counted HackerOne-alias signup submissions, independently verified
