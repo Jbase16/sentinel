@@ -6,6 +6,7 @@ import asyncio
 import json
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -228,9 +229,11 @@ def _setup(monkeypatch, tmp_path, *, seed_prior=True, seed_v1=True):
     review = _REVIEW
     create_envelope = _envelope("b" * 32, review, trial._CREATE_WORKFLOW)
     receive_envelope = _envelope("c" * 32, review, trial._RECEIVE_WORKFLOW)
+    preflight_envelope = _envelope("e" * 32, review, trial._HOME_PREFLIGHT_WORKFLOW)
     envelopes = {
         create_envelope.envelope_id: create_envelope,
         receive_envelope.envelope_id: receive_envelope,
+        preflight_envelope.envelope_id: preflight_envelope,
     }
     receipts_path = tmp_path / "receipts"
     receipts = BehavioralReceiptStore(receipts_path)
@@ -272,6 +275,7 @@ def _setup(monkeypatch, tmp_path, *, seed_prior=True, seed_v1=True):
     private = DopplerPrivateShareStore(tmp_path / "private")
     pending = DopplerPrivatePendingPayloadStore(tmp_path / "pending")
     response = DopplerPrivateResponseStore(tmp_path / "diagnostics")
+    preflight_response = DopplerPrivateResponseStore(tmp_path / "preflight-diagnostics")
     target = _Target()
     snapshots = {
         trial.HOME: _Snapshot(review, set()),
@@ -290,6 +294,7 @@ def _setup(monkeypatch, tmp_path, *, seed_prior=True, seed_v1=True):
     monkeypatch.setattr(trial, "DopplerPrivateShareStore", lambda: private)
     monkeypatch.setattr(trial, "DopplerPrivatePendingPayloadStore", lambda: pending)
     monkeypatch.setattr(trial, "DopplerPrivateResponseStore", lambda: response)
+    monkeypatch.setattr(trial, "_home_preflight_response_store", lambda: preflight_response)
     monkeypatch.setattr(trial, "H1RequestPacer", _NoWaitPacer)
     monkeypatch.setattr(trial, "create_synthetic_share", lambda: _PAYLOAD)
     monkeypatch.setattr(trial, "fetch_h1_active_snapshot", snapshot)
@@ -307,8 +312,10 @@ def _setup(monkeypatch, tmp_path, *, seed_prior=True, seed_v1=True):
     return SimpleNamespace(
         target=target, receipts=receipts, receipts_path=receipts_path,
         private=private, pending=pending, response=response,
+        preflight_response=preflight_response,
         snapshots=snapshots, calls=calls, envelopes=envelopes,
         create_req=create_req, receive_envelope=receive_envelope,
+        preflight_envelope=preflight_envelope,
     )
 
 
@@ -329,6 +336,24 @@ def _create_v3(request):
     return asyncio.run(trial.create_doppler_share_trial_v3(request, True))
 
 
+def _preflight(setup):
+    return asyncio.run(trial.preflight_doppler_share_homepage(
+        trial.TrialCreateRequest(
+            envelope_id=setup.preflight_envelope.envelope_id,
+            reviewed_trial_ref=trial._PROFILE_REF_V3,
+        ), True,
+    ))
+
+
+def _ready_preflight(setup, monkeypatch):
+    _create(setup)
+    prior = setup.receipts.load(trial._CREATE_FINGERPRINT)
+    monkeypatch.setattr(trial, "_now", lambda: prior.updated_at + 24 * 60 * 60 + 1)
+    setup.target.requests.clear()
+    setup.target.request_times.clear()
+    setup.calls.clear()
+
+
 def _receive(setup, capture_ref):
     return asyncio.run(trial.observe_doppler_share_receive_page(
         trial.TrialReceivePageRequest(
@@ -343,7 +368,7 @@ def test_mounted_profile_is_nonauthoritative_and_sensitive(monkeypatch):
     paths = app.openapi()["paths"]
     for suffix in ("profile", "create", "receive-page"):
         assert f"/v1/foundry/h1-doppler-share-trial/{suffix}" in paths
-    for suffix in ("profile-v3", "create-v3"):
+    for suffix in ("profile-v3", "homepage-preflight", "create-v3"):
         assert f"/v1/foundry/h1-doppler-share-trial/{suffix}" in paths
     profile = asyncio.run(trial.doppler_share_trial_profile(True))
     v3_profile = asyncio.run(trial.doppler_share_trial_profile_v3(True))
@@ -359,6 +384,10 @@ def test_mounted_profile_is_nonauthoritative_and_sensitive(monkeypatch):
     assert profile["finding_authority"] is False
     assert v3_profile["reviewed_trial_ref"] == trial._PROFILE_REF_V3
     assert v3_profile["create_workflow"] == trial._CREATE_WORKFLOW_V3
+    assert v3_profile["homepage_preflight_workflow"] == trial._HOME_PREFLIGHT_WORKFLOW
+    assert v3_profile["maximum_homepage_preflight_requests"] == 1
+    assert v3_profile["homepage_preflight_one_shot"] is True
+    assert v3_profile["homepage_preflight_private_response_slots"] == 1
     assert v3_profile["prior_completed_create_ref"] == trial._PROFILE_REF
     assert v3_profile["prior_create_wait_seconds"] == 24 * 60 * 60
     assert v3_profile["required_private_response_slots"] == 5
@@ -382,10 +411,268 @@ def test_mounted_profile_is_nonauthoritative_and_sensitive(monkeypatch):
                 ("POST", "/v1/foundry/h1-doppler-share-trial/create"),
                 ("POST", "/v1/foundry/h1-doppler-share-trial/receive-page"),
                 ("GET", "/v1/foundry/h1-doppler-share-trial/profile-v3"),
+                ("POST", "/v1/foundry/h1-doppler-share-trial/homepage-preflight"),
                 ("POST", "/v1/foundry/h1-doppler-share-trial/create-v3"),
             )]
 
-    assert [response.status_code for response in asyncio.run(requests())] == [401] * 5
+    assert [response.status_code for response in asyncio.run(requests())] == [401] * 6
+
+
+def test_homepage_preflight_mounted_auth_path_only_gets_target_home(
+    monkeypatch, tmp_path,
+):
+    setup = _setup(monkeypatch, tmp_path)
+    _ready_preflight(setup, monkeypatch)
+    regular_before = set((tmp_path / "diagnostics").glob("*.json"))
+    monkeypatch.setattr(
+        auth, "get_config",
+        lambda: SimpleNamespace(
+            api_host="0.0.0.0",
+            security=SimpleNamespace(require_auth=True, api_token="unit-test-token"),
+        ),
+    )
+
+    async def request():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://sentinel.test",
+        ) as client:
+            return await client.post(
+                "/v1/foundry/h1-doppler-share-trial/homepage-preflight",
+                headers={"Authorization": "Bearer unit-test-token"},
+                json={
+                    "envelope_id": setup.preflight_envelope.envelope_id,
+                    "reviewed_trial_ref": trial._PROFILE_REF_V3,
+                },
+            )
+
+    response = asyncio.run(request())
+    assert response.status_code == 200
+    outcome = response.json()
+    assert outcome["status"] == "homepage_profile_confirmed"
+    assert outcome["application_request_count"] == 1
+    assert outcome["mutation_request_count"] == 0
+    assert outcome["finding_authority"] is False
+    assert outcome["promotion_authority"] is False
+    assert [(sent.method, str(sent.url)) for sent in setup.target.requests] == [
+        ("GET", trial.HOME),
+    ]
+    assert setup.calls == [("doppler", trial.HOME)]
+    saved = setup.receipts.load(trial._HOME_PREFLIGHT_FINGERPRINT)
+    assert saved.state == "completed"
+    diagnostic = setup.preflight_response.load_response(
+        outcome["private_response_ref"],
+    )
+    assert diagnostic.body == _homepage()
+    assert set((tmp_path / "diagnostics").glob("*.json")) == regular_before
+
+    with pytest.raises(HTTPException) as denied:
+        _preflight(setup)
+    assert denied.value.detail == "doppler_trial_preflight_receipt_spent"
+    assert len(setup.target.requests) == 1
+
+
+def test_homepage_preflight_retains_changed_form_before_aborting(
+    monkeypatch, tmp_path,
+):
+    setup = _setup(monkeypatch, tmp_path)
+    _ready_preflight(setup, monkeypatch)
+    setup.target.homepage = b"<html>changed form</html>"
+
+    with pytest.raises(HTTPException):
+        _preflight(setup)
+
+    assert [sent.method for sent in setup.target.requests] == ["GET"]
+    saved = setup.receipts.load(trial._HOME_PREFLIGHT_FINGERPRINT)
+    assert saved.state == "aborted"
+    assert saved.terminal_evidence["get_dispatched"] is True
+    diagnostic = setup.preflight_response.load_response(
+        saved.terminal_evidence["private_response_ref"],
+    )
+    assert diagnostic.body == b"<html>changed form</html>"
+
+
+def test_homepage_preflight_denies_scope_change_before_target_or_receipt(
+    monkeypatch, tmp_path,
+):
+    setup = _setup(monkeypatch, tmp_path)
+    _ready_preflight(setup, monkeypatch)
+    setup.snapshots[trial.HOME].forbidden.add(trial.SEND)
+
+    with pytest.raises(HTTPException) as denied:
+        _preflight(setup)
+
+    assert denied.value.detail == "doppler_trial_preflight_h1_scope_denied"
+    assert setup.target.requests == []
+    assert setup.receipts.load(trial._HOME_PREFLIGHT_FINGERPRINT) is None
+
+
+def test_homepage_preflight_requires_v2_wait_before_h1_or_target(
+    monkeypatch, tmp_path,
+):
+    setup = _setup(monkeypatch, tmp_path)
+
+    with pytest.raises(HTTPException) as denied:
+        _preflight(setup)
+
+    assert denied.value.detail == "doppler_trial_prior_v2_create_unavailable"
+    assert setup.calls == [] and setup.target.requests == []
+    assert setup.receipts.load(trial._HOME_PREFLIGHT_FINGERPRINT) is None
+
+
+def test_homepage_preflight_requires_create_effect_capacity_before_h1(
+    monkeypatch, tmp_path,
+):
+    setup = _setup(monkeypatch, tmp_path)
+    _ready_preflight(setup, monkeypatch)
+    for number in range(3):
+        setup.response.save_response(
+            receipt_id="behavioral-" + f"{number + 80:064x}",
+            envelope_id=f"{number + 80:032x}",
+            reviewed_form_ref=discovery._FORM_REF,
+            h1_review_ref=_REVIEW,
+            status=200, headers={"content-type": "application/json"}, body=b"{}",
+        )
+
+    with pytest.raises(HTTPException) as denied:
+        _preflight(setup)
+
+    assert denied.value.status_code == 409
+    assert setup.calls == [] and setup.target.requests == []
+    assert setup.receipts.load(trial._HOME_PREFLIGHT_FINGERPRINT) is None
+
+
+def test_homepage_preflight_diagnostic_root_is_separate_even_with_empty_env(
+    monkeypatch, tmp_path,
+):
+    monkeypatch.setenv("SENTINEL_DATA_DIR", str(tmp_path))
+    assert trial._home_preflight_response_store()._root == (
+        tmp_path / "h1_doppler_preflight_responses"
+    )
+    assert trial._home_preflight_response_store()._root != (
+        tmp_path / "h1_doppler_private_responses"
+    )
+    monkeypatch.setenv("SENTINEL_DATA_DIR", "")
+    assert trial._home_preflight_response_store()._root == (
+        Path.home() / ".sentinelforge" / "h1_doppler_preflight_responses"
+    )
+
+
+def test_v3_create_paces_after_completed_optional_homepage_preflight(
+    monkeypatch, tmp_path,
+):
+    setup = _setup(monkeypatch, tmp_path)
+    _ready_preflight(setup, monkeypatch)
+    _preflight(setup)
+    first_get_at = setup.target.request_times[-1]
+
+    created = _create_v3(_v3_request(setup))
+
+    assert created["status"] == "created_link_observed"
+    assert [(request.method, request.url.path) for request in setup.target.requests] == [
+        ("GET", "/"), ("GET", "/"), ("POST", "/send"),
+    ]
+    assert setup.target.request_times[1] - first_get_at >= 0.9
+
+
+def test_v3_create_paces_after_aborted_dispatched_homepage_preflight(
+    monkeypatch, tmp_path,
+):
+    setup = _setup(monkeypatch, tmp_path)
+    _ready_preflight(setup, monkeypatch)
+    setup.target.homepage = b"<html>changed form</html>"
+    with pytest.raises(HTTPException):
+        _preflight(setup)
+    first_get_at = setup.target.request_times[-1]
+    terminal = setup.receipts.load(trial._HOME_PREFLIGHT_FINGERPRINT)
+    assert terminal.state == "aborted"
+    assert terminal.terminal_evidence["get_dispatched"] is True
+    setup.target.homepage = _homepage()
+
+    created = _create_v3(_v3_request(setup))
+
+    assert created["status"] == "created_link_observed"
+    assert [(request.method, request.url.path) for request in setup.target.requests] == [
+        ("GET", "/"), ("GET", "/"), ("POST", "/send"),
+    ]
+    assert setup.target.request_times[1] - first_get_at >= 0.9
+
+
+def test_v3_create_refuses_future_homepage_preflight_clock_before_h1(
+    monkeypatch, tmp_path,
+):
+    setup = _setup(monkeypatch, tmp_path)
+    _ready_preflight(setup, monkeypatch)
+    _preflight(setup)
+    receipt_path = setup.receipts_path / (
+        "behavioral-" + trial._HOME_PREFLIGHT_FINGERPRINT + ".json"
+    )
+    recorded = json.loads(receipt_path.read_text())
+    recorded["updated_at"] = time.time() + 3
+    receipt_path.write_text(json.dumps(recorded, sort_keys=True))
+    calls_before = len(setup.calls)
+    requests_before = len(setup.target.requests)
+
+    with pytest.raises(HTTPException) as denied:
+        _create_v3(_v3_request(setup))
+
+    assert denied.value.detail == "doppler_trial_create_clock_invalid"
+    assert len(setup.calls) == calls_before
+    assert len(setup.target.requests) == requests_before
+    assert setup.receipts.load(trial._CREATE_FINGERPRINT_V3) is None
+
+
+def test_v3_create_refuses_unsettled_preflight_before_h1_or_target(
+    monkeypatch, tmp_path,
+):
+    setup = _setup(monkeypatch, tmp_path)
+    _ready_preflight(setup, monkeypatch)
+    reservation = setup.receipts.reserve(
+        trial._HOME_PREFLIGHT_FINGERPRINT,
+        context=redacted_receipt_context(
+            target_origin=trial.ORIGIN,
+            envelope_id=setup.preflight_envelope.envelope_id,
+            source_persona_id="anonymous", peer_persona_id="anonymous",
+        ),
+    )
+    assert reservation.created
+
+    with pytest.raises(HTTPException) as denied:
+        _create_v3(_v3_request(setup))
+
+    assert denied.value.detail == "doppler_trial_homepage_preflight_unsettled"
+    assert setup.calls == [] and setup.target.requests == []
+    assert setup.receipts.load(trial._CREATE_FINGERPRINT_V3) is None
+
+
+def test_v3_create_allows_proven_nondispatched_preflight_abort(
+    monkeypatch, tmp_path,
+):
+    setup = _setup(monkeypatch, tmp_path)
+    _ready_preflight(setup, monkeypatch)
+    reservation = setup.receipts.reserve(
+        trial._HOME_PREFLIGHT_FINGERPRINT,
+        context=redacted_receipt_context(
+            target_origin=trial.ORIGIN,
+            envelope_id=setup.preflight_envelope.envelope_id,
+            source_persona_id="anonymous", peer_persona_id="anonymous",
+        ),
+    )
+    setup.receipts.abort(
+        trial._HOME_PREFLIGHT_FINGERPRINT,
+        reservation_token=reservation.reservation_token,
+        reason="h1_doppler_share_trial_homepage_preflight_incomplete",
+        terminal_evidence=trial._home_preflight_terminal(
+            trial._HomePreflightState(), _REVIEW,
+        ),
+    )
+
+    created = _create_v3(_v3_request(setup))
+
+    assert created["status"] == "created_link_observed"
+    assert [(request.method, request.url.path) for request in setup.target.requests] == [
+        ("GET", "/"), ("POST", "/send"),
+    ]
 
 
 def test_v3_create_requires_completed_v2_receipt_before_h1_or_target(

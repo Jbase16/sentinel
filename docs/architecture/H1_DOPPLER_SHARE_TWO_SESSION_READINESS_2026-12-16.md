@@ -26,6 +26,11 @@ The first response must also return `success=true` and the exact observed
 `views_left` exhaustion signal; otherwise the route stops before POST B. A
 second successful read without that first-view condition would not isolate a
 one-view control failure.
+The effect route also requires distinct, nonempty Cookie headers on the two
+planned POST requests, then refuses if the actual dispatch builds different
+Cookie headers. Different cookie-jar contents alone cannot establish that the
+target receives two distinct sessions; a cookie scoped away from the Share
+path is insufficient.
 
 The second response is classified as repeated owned access, an exact observed
 denial, or inconclusive. A denial page does not establish which internal check
@@ -89,13 +94,46 @@ root returned `doppler_trial_prior_v2_share_wait` and
 `doppler_private_response_limit` for the required five slots. This local
 smoke sent no Doppler target request; the backend was stopped afterward.
 
+The follow-on trial router has an authenticated homepage preflight route for
+the next attempt. Its separate signed workflow is returned by `profile-v3`.
+The local API call dispatches only one admitted, paced, TLS-verified target
+`GET /`, capped at 16 KiB. It stores the bounded response in a separate 0600
+private diagnostic root before checking the strict form contract, then writes
+a nonpromoting fixed one-shot receipt bound to the v3 trial profile. The route
+requires the prior v2 creation wait and five free create/effect diagnostic
+slots before any HackerOne or target request. A changed form
+leaves a terminal receipt and private diagnostic; it does not create a share.
+The separate root preserves all five available slots needed by v3 creation
+and the four-response effect sequence. The route and strict receipt shapes
+have focused positive and negative tests; no new Doppler Share traffic has
+been sent through this preflight.
+The v3 create route waits at least one second after a completed or
+GET-dispatched aborted preflight receipt before its own homepage GET. An
+unsettled preflight receipt refuses creation before HackerOne or target
+traffic; a proved no-dispatch abort does not become a new create prerequisite.
+
+The read-only `scripts/verify_h1_doppler_share_two_session.py` can recheck a
+completed effect against its retained private capture and four diagnostics
+before their retention periods end. It recomputes the owned first canary,
+exhausted-view signal, replay classification, and receipt bindings and emits
+only redacted references, hashes, and status. It cannot independently prove
+the wire sessions or request order because those request details are not
+retained. A positive replay still requires separate reporting review.
+
+A fresh authenticated HackerOne API review at
+`2026-12-17T05:28:59.955910Z` found the Doppler program open, the retained
+owned Share link admitted, the same active-review marker, `report_hold=false`,
+and zero reviewed report prohibitions. This was a read-only review with no
+Share target request; scope must be checked again for the next-day run.
+
 ## Next live gate
 
 After the wait and capacity checks pass, obtain a new current authenticated
-HackerOne program/scope review. A separately admitted, bounded homepage GET
-and strict page-profile check before the one-use v3 route can avoid spending
-its receipt on a changed form before any creation POST. Then sign separate,
-exact-origin v3 create and two-session effect envelopes and run one v3 create
+HackerOne program/scope review. Sign the separate exact-origin homepage
+preflight workflow and run its one bounded target GET and strict page-profile
+check before the one-use v3 route; a changed form then does not spend the
+create receipt. Then sign separate, exact-origin v3 create and two-session
+effect envelopes and run one v3 create
 followed promptly by one effect against its privately captured synthetic
 share. Preserve both receipts and all four
 private responses, verify the owned canary and second-response classification,

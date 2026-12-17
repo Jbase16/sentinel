@@ -321,6 +321,7 @@ def _replay_denial(value: Mapping[str, Any], status: int) -> bool:
         return False
     return bool(
         status in {403, 404, 410}
+        and ("success" not in value or value["success"] is False)
         and "encrypted_secret" not in value
         and "next" not in value
         and type(messages) is list and 1 <= len(messages) <= 8
@@ -1212,6 +1213,7 @@ async def run_doppler_share_two_session_effect(
             async def checked_request(
                 client: httpx.AsyncClient, *, method: str,
                 body: bytes | None = None, on_dispatch: Any = None,
+                expected_cookie_header: str | None = None,
             ) -> tuple[int, bytes, dict[str, str]]:
                 await pacer.before_request()
                 current = await asyncio.to_thread(
@@ -1243,6 +1245,7 @@ async def run_doppler_share_two_session_effect(
                     action_class=PRIVILEGE_MUTATION, body=body,
                     on_dispatch=on_dispatch, pacer_slot_reserved=True,
                     post_referer=url,
+                    expected_cookie_header=expected_cookie_header,
                 )
 
             def save_response(
@@ -1297,17 +1300,32 @@ async def run_doppler_share_two_session_effect(
                         (cookie.name, cookie.value, cookie.domain, cookie.path)
                         for cookie in client_b.cookies.jar
                     ))
-                    if (
-                        page_ref_a != page_ref_b or csrf_a == csrf_b
-                        or not cookies_a or not cookies_b or cookies_a == cookies_b
-                    ):
-                        raise DopplerEffectDenied("doppler_two_session_sessions_unconfirmed")
                     first_body = json.dumps({
                         "hashed_password": capture.payload.hashed_password,
                         "_csrf": csrf_a,
                     }, separators=(",", ":")).encode("utf-8")
+                    replay_body = json.dumps({
+                        "hashed_password": capture.payload.hashed_password,
+                        "_csrf": csrf_b,
+                    }, separators=(",", ":")).encode("utf-8")
+                    post_cookie_a = discovery._build_request(
+                        client_a, method="POST", url=url, body=first_body,
+                        post_referer=url,
+                    ).headers.get("cookie")
+                    post_cookie_b = discovery._build_request(
+                        client_b, method="POST", url=url, body=replay_body,
+                        post_referer=url,
+                    ).headers.get("cookie")
+                    if (
+                        page_ref_a != page_ref_b or csrf_a == csrf_b
+                        or not cookies_a or not cookies_b or cookies_a == cookies_b
+                        or not post_cookie_a or not post_cookie_b
+                        or post_cookie_a == post_cookie_b
+                    ):
+                        raise DopplerEffectDenied("doppler_two_session_sessions_unconfirmed")
                     first_status, first_bytes, first_headers = await checked_request(
                         client_a, method="POST", body=first_body,
+                        expected_cookie_header=post_cookie_a,
                         on_dispatch=lambda: setattr(state, "first_post_dispatched", True),
                     )
                     state.private_first_response_ref = save_response(
@@ -1326,12 +1344,9 @@ async def run_doppler_share_two_session_effect(
                         raise DopplerEffectDenied("doppler_two_session_first_canary_unconfirmed")
                     if first_value.get("views_left") != _FIRST_EXHAUSTED:
                         raise DopplerEffectDenied("doppler_two_session_first_exhaustion_unconfirmed")
-                    replay_body = json.dumps({
-                        "hashed_password": capture.payload.hashed_password,
-                        "_csrf": csrf_b,
-                    }, separators=(",", ":")).encode("utf-8")
                     replay_status, replay_bytes, replay_headers = await checked_request(
                         client_b, method="POST", body=replay_body,
+                        expected_cookie_header=post_cookie_b,
                         on_dispatch=lambda: setattr(state, "replay_post_dispatched", True),
                     )
                     state.private_replay_response_ref = save_response(

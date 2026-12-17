@@ -11,8 +11,10 @@ import asyncio
 import hashlib
 import json
 import math
+import os
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Mapping
 
 import httpx
@@ -113,6 +115,16 @@ _CREATE_FINGERPRINT_V3 = request_fingerprint({
     "reviewed_trial_ref": _PROFILE_REF_V3,
     "target_origin": ORIGIN,
 })
+_HOME_PREFLIGHT_FINGERPRINT = request_fingerprint({
+    "schema_version": 1,
+    "kind": "h1_doppler_share_trial_homepage_preflight",
+    "reviewed_trial_ref": _PROFILE_REF_V3,
+    "target_origin": ORIGIN,
+})
+_HOME_PREFLIGHT_WORKFLOW = (
+    f"h1_doppler_share_trial_v3:homepage_preflight:{_PROFILE_REF_V3}"
+)
+_MAX_PREFLIGHT_HOME_BYTES = 16 * 1024
 _MAX_VIEW_PAGE_BYTES = 16 * 1024
 
 
@@ -166,6 +178,12 @@ class _CreateState:
 
 
 @dataclass
+class _HomePreflightState:
+    get_dispatched: bool = False
+    private_response_ref: str | None = None
+
+
+@dataclass
 class _ReceiveState:
     get_dispatched: bool = False
     private_page_ref: str | None = None
@@ -190,6 +208,15 @@ def _envelope(envelope_id: str, workflow: str, researcher: str) -> Any:
     return envelope
 
 
+def _home_preflight_response_store() -> DopplerPrivateResponseStore:
+    data_dir = os.environ.get("SENTINEL_DATA_DIR")
+    root = (
+        Path(data_dir) / "h1_doppler_preflight_responses"
+        if data_dir else Path.home() / ".sentinelforge" / "h1_doppler_preflight_responses"
+    )
+    return DopplerPrivateResponseStore(root)
+
+
 def _create_terminal(
     state: _CreateState, review_ref: str, profile_ref: str = _PROFILE_REF,
 ) -> dict[str, Any]:
@@ -205,6 +232,23 @@ def _create_terminal(
         "pending_payload_ref": state.pending_payload_ref,
         "private_response_ref": state.private_response_ref,
         "private_capture_ref": state.private_capture_ref,
+        "finding_authority": False,
+        "promotion_authority": False,
+    }
+
+
+def _home_preflight_terminal(
+    state: _HomePreflightState, review_ref: str,
+) -> dict[str, Any]:
+    return {
+        "kind": "h1_doppler_share_trial_homepage_preflight_terminal",
+        "schema_version": 1,
+        "target_ref": _TARGET_REF,
+        "reviewed_trial_ref": _PROFILE_REF_V3,
+        "reviewed_form_ref": discovery._FORM_REF,
+        "h1_review_ref": review_ref,
+        "get_dispatched": state.get_dispatched,
+        "private_response_ref": state.private_response_ref,
         "finding_authority": False,
         "promotion_authority": False,
     }
@@ -355,6 +399,10 @@ async def doppler_share_trial_profile_v3(
         "reviewed_trial_ref": _PROFILE_REF_V3,
         "reviewed_form_ref": discovery._FORM_REF,
         "create_workflow": _CREATE_WORKFLOW_V3,
+        "homepage_preflight_workflow": _HOME_PREFLIGHT_WORKFLOW,
+        "maximum_homepage_preflight_requests": 1,
+        "homepage_preflight_one_shot": True,
+        "homepage_preflight_private_response_slots": 1,
         "prior_completed_create_ref": _PROFILE_REF,
         "prior_create_wait_seconds": 24 * 60 * 60,
         "maximum_create_stage_requests": 2,
@@ -367,6 +415,136 @@ async def doppler_share_trial_profile_v3(
         "finding_authority": False,
         "promotion_authority": False,
     }
+
+
+@router.post("/h1-doppler-share-trial/homepage-preflight")
+async def preflight_doppler_share_homepage(
+    req: TrialCreateRequest,
+    _: bool = Depends(verify_sensitive_token),
+) -> dict[str, Any]:
+    """Check the signed, exact-scope send form without creating a share."""
+
+    if req.reviewed_trial_ref != _PROFILE_REF_V3:
+        raise HTTPException(status_code=409, detail="doppler_trial_profile_changed")
+    try:
+        h1_client = HackerOneClient()
+        envelope = _envelope(
+            req.envelope_id, _HOME_PREFLIGHT_WORKFLOW,
+            h1_client.credential_username(),
+        )
+        receipts = BehavioralReceiptStore()
+        receipts.preflight()
+        _prior_discovery_elapsed(receipts)
+        _prior_v2_create_elapsed(receipts)
+        DopplerPrivateResponseStore().preflight_capacity(5)
+        response_store = _home_preflight_response_store()
+        response_store.preflight_capacity(1)
+        snapshot = await asyncio.to_thread(
+            fetch_h1_active_snapshot, h1_client,
+            handle="doppler", target_url=HOME,
+        )
+        admission = snapshot.admit(envelope)
+        if snapshot.target_origin != ORIGIN or not all(
+            admission.allows(url) for url in (HOME, SEND)
+        ):
+            raise DopplerTrialDenied("doppler_trial_preflight_h1_scope_denied")
+        review_ref = snapshot.required_basis_marker
+        fingerprint = _HOME_PREFLIGHT_FINGERPRINT
+        reservation = receipts.reserve(
+            fingerprint,
+            context=redacted_receipt_context(
+                target_origin=ORIGIN, envelope_id=envelope.envelope_id,
+                source_persona_id="anonymous", peer_persona_id="anonymous",
+            ),
+        )
+        if not reservation.created or reservation.reservation_token is None:
+            raise DopplerTrialDenied("doppler_trial_preflight_receipt_spent")
+        state = _HomePreflightState()
+        try:
+            budget = ProofBudget(
+                max_total_requests=1, max_requests_per_endpoint=1,
+                max_cross_object_reads=0, max_privilege_mutations=0,
+                max_creates=0, allow_delete=False,
+                allow_real_user_data_access=False,
+            )
+            pacer = H1RequestPacer(minimum_interval_seconds=1.0)
+
+            def allowed(url: str) -> bool:
+                return bool(
+                    url == HOME and admission.allows(url)
+                    and envelope.is_approved()
+                    and envelope.authorized_origins == [ORIGIN]
+                    and envelope.permits_workflow(_HOME_PREFLIGHT_WORKFLOW)
+                )
+
+            async with create_async_client(
+                verify=True, trust_env=False, timeout=httpx.Timeout(20.0),
+            ) as client:
+                status, body, headers = await discovery._bounded_request(
+                    client, method="GET", url=HOME, authorize=allowed,
+                    limit=_MAX_PREFLIGHT_HOME_BYTES, pacer=pacer, budget=budget,
+                    action_class=SAFE_READ,
+                    on_dispatch=lambda: setattr(state, "get_dispatched", True),
+                )
+                diagnostic = response_store.save_response(
+                    receipt_id=reservation.receipt.receipt_id,
+                    envelope_id=envelope.envelope_id,
+                    reviewed_form_ref=discovery._FORM_REF,
+                    h1_review_ref=review_ref, status=status,
+                    headers=headers, body=body,
+                )
+                state.private_response_ref = diagnostic.diagnostic_ref
+                if (
+                    status != 200
+                    or "text/html" not in headers.get("content-type", "").lower()
+                ):
+                    raise DopplerTrialDenied("doppler_trial_preflight_homepage_unconfirmed")
+                _, page_ref = discovery._parse_page(body)
+                outcome = {
+                    "kind": "h1_doppler_share_trial_homepage_preflight",
+                    "schema_version": 1,
+                    "status": "homepage_profile_confirmed",
+                    "target_ref": _TARGET_REF,
+                    "reviewed_trial_ref": _PROFILE_REF_V3,
+                    "reviewed_form_ref": discovery._FORM_REF,
+                    "h1_review_ref": review_ref,
+                    "page_ref": page_ref,
+                    "response_sha256": hashlib.sha256(body).hexdigest(),
+                    "private_response_ref": diagnostic.diagnostic_ref,
+                    "application_request_count": 1,
+                    "mutation_request_count": 0,
+                    "finding_authority": False,
+                    "promotion_authority": False,
+                }
+            completed = receipts.complete(
+                fingerprint,
+                reservation_token=reservation.reservation_token,
+                outcome=outcome,
+            )
+        except BaseException:
+            try:
+                receipts.abort(
+                    fingerprint,
+                    reservation_token=reservation.reservation_token,
+                    reason="h1_doppler_share_trial_homepage_preflight_incomplete",
+                    terminal_evidence=_home_preflight_terminal(state, review_ref),
+                )
+            except ReceiptStoreError:
+                pass
+            raise
+        if completed.outcome is None:
+            raise DopplerTrialDenied("doppler_trial_preflight_receipt_unavailable")
+        return {"receipt_id": completed.receipt_id, **completed.outcome}
+    except (
+        AuthorizationDenied, DopplerTrialDenied,
+        discovery.DopplerDiscoveryDenied, DopplerPrivateStoreError,
+        H1ActiveAdmissionError, ReceiptStoreError, ValueError,
+    ) as exc:
+        detail = (
+            str(exc) if isinstance(exc, DopplerTrialDenied)
+            else "doppler_trial_homepage_preflight_denied"
+        )
+        raise HTTPException(status_code=409, detail=detail) from exc
 
 
 @router.post("/h1-doppler-share-trial/create")
@@ -418,6 +596,38 @@ async def _create_trial(
         response_store = DopplerPrivateResponseStore()
         if profile_ref == _PROFILE_REF_V3:
             response_store.preflight_capacity(5)
+            preflight = receipts.load(_HOME_PREFLIGHT_FINGERPRINT)
+            if preflight is not None:
+                preflight_get_dispatched = False
+                if preflight.state == "completed":
+                    if (
+                        not isinstance(preflight.outcome, Mapping)
+                        or preflight.outcome.get("kind")
+                        != "h1_doppler_share_trial_homepage_preflight"
+                        or preflight.outcome.get("reviewed_trial_ref") != _PROFILE_REF_V3
+                    ):
+                        raise DopplerTrialDenied("doppler_trial_homepage_preflight_changed")
+                    preflight_get_dispatched = True
+                elif preflight.state == "aborted":
+                    terminal = preflight.terminal_evidence
+                    if (
+                        preflight.abort_reason
+                        != "h1_doppler_share_trial_homepage_preflight_incomplete"
+                        or not isinstance(terminal, Mapping)
+                        or terminal.get("kind")
+                        != "h1_doppler_share_trial_homepage_preflight_terminal"
+                        or terminal.get("reviewed_trial_ref") != _PROFILE_REF_V3
+                        or terminal.get("reviewed_form_ref") != discovery._FORM_REF
+                        or terminal.get("target_ref") != _TARGET_REF
+                    ):
+                        raise DopplerTrialDenied("doppler_trial_homepage_preflight_changed")
+                    preflight_get_dispatched = terminal["get_dispatched"]
+                else:
+                    # A reserved preflight may have sent a GET before a crash.
+                    raise DopplerTrialDenied("doppler_trial_homepage_preflight_unsettled")
+                if preflight_get_dispatched:
+                    # Separate routes have separate in-process pacers.
+                    await _pace_after_create(preflight.updated_at)
         else:
             response_store.preflight()
         snapshot = await asyncio.to_thread(

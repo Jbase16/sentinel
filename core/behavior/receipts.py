@@ -4273,6 +4273,8 @@ def redacted_terminal_evidence(
         return redacted_h1_doppler_share_discovery_terminal_evidence(value)
     if value.get("kind") == "h1_doppler_share_trial_create_terminal":
         return redacted_h1_doppler_share_trial_create_terminal_evidence(value)
+    if value.get("kind") == "h1_doppler_share_trial_homepage_preflight_terminal":
+        return redacted_h1_doppler_share_trial_homepage_preflight_terminal_evidence(value)
     if value.get("kind") == "h1_doppler_share_trial_receive_page_terminal":
         return redacted_h1_doppler_share_trial_receive_page_terminal_evidence(value)
     if value.get("kind") == "h1_doppler_share_effect_terminal":
@@ -5280,6 +5282,77 @@ def _h1_share_trial_ref(value: Any, prefix: str) -> bool:
     )
 
 
+def redacted_h1_doppler_share_trial_homepage_preflight_outcome(
+    value: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Retain one nonmutating homepage check without CSRF or response body."""
+
+    fields = {
+        "kind", "schema_version", "status", "target_ref", "reviewed_trial_ref",
+        "reviewed_form_ref", "h1_review_ref", "page_ref", "response_sha256",
+        "private_response_ref", "application_request_count",
+        "mutation_request_count", "finding_authority", "promotion_authority",
+    }
+    refs = {
+        "target_ref": "h1_doppler_share_target",
+        "reviewed_trial_ref": "h1_doppler_share_trial",
+        "reviewed_form_ref": "h1_doppler_share_form",
+        "h1_review_ref": "h1_active_review_sha256",
+        "page_ref": "h1_doppler_share_page",
+        "private_response_ref": "h1_doppler_share_diagnostic",
+    }
+    if (
+        not isinstance(value, Mapping) or set(value) != fields
+        or value["kind"] != "h1_doppler_share_trial_homepage_preflight"
+        or type(value["schema_version"]) is not int or value["schema_version"] != 1
+        or value["status"] != "homepage_profile_confirmed"
+        or any(not _h1_share_trial_ref(value[key], prefix) for key, prefix in refs.items())
+        or type(value["response_sha256"]) is not str
+        or re.fullmatch(r"[0-9a-f]{64}", value["response_sha256"]) is None
+        or type(value["application_request_count"]) is not int
+        or value["application_request_count"] != 1
+        or type(value["mutation_request_count"]) is not int
+        or value["mutation_request_count"] != 0
+        or value["finding_authority"] is not False
+        or value["promotion_authority"] is not False
+    ):
+        raise ReceiptStoreError("Doppler Share homepage preflight outcome is invalid")
+    return dict(value)
+
+
+def redacted_h1_doppler_share_trial_homepage_preflight_terminal_evidence(
+    value: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Keep bounded GET dispatch and private diagnostic custody explicit."""
+
+    fields = {
+        "kind", "schema_version", "target_ref", "reviewed_trial_ref",
+        "reviewed_form_ref", "h1_review_ref", "get_dispatched",
+        "private_response_ref", "finding_authority", "promotion_authority",
+    }
+    if (
+        not isinstance(value, Mapping) or set(value) != fields
+        or value["kind"] != "h1_doppler_share_trial_homepage_preflight_terminal"
+        or type(value["schema_version"]) is not int or value["schema_version"] != 1
+        or not _h1_share_trial_ref(value["target_ref"], "h1_doppler_share_target")
+        or not _h1_share_trial_ref(value["reviewed_trial_ref"], "h1_doppler_share_trial")
+        or not _h1_share_trial_ref(value["reviewed_form_ref"], "h1_doppler_share_form")
+        or not _h1_share_trial_ref(value["h1_review_ref"], "h1_active_review_sha256")
+        or type(value["get_dispatched"]) is not bool
+        or (
+            value["private_response_ref"] is not None
+            and not _h1_share_trial_ref(
+                value["private_response_ref"], "h1_doppler_share_diagnostic",
+            )
+        )
+        or (value["private_response_ref"] is not None and not value["get_dispatched"])
+        or value["finding_authority"] is not False
+        or value["promotion_authority"] is not False
+    ):
+        raise ReceiptStoreError("Doppler Share homepage preflight terminal is invalid")
+    return dict(value)
+
+
 def redacted_h1_doppler_share_trial_create_outcome(
     value: Mapping[str, Any],
 ) -> Dict[str, Any]:
@@ -6052,6 +6125,8 @@ def _redacted_outcome_without_native(
         return redacted_h1_doppler_share_discovery_outcome(response)
     if response.get("kind") == "h1_doppler_share_trial_create":
         return redacted_h1_doppler_share_trial_create_outcome(response)
+    if response.get("kind") == "h1_doppler_share_trial_homepage_preflight":
+        return redacted_h1_doppler_share_trial_homepage_preflight_outcome(response)
     if response.get("kind") == "h1_doppler_share_trial_receive_page":
         return redacted_h1_doppler_share_trial_receive_page_outcome(response)
     if response.get("kind") == "h1_doppler_share_effect":

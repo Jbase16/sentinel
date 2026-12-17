@@ -521,7 +521,11 @@ class _TwoSessionTarget:
                     "content-type": "text/html; charset=utf-8",
                     "set-cookie": (
                         _COOKIE_B if is_b and not same_session else _COOKIE
-                    ) + "; Path=/; Secure; HttpOnly",
+                    ) + (
+                        "; Path=/unrelated; Secure; HttpOnly"
+                        if is_b and self.replay == "unrelated_cookie"
+                        else "; Path=/; Secure; HttpOnly"
+                    ),
                 },
             )
         assert request.method == "POST"
@@ -560,6 +564,11 @@ class _TwoSessionTarget:
         if self.replay == "csrf":
             return httpx.Response(403, json={
                 "csrf": "synthetic-new-csrf", "messages": ["Invalid CSRF token"],
+            })
+        if self.replay == "contradictory_denial":
+            return httpx.Response(403, json={
+                "success": True, "csrf": "synthetic-new-csrf",
+                "messages": ["This share has expired"],
             })
         if self.replay == "html_expired":
             return httpx.Response(
@@ -707,6 +716,39 @@ def test_unreviewed_post_referer_refuses_before_target():
     with pytest.raises(discovery.DopplerDiscoveryDenied) as denied:
         asyncio.run(request())
     assert str(denied.value) == "doppler_post_referer_unreviewed"
+    assert target.requests == []
+
+
+def test_changed_planned_post_cookie_refuses_before_target():
+    target = _Target(replay="owned")
+    budget = ProofBudget(
+        max_total_requests=1, max_requests_per_endpoint=1,
+        max_cross_object_reads=0, max_privilege_mutations=1,
+        max_creates=0, allow_delete=False,
+        allow_real_user_data_access=False,
+    )
+
+    async def request():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(target), follow_redirects=False,
+            trust_env=False,
+        ) as client:
+            client.cookies.set(
+                "session", "synthetic-current-cookie",
+                domain="share.doppler.com", path="/",
+            )
+            await discovery._bounded_request(
+                client, method="POST", url=_LINK,
+                authorize=lambda url: url == _LINK,
+                limit=1024, pacer=_NoWaitPacer(minimum_interval_seconds=1.0),
+                budget=budget, action_class=PRIVILEGE_MUTATION,
+                body=b"{}", post_referer=_LINK,
+                expected_cookie_header="session=synthetic-stale-cookie",
+            )
+
+    with pytest.raises(discovery.DopplerDiscoveryDenied) as denied:
+        asyncio.run(request())
+    assert str(denied.value) == "doppler_request_cookie_changed"
     assert target.requests == []
 
 
@@ -960,10 +1002,40 @@ def test_two_session_profile_is_mounted_sensitive_and_nonauthoritative(monkeypat
     assert [response.status_code for response in asyncio.run(requests())] == [401, 401]
 
 
+def test_two_session_effect_dispatches_through_authenticated_api(monkeypatch, tmp_path):
+    setup = _setup_two_session(monkeypatch, tmp_path, replay="html_expired")
+    monkeypatch.setattr(
+        auth, "get_config",
+        lambda: SimpleNamespace(
+            api_host="0.0.0.0",
+            security=SimpleNamespace(require_auth=True, api_token="unit-test-token"),
+        ),
+    )
+
+    async def request():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://sentinel.test",
+        ) as client:
+            return await client.post(
+                "/v1/foundry/h1-doppler-share-effect/two-session-run",
+                headers={"Authorization": "Bearer unit-test-token"},
+                json=setup.request.model_dump(),
+            )
+
+    response = asyncio.run(request())
+    assert response.status_code == 200
+    assert response.json()["status"] == "replay_denied_observed"
+    assert [item.method for item in setup.target.requests] == [
+        "GET", "GET", "POST", "POST",
+    ]
+
+
 @pytest.mark.parametrize("replay,expected", [
     ("owned", "replay_effect_observed"),
     ("html_expired", "replay_denied_observed"),
     ("csrf", "replay_inconclusive"),
+    ("contradictory_denial", "replay_inconclusive"),
 ])
 def test_two_session_effect_uses_prepositioned_tokens_and_is_one_use(
     monkeypatch, tmp_path, replay, expected,
@@ -1062,6 +1134,18 @@ def test_two_session_requires_distinct_prepared_sessions_before_post(monkeypatch
     assert denied.value.status_code == 409
     assert denied.value.detail == "doppler_two_session_sessions_unconfirmed"
     assert [request.method for request in setup.target.requests] == ["GET", "GET"]
+    spent = setup.receipts.load(effect._two_session_fingerprint(setup.capture.capture_ref))
+    assert spent.state == "aborted"
+    assert spent.terminal_evidence["first_post_dispatched"] is False
+
+
+def test_two_session_requires_distinct_wire_cookies_before_post(monkeypatch, tmp_path):
+    setup = _setup_two_session(monkeypatch, tmp_path, replay="unrelated_cookie")
+    with pytest.raises(HTTPException) as denied:
+        _run_two_session(setup)
+    assert denied.value.status_code == 409
+    assert denied.value.detail == "doppler_two_session_sessions_unconfirmed"
+    assert [item.method for item in setup.target.requests] == ["GET", "GET"]
     spent = setup.receipts.load(effect._two_session_fingerprint(setup.capture.capture_ref))
     assert spent.state == "aborted"
     assert spent.terminal_evidence["first_post_dispatched"] is False

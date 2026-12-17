@@ -321,6 +321,23 @@ def _synthetic_share_create_allowed(
     return True
 
 
+def _build_request(
+    client: httpx.AsyncClient, *, method: str, url: str,
+    body: bytes | None = None, post_referer: str = HOME,
+) -> httpx.Request:
+    headers = {
+        "User-Agent": "sentinel-doppler-owned-share-discovery/1",
+        "Accept": "application/json" if method == "POST" else "text/html",
+    }
+    if method == "POST":
+        headers.update({
+            "Content-Type": "application/json; charset=utf-8",
+            "Origin": ORIGIN,
+            "Referer": post_referer,
+        })
+    return client.build_request(method, url, content=body, headers=headers)
+
+
 async def _bounded_request(
     client: httpx.AsyncClient, *, method: str, url: str,
     authorize: Any, limit: int, pacer: H1RequestPacer,
@@ -329,6 +346,7 @@ async def _bounded_request(
     on_dispatch: Any = None,
     pacer_slot_reserved: bool = False,
     post_referer: str = HOME,
+    expected_cookie_header: str | None = None,
 ) -> tuple[int, bytes, dict[str, str]]:
     if post_referer not in {HOME, url}:
         raise DopplerDiscoveryDenied("doppler_post_referer_unreviewed")
@@ -341,17 +359,15 @@ async def _bounded_request(
         if not pacer_slot_reserved:
             await pacer.before_request()
         admit_egress(url, authorize)
-        headers = {
-            "User-Agent": "sentinel-doppler-owned-share-discovery/1",
-            "Accept": "application/json" if method == "POST" else "text/html",
-        }
-        if method == "POST":
-            headers.update({
-                "Content-Type": "application/json; charset=utf-8",
-                "Origin": ORIGIN,
-                "Referer": post_referer,
-            })
-        request = client.build_request(method, url, content=body, headers=headers)
+        request = _build_request(
+            client, method=method, url=url, body=body,
+            post_referer=post_referer,
+        )
+        if (
+            expected_cookie_header is not None
+            and request.headers.get("cookie") != expected_cookie_header
+        ):
+            raise DopplerDiscoveryDenied("doppler_request_cookie_changed")
         dispatched = True
         if on_dispatch is not None:
             on_dispatch()
