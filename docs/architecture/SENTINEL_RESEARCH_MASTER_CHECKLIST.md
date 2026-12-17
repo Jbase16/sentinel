@@ -429,6 +429,16 @@ bounty finding, report, or independent cleanup was established. A fresh
 reviewed share with two receive sessions prepared before the first read is
 the next unambiguous replay differential.
 
+The [two-session Share readiness record](H1_DOPPLER_SHARE_TWO_SESSION_READINESS_2026-12-16.md)
+now identifies commit `75a220b`: a new one-share creation receipt and an
+exact `GET A, GET B, POST A, POST B` route with independent sessions, canary
+decryption, current H1 admission, four private response captures, and strict
+nonpromoting receipts. Its focused tests pass and retained live responses fit
+its page and response parsers. The live two-session result is still open. The
+prior one-day creation wait and private evidence capacity prevent a new share
+before approximately December 17, 5:13 p.m. Pacific, subject to a fresh
+capacity and program review; that wait is not cleanup proof.
+
 The [Doppler dashboard account pilot](H1_DOPPLER_ACCOUNT_PILOT_2026-12-04.md)
 used three counted HackerOne-alias signup submissions, independently verified
 two owned accounts in their native sessions, and completed one admitted paired
@@ -459,6 +469,11 @@ The dashboard capture did not test a one-use effect or establish an accepted
 report. The separate Share pilot above later reached an owned first read and
 an inconclusive replay; the first research bet remains open.
 
+An [exact-build Doppler renewal](H1_DOPPLER_CURRENT_BUILD_PILOT_2026-12-16.md#75a220b-exact-build-renewal)
+then completed another admitted paired capture on `75a220b` with the same
+two verified accounts: zero candidates, findings, evidence items, or reports.
+The two owned workspace cleanup obligations remain open by operator choice.
+
 The [current-source background VAL acceptance](VAL_CURRENT_SOURCE_BACKGROUND_NATIVE_ACCEPTANCE_2026-12-05.md)
 passed the seven native zero-account, signup, email-code, S24, and S25 cases
 after the Doppler recovery edits on the recorded 1,063-file source manifest
@@ -470,3 +485,6 @@ The denied-call assertion was unchanged. The rerun ended with zero outstanding
 owned state, and the native app stayed behind the operator's windows. This
 lab-attested proof is specific to the recorded source and build; it does not
 establish a live H1 one-use effect or an accepted bounty report.
+The later [75a220b URL-to-report renewal](VAL_URL_TO_REPORT_NATIVE_ACCEPTANCE_2026-12-16.md#75a220b-two-session-source-renewal)
+passed the ordinary S05/S06 Scan and all seven native cases on unchanged
+source with clean owned state; the external Share effect remains open.

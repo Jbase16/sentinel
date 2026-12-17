@@ -185,3 +185,35 @@ The summary SHA-256 is
 `e0dd91972b7e1367fa60598950c8806a7cf877e7ad082b5bf57f310ce887a95e`.
 This proves the listed owned-lab paths on the identified implementation
 source. It does not establish an external-target finding or report acceptance.
+
+## 75a220b two-session-source renewal
+
+After the separate Doppler Share two-session implementation, the ordinary
+entered-URL Scan and seven-case native partition were rerun on frozen Sentinel
+commit `75a220b9dc7c38c283a7041dfde1d8a9c399f0d7` with a fresh isolated
+backend and the unchanged background native app. A pre-run manifest selected
+1,014 Sentinel files and 260 VAL files; the post-run rehash found zero changed
+or missing. Manifest SHA-256:
+`e4aea0708a7aa704b9327fca30f54c8f73c7e477899350ed959693f5f658d633`.
+
+The URL-to-report test exited 0, **one passed in 8.12 seconds**. Owned S05
+produced one `confirmed_finding` and one redacted report; secure S06 produced
+`completed_no_finding` with zero findings and reports. An independent read of
+the isolated database confirmed the two session states and finding counts.
+The six-file native partition exited 0, **seven passed in 69.77 seconds**;
+the two runs had zero failures, skips, deselections, or warnings. Pre-run and
+post-run `make lab-health` passed. Independent cleanup returned `clean` with
+zero outstanding items.
+
+The code-bearing native dylib remained SHA-256
+`2fec11c860bff997f109c2ef09707cc7248d15c66096630ae5976602cc81e94a`.
+All 172 frontmost-window samples observed Safari, with zero sample errors.
+The isolated app and backend were stopped after the run. Private `0700`
+evidence with `0600` files is under
+`/Users/jason/Library/Application Support/SentinelForge/acceptance-evidence/val-75a220b-20261217T014615Z/`.
+The summary SHA-256 is
+`9776087594ba6dd518004ae81c7764c7c90ad275511cb0bbfdca4a45c49d449b`;
+the evidence-index SHA-256 is
+`27ebf62eaa139dffd266a4f055282f4024998cd35356f5f878085eb399f13415`.
+This renews owned-lab acceptance for the named build, not an external Share
+effect or bounty outcome.

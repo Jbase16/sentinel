@@ -118,3 +118,34 @@ and identifies the completed scan against full Sentinel commit
 The two owned workspace cleanup obligations remain open by the operator's
 choice to keep them. No workspace was deleted and no bounty report was
 submitted.
+
+## 75a220b exact-build renewal
+
+The later Share two-session implementation source was committed as
+`75a220b9dc7c38c283a7041dfde1d8a9c399f0d7`. The Doppler backend was
+restarted from that worktree on the same private pilot data root. The retained
+native app reconnected to its authenticated bridge; read-only checks confirmed
+that both independently verified sessions still had current owner proof and
+were at their exact signed owned workspace URLs. A fresh authenticated
+HackerOne API review still found the program open, with both URLs admitted,
+the signed review marker unchanged, and no report hold.
+
+One saved paired scan request was accepted. Session
+`17bc4942-ca86-453a-ba8e-a77d4a28d314` completed
+`completed_no_finding` / `captured_no_proposal`. Its completed receipt is
+`behavioral-feb82efecb305882a85a49ea35876e57f2b8b178809c3958a4629173ce9af11f`,
+file SHA-256
+`31b7e409dbe356b7034e51c8bf26e5a57be36f6700e519c9b0544ed685ea9e24`.
+It recorded two native HTTP observations per persona, zero candidates,
+canonical findings, evidence items, bounty report items, and triage holds.
+No report was submitted. This is a second bounded no-finding observation,
+not a live Share replay or proof of a vulnerability.
+
+The private `0700` evidence directory with `0600` files is
+`/Users/jason/.sentinelforge/pilots/doppler-account-pilot-20261204/continuation-20261216/current-build-75a220b-20261216/`.
+Its acceptance summary SHA-256 is
+`8e84e54ace921fa851b8b704c5cb1b86a55578e199263d61d0a13d3a860ecadf`.
+Tracked source remained clean during the run. No account was created and no
+workspace was deleted. Both workspace cleanup obligations remain open by the
+operator's earlier choice; the current backend and native app were left
+running behind the operator's other windows.
