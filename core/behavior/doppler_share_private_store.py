@@ -683,7 +683,7 @@ class DopplerPrivateResponseStore(DopplerPrivateShareStore):
         )
 
     @classmethod
-    def _sweep_responses_locked(cls, root_fd: int, now: float) -> None:
+    def _sweep_responses_locked(cls, root_fd: int, now: float) -> int:
         active = 0
         for name in os.listdir(root_fd):
             if re.fullmatch(r"h1_doppler_share_diagnostic:[0-9a-f]{64}\.json", name) is None:
@@ -706,8 +706,16 @@ class DopplerPrivateResponseStore(DopplerPrivateShareStore):
         os.fsync(root_fd)
         if active >= _MAX_ENTRIES:
             raise DopplerPrivateStoreError("doppler_private_response_limit")
+        return active
 
     def preflight(self) -> None:
+        self.preflight_capacity(1)
+
+    def preflight_capacity(self, additional: int) -> None:
+        """Require room for a whole bounded response sequence before target work."""
+
+        if type(additional) is not int or not 1 <= additional <= _MAX_ENTRIES:
+            raise DopplerPrivateStoreError("doppler_private_response_capacity_invalid")
         self._check_parent_links()
         try:
             self._receipts.preflight()
@@ -715,7 +723,9 @@ class DopplerPrivateResponseStore(DopplerPrivateShareStore):
             try:
                 lock_fd = self._lock(root_fd)
                 try:
-                    self._sweep_responses_locked(root_fd, time.time())
+                    active = self._sweep_responses_locked(root_fd, time.time())
+                    if active + additional > _MAX_ENTRIES:
+                        raise DopplerPrivateStoreError("doppler_private_response_limit")
                 finally:
                     fcntl.flock(lock_fd, fcntl.LOCK_UN)
                     os.close(lock_fd)

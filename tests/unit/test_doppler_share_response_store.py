@@ -110,6 +110,31 @@ def test_response_capacity_ttl_and_symlink_boundaries(tmp_path):
         DopplerPrivateResponseStore(linked / "responses").preflight()
 
 
+def test_sequence_capacity_preflight_requires_all_response_slots(tmp_path):
+    store = DopplerPrivateResponseStore(tmp_path / "diagnostics")
+    for number in range(6):
+        _save(store, number)
+
+    store.preflight()
+    store.preflight_capacity(2)
+    with pytest.raises(DopplerPrivateStoreError, match="limit"):
+        store.preflight_capacity(5)
+    for invalid in (0, 9, True, 1.0):
+        with pytest.raises(DopplerPrivateStoreError, match="capacity_invalid"):
+            store.preflight_capacity(invalid)
+
+    for path in sorted((tmp_path / "diagnostics").glob(
+        "h1_doppler_share_diagnostic:*.json"
+    ))[:3]:
+        record = json.loads(path.read_text())
+        record["created_at"] = float(time.time() - 24 * 60 * 60 - 1)
+        path.write_text(json.dumps(record))
+    store.preflight_capacity(5)
+    assert len(list((tmp_path / "diagnostics").glob(
+        "h1_doppler_share_diagnostic:*.json"
+    ))) == 3
+
+
 def test_response_diagnostic_still_expires_after_24_hours(tmp_path, monkeypatch):
     root = tmp_path / "diagnostics"
     store = DopplerPrivateResponseStore(root)

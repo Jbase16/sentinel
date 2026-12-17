@@ -114,6 +114,38 @@ class ReplayContinuationRequest(BaseModel):
     private_first_response_ref: str = Field(pattern=r"^h1_doppler_share_diagnostic:[0-9a-f]{64}$")
 
 
+_TWO_SESSION_REF = stable_hash("h1_doppler_share_two_session_effect", {
+    "schema_version": 2,
+    "source_trial_ref": trial._PROFILE_REF_V3,
+    "receive_js_sha256": "c3f18ecbe615c7e44f98e77bf2906204f60725384a1cf026e050cda53d554578",
+    "request_order": ["GET A", "GET B", "POST A", "POST B"],
+    "independent_clients_and_csrf": True,
+    "first_and_replay_decrypt_to_owned_canary": True,
+    "max_requests": 4,
+})
+_TWO_SESSION_WORKFLOW = f"h1_doppler_share_two_session_effect_v2:{_TWO_SESSION_REF}"
+
+
+class TwoSessionEffectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    envelope_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    reviewed_effect_ref: str = Field(pattern=r"^h1_doppler_share_two_session_effect:[0-9a-f]{64}$")
+    private_capture_ref: str = Field(pattern=r"^h1_doppler_share_capture:[0-9a-f]{64}$")
+
+
+@dataclass
+class _TwoSessionState:
+    get_a_dispatched: bool = False
+    get_b_dispatched: bool = False
+    first_post_dispatched: bool = False
+    replay_post_dispatched: bool = False
+    private_page_a_ref: str | None = None
+    private_page_b_ref: str | None = None
+    private_first_response_ref: str | None = None
+    private_replay_response_ref: str | None = None
+
+
 @dataclass
 class _DispatchState:
     get_dispatched: bool = False
@@ -436,6 +468,40 @@ def _replay_terminal(
         "home_get_dispatched": state.home_get_dispatched,
         "replay_post_dispatched": state.replay_post_dispatched,
         "private_home_ref": state.private_home_ref,
+        "private_replay_response_ref": state.private_replay_response_ref,
+        "orphaned_owned_state_possible": True,
+        "finding_authority": False,
+        "promotion_authority": False,
+    }
+
+
+def _two_session_fingerprint(capture_ref: str) -> str:
+    return request_fingerprint({
+        "schema_version": 2,
+        "kind": "h1_doppler_share_two_session_effect",
+        "reviewed_effect_ref": _TWO_SESSION_REF,
+        "source_capture_ref": capture_ref,
+    })
+
+
+def _two_session_terminal(
+    state: _TwoSessionState, req: TwoSessionEffectRequest, review_ref: str,
+) -> dict[str, Any]:
+    return {
+        "kind": "h1_doppler_share_two_session_effect_terminal",
+        "schema_version": 2,
+        "target_ref": _TARGET_REF,
+        "reviewed_effect_ref": _TWO_SESSION_REF,
+        "source_capture_ref": req.private_capture_ref,
+        "source_create_ref": trial._PROFILE_REF_V3,
+        "h1_review_ref": review_ref,
+        "get_a_dispatched": state.get_a_dispatched,
+        "get_b_dispatched": state.get_b_dispatched,
+        "first_post_dispatched": state.first_post_dispatched,
+        "replay_post_dispatched": state.replay_post_dispatched,
+        "private_page_a_ref": state.private_page_a_ref,
+        "private_page_b_ref": state.private_page_b_ref,
+        "private_first_response_ref": state.private_first_response_ref,
         "private_replay_response_ref": state.private_replay_response_ref,
         "orphaned_owned_state_possible": True,
         "finding_authority": False,
@@ -1041,7 +1107,305 @@ async def run_doppler_share_replay_continuation(
         raise HTTPException(status_code=409, detail=detail) from exc
 
 
+@router.get("/h1-doppler-share-effect/two-session-profile")
+async def doppler_share_two_session_profile(
+    _: bool = Depends(verify_sensitive_token),
+) -> dict[str, Any]:
+    return {
+        "schema_version": 2,
+        "target_origin": ORIGIN,
+        "reviewed_effect_ref": _TWO_SESSION_REF,
+        "source_trial_ref": trial._PROFILE_REF_V3,
+        "workflow": _TWO_SESSION_WORKFLOW,
+        "request_order": ["GET A", "GET B", "POST A", "POST B"],
+        "maximum_application_requests": 4,
+        "maximum_creates": 0,
+        "independent_receive_sessions_required": True,
+        "cleanup_verified": False,
+        "finding_authority": False,
+        "promotion_authority": False,
+    }
+
+
+@router.post("/h1-doppler-share-effect/two-session-run")
+async def run_doppler_share_two_session_effect(
+    req: TwoSessionEffectRequest,
+    _: bool = Depends(verify_sensitive_token),
+) -> dict[str, Any]:
+    if req.reviewed_effect_ref != _TWO_SESSION_REF:
+        raise HTTPException(status_code=409, detail="doppler_two_session_profile_changed")
+    try:
+        h1_client = HackerOneClient()
+        envelope = trial._envelope(
+            req.envelope_id, _TWO_SESSION_WORKFLOW,
+            h1_client.credential_username(),
+        )
+        receipts = BehavioralReceiptStore()
+        receipts.preflight()
+        created = receipts.load(trial._CREATE_FINGERPRINT_V3)
+        if (
+            created is None or created.state != "completed"
+            or not isinstance(created.outcome, Mapping)
+            or created.outcome.get("kind") != "h1_doppler_share_trial_create"
+            or created.outcome.get("reviewed_trial_ref") != trial._PROFILE_REF_V3
+            or created.outcome.get("private_capture_ref") != req.private_capture_ref
+        ):
+            raise DopplerEffectDenied("doppler_two_session_source_proof_unavailable")
+        capture = DopplerPrivateShareStore().load(req.private_capture_ref)
+        response_store = DopplerPrivateResponseStore()
+        response_store.preflight_capacity(4)
+        if (
+            capture.receipt_id != created.receipt_id
+            or created.context.envelope_ref != stable_hash(
+                "behavioral_receipt_envelope", capture.envelope_id,
+            )
+            or capture.reviewed_form_ref != discovery._FORM_REF
+            or capture.h1_review_ref != created.outcome.get("h1_review_ref")
+            or _SHARE_PATH.fullmatch(capture.link.path) is None
+        ):
+            raise DopplerEffectDenied("doppler_two_session_private_source_changed")
+        create_envelope = get_envelope(capture.envelope_id)
+        if (
+            create_envelope is None or not create_envelope.signature_is_valid()
+            or create_envelope.target_handle != "doppler"
+            or create_envelope.authorized_origins != [ORIGIN]
+            or create_envelope.researcher_identity != envelope.researcher_identity
+            or not create_envelope.permits_workflow(trial._CREATE_WORKFLOW_V3)
+        ):
+            raise DopplerEffectDenied("doppler_two_session_researcher_binding_changed")
+        url = capture.link.request_url
+        snapshot = await asyncio.to_thread(
+            fetch_h1_active_snapshot, h1_client,
+            handle="doppler", target_url=url,
+        )
+        admission = snapshot.admit(envelope)
+        review_ref = snapshot.required_basis_marker
+        if (
+            snapshot.target_origin != ORIGIN
+            or review_ref != created.outcome.get("h1_review_ref")
+            or not admission.allows(url)
+        ):
+            raise DopplerEffectDenied("doppler_two_session_h1_scope_denied")
+        fingerprint = _two_session_fingerprint(req.private_capture_ref)
+        reservation = receipts.reserve(
+            fingerprint,
+            context=redacted_receipt_context(
+                target_origin=ORIGIN, envelope_id=envelope.envelope_id,
+                source_persona_id="anonymous", peer_persona_id="anonymous",
+            ),
+        )
+        if not reservation.created or reservation.reservation_token is None:
+            raise DopplerEffectDenied("doppler_two_session_receipt_spent")
+        state = _TwoSessionState()
+        try:
+            budget = ProofBudget(
+                max_total_requests=4, max_requests_per_endpoint=4,
+                max_cross_object_reads=0, max_privilege_mutations=4,
+                max_creates=0, allow_delete=False,
+                allow_real_user_data_access=False,
+            )
+            pacer = H1RequestPacer(minimum_interval_seconds=1.0)
+
+            async def checked_request(
+                client: httpx.AsyncClient, *, method: str,
+                body: bytes | None = None, on_dispatch: Any = None,
+            ) -> tuple[int, bytes, dict[str, str]]:
+                await pacer.before_request()
+                current = await asyncio.to_thread(
+                    fetch_h1_active_snapshot, h1_client,
+                    handle="doppler", target_url=url,
+                )
+                refreshed = current.admit(
+                    envelope, expected_review_digest=snapshot.review_digest,
+                )
+                if (
+                    current.target_origin != ORIGIN
+                    or current.required_basis_marker != review_ref
+                    or not refreshed.allows(url)
+                ):
+                    raise DopplerEffectDenied("doppler_two_session_h1_review_changed")
+
+                def allowed(target: str) -> bool:
+                    return bool(
+                        target == url and admission.allows(target)
+                        and refreshed.allows(target)
+                        and envelope.is_approved()
+                        and envelope.authorized_origins == [ORIGIN]
+                        and envelope.permits_workflow(_TWO_SESSION_WORKFLOW)
+                    )
+
+                return await discovery._bounded_request(
+                    client, method=method, url=url, authorize=allowed,
+                    limit=_MAX_RESPONSE_BYTES, pacer=pacer, budget=budget,
+                    action_class=PRIVILEGE_MUTATION, body=body,
+                    on_dispatch=on_dispatch, pacer_slot_reserved=True,
+                    post_referer=url,
+                )
+
+            def save_response(
+                status: int, body: bytes, headers: dict[str, str],
+            ) -> str:
+                return response_store.save_response(
+                    receipt_id=reservation.receipt.receipt_id,
+                    envelope_id=envelope.envelope_id,
+                    reviewed_form_ref=discovery._FORM_REF,
+                    h1_review_ref=review_ref, status=status,
+                    headers=headers, body=body,
+                ).diagnostic_ref
+
+            await trial._pace_after_create(created.updated_at)
+            async with create_async_client(
+                verify=True, trust_env=False, timeout=httpx.Timeout(20.0),
+            ) as client_a:
+                async with create_async_client(
+                    verify=True, trust_env=False, timeout=httpx.Timeout(20.0),
+                ) as client_b:
+                    page_a_status, page_a_body, page_a_headers = await checked_request(
+                        client_a, method="GET",
+                        on_dispatch=lambda: setattr(state, "get_a_dispatched", True),
+                    )
+                    state.private_page_a_ref = save_response(
+                        page_a_status, page_a_body, page_a_headers,
+                    )
+                    if (
+                        page_a_status != 200
+                        or "text/html" not in page_a_headers.get("content-type", "").lower()
+                    ):
+                        raise DopplerEffectDenied("doppler_two_session_page_a_unconfirmed")
+                    csrf_a, page_ref_a = _parse_receive_page(page_a_body, capture.link)
+                    page_b_status, page_b_body, page_b_headers = await checked_request(
+                        client_b, method="GET",
+                        on_dispatch=lambda: setattr(state, "get_b_dispatched", True),
+                    )
+                    state.private_page_b_ref = save_response(
+                        page_b_status, page_b_body, page_b_headers,
+                    )
+                    if (
+                        page_b_status != 200
+                        or "text/html" not in page_b_headers.get("content-type", "").lower()
+                    ):
+                        raise DopplerEffectDenied("doppler_two_session_page_b_unconfirmed")
+                    csrf_b, page_ref_b = _parse_receive_page(page_b_body, capture.link)
+                    cookies_a = tuple(sorted(
+                        (cookie.name, cookie.value, cookie.domain, cookie.path)
+                        for cookie in client_a.cookies.jar
+                    ))
+                    cookies_b = tuple(sorted(
+                        (cookie.name, cookie.value, cookie.domain, cookie.path)
+                        for cookie in client_b.cookies.jar
+                    ))
+                    if (
+                        page_ref_a != page_ref_b or csrf_a == csrf_b
+                        or not cookies_a or not cookies_b or cookies_a == cookies_b
+                    ):
+                        raise DopplerEffectDenied("doppler_two_session_sessions_unconfirmed")
+                    first_body = json.dumps({
+                        "hashed_password": capture.payload.hashed_password,
+                        "_csrf": csrf_a,
+                    }, separators=(",", ":")).encode("utf-8")
+                    first_status, first_bytes, first_headers = await checked_request(
+                        client_a, method="POST", body=first_body,
+                        on_dispatch=lambda: setattr(state, "first_post_dispatched", True),
+                    )
+                    state.private_first_response_ref = save_response(
+                        first_status, first_bytes, first_headers,
+                    )
+                    if (
+                        first_status != 200
+                        or not discovery._json_response_media_type(first_headers)
+                    ):
+                        raise DopplerEffectDenied("doppler_two_session_first_read_unconfirmed")
+                    first_value = _response_json(first_bytes)
+                    if (
+                        first_value.get("success") is not True
+                        or not _owned_canary(first_value, capture.payload)
+                    ):
+                        raise DopplerEffectDenied("doppler_two_session_first_canary_unconfirmed")
+                    replay_body = json.dumps({
+                        "hashed_password": capture.payload.hashed_password,
+                        "_csrf": csrf_b,
+                    }, separators=(",", ":")).encode("utf-8")
+                    replay_status, replay_bytes, replay_headers = await checked_request(
+                        client_b, method="POST", body=replay_body,
+                        on_dispatch=lambda: setattr(state, "replay_post_dispatched", True),
+                    )
+                    state.private_replay_response_ref = save_response(
+                        replay_status, replay_bytes, replay_headers,
+                    )
+                    replay_owned = False
+                    replay_denied = False
+                    if discovery._json_response_media_type(replay_headers):
+                        try:
+                            replay_value = _response_json(replay_bytes)
+                        except DopplerEffectDenied:
+                            replay_value = {}
+                        replay_owned = bool(
+                            replay_status == 200
+                            and replay_value.get("success") is True
+                            and _owned_canary(replay_value, capture.payload)
+                        )
+                        replay_denied = _replay_denial(replay_value, replay_status)
+                    if not replay_owned and not replay_denied:
+                        replay_denied = _html_expired_denial(
+                            replay_status, replay_headers, replay_bytes,
+                        )
+                    status = (
+                        "replay_effect_observed" if replay_owned
+                        else "replay_denied_observed" if replay_denied
+                        else "replay_inconclusive"
+                    )
+                    outcome = {
+                        "kind": "h1_doppler_share_two_session_effect",
+                        "schema_version": 2,
+                        "status": status,
+                        "target_ref": _TARGET_REF,
+                        "reviewed_effect_ref": _TWO_SESSION_REF,
+                        "source_capture_ref": req.private_capture_ref,
+                        "source_create_ref": trial._PROFILE_REF_V3,
+                        "h1_review_ref": review_ref,
+                        "page_contract_ref": page_ref_a,
+                        "private_page_a_ref": state.private_page_a_ref,
+                        "private_page_b_ref": state.private_page_b_ref,
+                        "private_first_response_ref": state.private_first_response_ref,
+                        "private_replay_response_ref": state.private_replay_response_ref,
+                        "application_request_count": 4,
+                        "first_owned_canary_verified": True,
+                        "replay_owned_canary_verified": replay_owned,
+                        "replay_denial_observed": replay_denied,
+                        "cleanup_verified": False,
+                        "orphaned_owned_state_possible": True,
+                        "finding_authority": False,
+                        "promotion_authority": False,
+                    }
+            completed = receipts.complete(
+                fingerprint, reservation_token=reservation.reservation_token,
+                outcome=outcome,
+            )
+        except BaseException:
+            try:
+                receipts.abort(
+                    fingerprint, reservation_token=reservation.reservation_token,
+                    reason="h1_doppler_share_two_session_effect_incomplete",
+                    terminal_evidence=_two_session_terminal(state, req, review_ref),
+                )
+            except ReceiptStoreError:
+                pass
+            raise
+        if completed.outcome is None:
+            raise DopplerEffectDenied("doppler_two_session_receipt_unavailable")
+        return {"receipt_id": completed.receipt_id, **completed.outcome}
+    except (
+        AuthorizationDenied, DopplerEffectDenied,
+        discovery.DopplerDiscoveryDenied, DopplerShareCryptoDenied,
+        DopplerPrivateStoreError, H1ActiveAdmissionError,
+        ReceiptStoreError, ValueError,
+    ) as exc:
+        detail = str(exc) if isinstance(exc, DopplerEffectDenied) else "doppler_two_session_denied"
+        raise HTTPException(status_code=409, detail=detail) from exc
+
+
 __all__ = [
     "router", "EffectRunRequest", "run_doppler_share_effect",
     "ReplayContinuationRequest", "run_doppler_share_replay_continuation",
+    "TwoSessionEffectRequest", "run_doppler_share_two_session_effect",
 ]

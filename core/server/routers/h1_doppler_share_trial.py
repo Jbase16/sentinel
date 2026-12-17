@@ -13,7 +13,7 @@ import json
 import math
 import time
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
@@ -96,6 +96,23 @@ _CREATE_FINGERPRINT = request_fingerprint({
     "reviewed_trial_ref": _PROFILE_REF,
     "target_origin": ORIGIN,
 })
+_PROFILE_REF_V3 = stable_hash("h1_doppler_share_trial", {
+    "schema_version": 3,
+    "target_origin": ORIGIN,
+    "reviewed_form_ref": discovery._FORM_REF,
+    "create": "one fresh synthetic encrypted share, one view, one day",
+    "prior_completed_create_ref": _PROFILE_REF,
+    "prior_completed_create_fingerprint": _CREATE_FINGERPRINT,
+    "prior_create_wait_seconds": 24 * 60 * 60,
+    "receive_page": False,
+})
+_CREATE_WORKFLOW_V3 = f"h1_doppler_share_trial_v3:create:{_PROFILE_REF_V3}"
+_CREATE_FINGERPRINT_V3 = request_fingerprint({
+    "schema_version": 1,
+    "kind": "h1_doppler_share_trial_create",
+    "reviewed_trial_ref": _PROFILE_REF_V3,
+    "target_origin": ORIGIN,
+})
 _MAX_VIEW_PAGE_BYTES = 16 * 1024
 
 
@@ -173,12 +190,14 @@ def _envelope(envelope_id: str, workflow: str, researcher: str) -> Any:
     return envelope
 
 
-def _create_terminal(state: _CreateState, review_ref: str) -> dict[str, Any]:
+def _create_terminal(
+    state: _CreateState, review_ref: str, profile_ref: str = _PROFILE_REF,
+) -> dict[str, Any]:
     return {
         "kind": "h1_doppler_share_trial_create_terminal",
         "schema_version": 1,
         "target_ref": _TARGET_REF,
-        "reviewed_trial_ref": _PROFILE_REF,
+        "reviewed_trial_ref": profile_ref,
         "h1_review_ref": review_ref,
         "post_dispatched": state.post_dispatched,
         "one_day_requested": state.post_dispatched,
@@ -251,6 +270,35 @@ def _prior_v1_create_nonmutating(receipts: BehavioralReceiptStore) -> None:
         raise DopplerTrialDenied("doppler_trial_prior_nonmutating_receipt_unavailable")
 
 
+def _prior_v2_create_elapsed(receipts: BehavioralReceiptStore) -> None:
+    """A prior one-day request is a wait gate, not proof of target cleanup."""
+
+    prior = receipts.load(_CREATE_FINGERPRINT)
+    if (
+        prior is None or prior.state != "completed"
+        or prior.receipt_id != f"behavioral-{_CREATE_FINGERPRINT}"
+        or not isinstance(prior.outcome, Mapping)
+        or prior.outcome.get("kind") != "h1_doppler_share_trial_create"
+        or prior.outcome.get("reviewed_trial_ref") != _PROFILE_REF
+        or prior.outcome.get("target_ref") != _TARGET_REF
+        or prior.outcome.get("status") != "created_link_observed"
+        or prior.outcome.get("one_view_requested") is not True
+        or prior.outcome.get("one_day_requested") is not True
+        or prior.outcome.get("mutation_request_count") != 1
+        or prior.outcome.get("orphaned_owned_state_possible") is not True
+    ):
+        raise DopplerTrialDenied("doppler_trial_prior_v2_create_unavailable")
+    now = _now()
+    if (
+        type(prior.updated_at) is not float or not math.isfinite(prior.updated_at)
+        or type(now) is not float or not math.isfinite(now)
+        or prior.updated_at > now + 60
+    ):
+        raise DopplerTrialDenied("doppler_trial_prior_v2_clock_invalid")
+    if now < prior.updated_at + 24 * 60 * 60:
+        raise DopplerTrialDenied("doppler_trial_prior_v2_share_wait")
+
+
 def _receive_terminal(
     state: _ReceiveState, capture_ref: str, review_ref: str,
 ) -> dict[str, Any]:
@@ -297,6 +345,30 @@ async def doppler_share_trial_profile(
     }
 
 
+@router.get("/h1-doppler-share-trial/profile-v3")
+async def doppler_share_trial_profile_v3(
+    _: bool = Depends(verify_sensitive_token),
+) -> dict[str, Any]:
+    return {
+        "schema_version": 3,
+        "target_origin": ORIGIN,
+        "reviewed_trial_ref": _PROFILE_REF_V3,
+        "reviewed_form_ref": discovery._FORM_REF,
+        "create_workflow": _CREATE_WORKFLOW_V3,
+        "prior_completed_create_ref": _PROFILE_REF,
+        "prior_create_wait_seconds": 24 * 60 * 60,
+        "maximum_create_stage_requests": 2,
+        "maximum_create_stage_mutations": 1,
+        "required_private_response_slots": 5,
+        "one_view_requested": True,
+        "one_day_requested": True,
+        "prior_share_cleanup_verified": False,
+        "ambiguous_response_recovery_implemented": False,
+        "finding_authority": False,
+        "promotion_authority": False,
+    }
+
+
 @router.post("/h1-doppler-share-trial/create")
 async def create_doppler_share_trial(
     req: TrialCreateRequest,
@@ -306,22 +378,48 @@ async def create_doppler_share_trial(
         raise HTTPException(status_code=409, detail="doppler_trial_profile_changed")
     if _now() < _CREATE_NOT_BEFORE_EPOCH:
         raise HTTPException(status_code=409, detail="doppler_trial_prior_share_wait")
+    return await _create_trial(
+        req, profile_ref=_PROFILE_REF, workflow=_CREATE_WORKFLOW,
+        fingerprint=_CREATE_FINGERPRINT, prior_gate=_prior_v1_create_nonmutating,
+    )
+
+
+@router.post("/h1-doppler-share-trial/create-v3")
+async def create_doppler_share_trial_v3(
+    req: TrialCreateRequest,
+    _: bool = Depends(verify_sensitive_token),
+) -> dict[str, Any]:
+    if req.reviewed_trial_ref != _PROFILE_REF_V3:
+        raise HTTPException(status_code=409, detail="doppler_trial_profile_changed")
+    return await _create_trial(
+        req, profile_ref=_PROFILE_REF_V3, workflow=_CREATE_WORKFLOW_V3,
+        fingerprint=_CREATE_FINGERPRINT_V3, prior_gate=_prior_v2_create_elapsed,
+    )
+
+
+async def _create_trial(
+    req: TrialCreateRequest, *, profile_ref: str, workflow: str,
+    fingerprint: str, prior_gate: Callable[[BehavioralReceiptStore], None],
+) -> dict[str, Any]:
     try:
         h1_client = HackerOneClient()
         envelope = _envelope(
-            req.envelope_id, _CREATE_WORKFLOW,
+            req.envelope_id, workflow,
             h1_client.credential_username(),
         )
         receipts = BehavioralReceiptStore()
         receipts.preflight()
         _prior_discovery_elapsed(receipts)
-        _prior_v1_create_nonmutating(receipts)
+        prior_gate(receipts)
         private_store = DopplerPrivateShareStore()
         private_store.preflight()
         pending_store = DopplerPrivatePendingPayloadStore()
         pending_store.preflight()
         response_store = DopplerPrivateResponseStore()
-        response_store.preflight()
+        if profile_ref == _PROFILE_REF_V3:
+            response_store.preflight_capacity(5)
+        else:
+            response_store.preflight()
         snapshot = await asyncio.to_thread(
             fetch_h1_active_snapshot, h1_client,
             handle="doppler", target_url=HOME,
@@ -333,7 +431,7 @@ async def create_doppler_share_trial(
             raise DopplerTrialDenied("doppler_trial_h1_scope_denied")
         review_ref = snapshot.required_basis_marker
         reservation = receipts.reserve(
-            _CREATE_FINGERPRINT,
+            fingerprint,
             context=redacted_receipt_context(
                 target_origin=ORIGIN, envelope_id=envelope.envelope_id,
                 source_persona_id="anonymous", peer_persona_id="anonymous",
@@ -356,7 +454,7 @@ async def create_doppler_share_trial(
                     url in {HOME, SEND} and admission.allows(url)
                     and envelope.is_approved()
                     and envelope.authorized_origins == [ORIGIN]
-                    and envelope.permits_workflow(_CREATE_WORKFLOW)
+                    and envelope.permits_workflow(workflow)
                 )
 
             async with create_async_client(
@@ -442,7 +540,7 @@ async def create_doppler_share_trial(
                     "schema_version": 1,
                     "status": "created_link_observed",
                     "target_ref": _TARGET_REF,
-                    "reviewed_trial_ref": _PROFILE_REF,
+                    "reviewed_trial_ref": profile_ref,
                     "reviewed_form_ref": discovery._FORM_REF,
                     "h1_review_ref": review_ref,
                     "page_ref": page_ref,
@@ -467,17 +565,17 @@ async def create_doppler_share_trial(
                     "promotion_authority": False,
                 }
             completed = receipts.complete(
-                _CREATE_FINGERPRINT,
+                fingerprint,
                 reservation_token=reservation.reservation_token,
                 outcome=outcome,
             )
         except BaseException:
             try:
                 receipts.abort(
-                    _CREATE_FINGERPRINT,
+                    fingerprint,
                     reservation_token=reservation.reservation_token,
                     reason="h1_doppler_share_trial_create_incomplete",
-                    terminal_evidence=_create_terminal(state, review_ref),
+                    terminal_evidence=_create_terminal(state, review_ref, profile_ref),
                 )
             except ReceiptStoreError:
                 pass

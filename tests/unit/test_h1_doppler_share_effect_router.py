@@ -40,6 +40,8 @@ _REPLAY_CSRF = "synthetic-after-replay-csrf"
 _COOKIE = "session=synthetic-owned-cookie"
 _ROTATED_COOKIE = "session=synthetic-after-first-cookie"
 _HOME_CSRF = "synthetic-home-csrf"
+_PAGE_B_CSRF = "synthetic-page-b-csrf"
+_COOKIE_B = "session=synthetic-owned-cookie-b"
 _PAYLOAD = _encrypt_synthetic_canary(
     "sentinel-owned-share-0123456789abcdef0123456789abcdef",
     "A" * 64, bytes(range(16)), bytes(range(16, 28)),
@@ -490,6 +492,164 @@ def _run_continuation(setup):
     return asyncio.run(effect.run_doppler_share_replay_continuation(setup.request, True))
 
 
+class _TwoSessionTarget:
+    def __init__(self, *, replay: str):
+        self.replay = replay
+        self.requests: list[httpx.Request] = []
+        self.post_bodies: list[dict[str, object]] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        assert str(request.url) == _LINK
+        assert request.url.fragment == ""
+        assert [item.method for item in self.requests] == [
+            "GET", "GET", "POST", "POST",
+        ][:len(self.requests)]
+        if request.method == "GET":
+            is_b = len(self.requests) == 2
+            if is_b and self.replay == "malformed_b":
+                return httpx.Response(
+                    200, content=b"<html><body>changed form</body></html>",
+                    headers={"content-type": "text/html; charset=utf-8"},
+                )
+            same_session = is_b and self.replay == "same_session"
+            return httpx.Response(
+                200, content=_receive_page(
+                    _PAGE_B_CSRF if is_b and not same_session else _PAGE_CSRF
+                ),
+                headers={
+                    "content-type": "text/html; charset=utf-8",
+                    "set-cookie": (
+                        _COOKIE_B if is_b and not same_session else _COOKIE
+                    ) + "; Path=/; Secure; HttpOnly",
+                },
+            )
+        assert request.method == "POST"
+        assert request.headers.get("referer") == _LINK
+        assert request.headers.get("content-type") == "application/json; charset=utf-8"
+        body = json.loads(request.content)
+        assert set(body) == {"hashed_password", "_csrf"}
+        assert body["hashed_password"] == _PAYLOAD.hashed_password
+        self.post_bodies.append(body)
+        if len(self.post_bodies) == 1:
+            assert request.headers.get("cookie") == _COOKIE
+            assert body["_csrf"] == _PAGE_CSRF
+            first = {
+                "encrypted_secret": _PAYLOAD.encrypted_secret,
+                "encryption_kdf": "pbkdf2",
+                "encryption_salt_rounds": 1_000_000,
+                "views_left": "This link has now expired.",
+                "success": True,
+            }
+            if self.replay == "bad_first":
+                first["encrypted_secret"] = "invalid-ciphertext"
+            return httpx.Response(200, json=first)
+        assert len(self.post_bodies) == 2
+        assert request.headers.get("cookie") == _COOKIE_B
+        assert body["_csrf"] == _PAGE_B_CSRF
+        if self.replay == "owned":
+            return httpx.Response(200, json={
+                "encrypted_secret": _PAYLOAD.encrypted_secret,
+                "encryption_kdf": "pbkdf2",
+                "encryption_salt_rounds": 1_000_000,
+                "views_left": "This link has now expired.",
+                "success": True,
+            })
+        if self.replay == "csrf":
+            return httpx.Response(403, json={
+                "csrf": "synthetic-new-csrf", "messages": ["Invalid CSRF token"],
+            })
+        if self.replay == "html_expired":
+            return httpx.Response(
+                400, content=(
+                    "<!doctype html><html><head><title>Share Something | Doppler Share"
+                    "</title></head><body class=\"page_not_found\">"
+                    "<main class=\"main-content-container\"><div class=\"error-container\">"
+                    "<h1 class=\"error\">This link does not exist or has expired.</h1>"
+                    "</div></main></body></html>"
+                ).encode(),
+                headers={"content-type": "text/html; charset=utf-8"},
+            )
+        raise AssertionError("unexpected replay mode")
+
+
+def _setup_two_session(monkeypatch, tmp_path, *, replay: str):
+    setup = _setup(monkeypatch, tmp_path, replay="owned")
+    create_envelope = _envelope("e" * 32, trial._CREATE_WORKFLOW_V3)
+    effect_envelope = _envelope("f" * 32, effect._TWO_SESSION_WORKFLOW)
+    created = setup.receipts.reserve(
+        trial._CREATE_FINGERPRINT_V3, context=_context(create_envelope),
+    )
+    assert created.created and created.reservation_token is not None
+    capture = setup.private.save(
+        receipt_id=created.receipt.receipt_id,
+        envelope_id=create_envelope.envelope_id,
+        reviewed_form_ref=discovery._FORM_REF,
+        h1_review_ref=_REVIEW,
+        payload=_PAYLOAD,
+        link=build_private_share_link(_LINK, _PAYLOAD),
+    )
+    setup.receipts.complete(
+        trial._CREATE_FINGERPRINT_V3,
+        reservation_token=created.reservation_token,
+        outcome={
+            "kind": "h1_doppler_share_trial_create",
+            "schema_version": 1,
+            "status": "created_link_observed",
+            "target_ref": trial._TARGET_REF,
+            "reviewed_trial_ref": trial._PROFILE_REF_V3,
+            "reviewed_form_ref": discovery._FORM_REF,
+            "h1_review_ref": _REVIEW,
+            "page_ref": "h1_doppler_share_page:" + "b" * 64,
+            "create_response_ref": "h1_doppler_share_response:" + "b" * 64,
+            "private_capture_ref": capture.capture_ref,
+            "pending_payload_ref": "h1_doppler_share_pending_payload:" + "b" * 64,
+            "private_response_ref": "h1_doppler_share_diagnostic:" + "b" * 64,
+            "application_request_count": 2,
+            "mutation_request_count": 1,
+            "one_view_requested": True,
+            "one_day_requested": True,
+            "expiry_verified": False,
+            "cleanup_verified": False,
+            "orphaned_owned_state_possible": True,
+            "finding_authority": False,
+            "promotion_authority": False,
+        },
+    )
+    envelope_by_id = {
+        item.envelope_id: item
+        for item in (*setup.envelopes, create_envelope, effect_envelope)
+    }
+    monkeypatch.setattr(effect, "get_envelope", envelope_by_id.get)
+    monkeypatch.setattr(trial, "get_envelope", envelope_by_id.get)
+
+    async def no_wait(_updated_at):
+        return None
+
+    monkeypatch.setattr(trial, "_pace_after_create", no_wait)
+    target = _TwoSessionTarget(replay=replay)
+    monkeypatch.setattr(
+        effect, "create_async_client",
+        lambda **_kwargs: httpx.AsyncClient(
+            transport=httpx.MockTransport(target), follow_redirects=False,
+            trust_env=False,
+        ),
+    )
+    request = effect.TwoSessionEffectRequest(
+        envelope_id=effect_envelope.envelope_id,
+        reviewed_effect_ref=effect._TWO_SESSION_REF,
+        private_capture_ref=capture.capture_ref,
+    )
+    return SimpleNamespace(
+        receipts=setup.receipts, capture=capture, request=request,
+        target=target, snapshot=setup.snapshot,
+    )
+
+
+def _run_two_session(setup):
+    return asyncio.run(effect.run_doppler_share_two_session_effect(setup.request, True))
+
+
 def test_effect_routes_are_mounted_sensitive_and_nonauthoritative(monkeypatch):
     paths = app.openapi()["paths"]
     for suffix in ("profile", "run"):
@@ -761,3 +921,213 @@ def test_replay_continuation_h1_scope_change_refuses_before_traffic(monkeypatch,
         _run_continuation(setup)
     assert denied.value.status_code == 409
     assert setup.target.requests == []
+
+
+def test_two_session_profile_is_mounted_sensitive_and_nonauthoritative(monkeypatch):
+    paths = app.openapi()["paths"]
+    assert "/v1/foundry/h1-doppler-share-effect/two-session-profile" in paths
+    assert "/v1/foundry/h1-doppler-share-effect/two-session-run" in paths
+    profile = asyncio.run(effect.doppler_share_two_session_profile(True))
+    assert profile["reviewed_effect_ref"] == effect._TWO_SESSION_REF
+    assert profile["source_trial_ref"] == trial._PROFILE_REF_V3
+    assert profile["request_order"] == ["GET A", "GET B", "POST A", "POST B"]
+    assert profile["maximum_application_requests"] == 4
+    assert profile["finding_authority"] is False
+    monkeypatch.setattr(
+        auth, "get_config",
+        lambda: SimpleNamespace(
+            api_host="0.0.0.0",
+            security=SimpleNamespace(require_auth=True, api_token="unit-test-token"),
+        ),
+    )
+
+    async def requests():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://sentinel.test",
+        ) as client:
+            return [
+                await client.get(
+                    "/v1/foundry/h1-doppler-share-effect/two-session-profile"
+                ),
+                await client.post(
+                    "/v1/foundry/h1-doppler-share-effect/two-session-run"
+                ),
+            ]
+
+    assert [response.status_code for response in asyncio.run(requests())] == [401, 401]
+
+
+@pytest.mark.parametrize("replay,expected", [
+    ("owned", "replay_effect_observed"),
+    ("html_expired", "replay_denied_observed"),
+    ("csrf", "replay_inconclusive"),
+])
+def test_two_session_effect_uses_prepositioned_tokens_and_is_one_use(
+    monkeypatch, tmp_path, replay, expected,
+):
+    setup = _setup_two_session(monkeypatch, tmp_path, replay=replay)
+    outcome = _run_two_session(setup)
+    assert outcome["status"] == expected
+    assert outcome["application_request_count"] == 4
+    assert outcome["first_owned_canary_verified"] is True
+    assert outcome["replay_owned_canary_verified"] is (replay == "owned")
+    assert outcome["replay_denial_observed"] is (replay == "html_expired")
+    assert outcome["cleanup_verified"] is False
+    assert outcome["finding_authority"] is False
+    assert outcome["promotion_authority"] is False
+    assert [request.method for request in setup.target.requests] == [
+        "GET", "GET", "POST", "POST",
+    ]
+    assert [str(request.url) for request in setup.target.requests] == [_LINK] * 4
+    assert [body["_csrf"] for body in setup.target.post_bodies] == [
+        _PAGE_CSRF, _PAGE_B_CSRF,
+    ]
+    spent = setup.receipts.load(effect._two_session_fingerprint(setup.capture.capture_ref))
+    assert spent.state == "completed"
+    public = json.dumps(outcome) + "".join(
+        path.read_text() for path in (tmp_path / "receipts").glob("*.json")
+    )
+    for secret in (
+        _LINK, _PAYLOAD.canary, _PAYLOAD.passphrase, _PAYLOAD.encrypted_secret,
+        _PAGE_CSRF, _PAGE_B_CSRF, _COOKIE, _COOKIE_B,
+    ):
+        assert secret not in public
+
+    with pytest.raises(HTTPException) as denied:
+        _run_two_session(setup)
+    assert denied.value.status_code == 409
+    assert [request.method for request in setup.target.requests] == [
+        "GET", "GET", "POST", "POST",
+    ]
+
+
+def test_two_session_first_canary_failure_aborts_before_replay(monkeypatch, tmp_path):
+    setup = _setup_two_session(monkeypatch, tmp_path, replay="bad_first")
+    with pytest.raises(HTTPException) as denied:
+        _run_two_session(setup)
+    assert denied.value.status_code == 409
+    assert denied.value.detail == "doppler_two_session_first_canary_unconfirmed"
+    assert [request.method for request in setup.target.requests] == [
+        "GET", "GET", "POST",
+    ]
+    spent = setup.receipts.load(effect._two_session_fingerprint(setup.capture.capture_ref))
+    assert spent.state == "aborted"
+    terminal = spent.terminal_evidence
+    assert terminal["get_a_dispatched"] is True
+    assert terminal["get_b_dispatched"] is True
+    assert terminal["first_post_dispatched"] is True
+    assert terminal["replay_post_dispatched"] is False
+    assert terminal["private_first_response_ref"] is not None
+    assert terminal["private_replay_response_ref"] is None
+
+
+def test_two_session_malformed_b_page_aborts_before_first_post(monkeypatch, tmp_path):
+    setup = _setup_two_session(monkeypatch, tmp_path, replay="malformed_b")
+    with pytest.raises(HTTPException) as denied:
+        _run_two_session(setup)
+    assert denied.value.status_code == 409
+    assert [request.method for request in setup.target.requests] == ["GET", "GET"]
+    spent = setup.receipts.load(effect._two_session_fingerprint(setup.capture.capture_ref))
+    assert spent.state == "aborted"
+    assert spent.terminal_evidence["get_b_dispatched"] is True
+    assert spent.terminal_evidence["first_post_dispatched"] is False
+    assert spent.terminal_evidence["private_page_b_ref"] is not None
+
+
+def test_two_session_requires_distinct_prepared_sessions_before_post(monkeypatch, tmp_path):
+    setup = _setup_two_session(monkeypatch, tmp_path, replay="same_session")
+    with pytest.raises(HTTPException) as denied:
+        _run_two_session(setup)
+    assert denied.value.status_code == 409
+    assert denied.value.detail == "doppler_two_session_sessions_unconfirmed"
+    assert [request.method for request in setup.target.requests] == ["GET", "GET"]
+    spent = setup.receipts.load(effect._two_session_fingerprint(setup.capture.capture_ref))
+    assert spent.state == "aborted"
+    assert spent.terminal_evidence["first_post_dispatched"] is False
+
+
+def test_two_session_changed_scope_refuses_before_target_or_receipt(monkeypatch, tmp_path):
+    setup = _setup_two_session(monkeypatch, tmp_path, replay="owned")
+    setup.snapshot.denied = True
+    with pytest.raises(HTTPException) as denied:
+        _run_two_session(setup)
+    assert denied.value.status_code == 409
+    assert setup.target.requests == []
+    assert setup.receipts.load(
+        effect._two_session_fingerprint(setup.capture.capture_ref)
+    ) is None
+
+
+def test_two_session_requires_four_private_response_slots_before_target(
+    monkeypatch, tmp_path,
+):
+    setup = _setup_two_session(monkeypatch, tmp_path, replay="owned")
+    diagnostics = DopplerPrivateResponseStore(tmp_path / "diagnostics")
+    for index in range(4):
+        diagnostics.save_response(
+            receipt_id=setup.capture.receipt_id,
+            envelope_id=setup.capture.envelope_id,
+            reviewed_form_ref=discovery._FORM_REF,
+            h1_review_ref=_REVIEW,
+            status=200,
+            headers={"content-type": "text/plain"},
+            body=f"owned diagnostic {index}".encode(),
+        )
+    assert len(list((tmp_path / "diagnostics").glob("h1_doppler_share_diagnostic:*.json"))) == 5
+
+    with pytest.raises(HTTPException) as denied:
+        _run_two_session(setup)
+    assert denied.value.status_code == 409
+    assert setup.target.requests == []
+    assert setup.receipts.load(
+        effect._two_session_fingerprint(setup.capture.capture_ref)
+    ) is None
+
+
+def test_two_session_rechecks_h1_before_second_page(monkeypatch, tmp_path):
+    setup = _setup_two_session(monkeypatch, tmp_path, replay="owned")
+    calls = 0
+
+    def changed_after_first(_client, *, handle, target_url):
+        nonlocal calls
+        assert handle == "doppler" and target_url == _LINK
+        calls += 1
+        if calls == 3:
+            setup.snapshot.denied = True
+        return setup.snapshot
+
+    monkeypatch.setattr(effect, "fetch_h1_active_snapshot", changed_after_first)
+    with pytest.raises(HTTPException) as denied:
+        _run_two_session(setup)
+    assert denied.value.status_code == 409
+    assert [request.method for request in setup.target.requests] == ["GET"]
+    spent = setup.receipts.load(effect._two_session_fingerprint(setup.capture.capture_ref))
+    assert spent.state == "aborted"
+    assert spent.terminal_evidence["get_a_dispatched"] is True
+    assert spent.terminal_evidence["get_b_dispatched"] is False
+
+
+def test_two_session_receipt_remains_spent_after_store_reopen(monkeypatch, tmp_path):
+    setup = _setup_two_session(monkeypatch, tmp_path, replay="owned")
+    _run_two_session(setup)
+    reopened = BehavioralReceiptStore(tmp_path / "receipts")
+    monkeypatch.setattr(effect, "BehavioralReceiptStore", lambda: reopened)
+    with pytest.raises(HTTPException) as denied:
+        _run_two_session(setup)
+    assert denied.value.status_code == 409
+    assert [request.method for request in setup.target.requests] == [
+        "GET", "GET", "POST", "POST",
+    ]
+
+
+def test_two_session_swapped_capture_ref_refuses_before_target(monkeypatch, tmp_path):
+    setup = _setup_two_session(monkeypatch, tmp_path, replay="owned")
+    setup.request.private_capture_ref = "h1_doppler_share_capture:" + "f" * 64
+    with pytest.raises(HTTPException) as denied:
+        _run_two_session(setup)
+    assert denied.value.status_code == 409
+    assert setup.target.requests == []
+    assert setup.receipts.load(
+        effect._two_session_fingerprint(setup.request.private_capture_ref)
+    ) is None

@@ -316,6 +316,19 @@ def _create(setup):
     return asyncio.run(trial.create_doppler_share_trial(setup.create_req, True))
 
 
+def _v3_request(setup):
+    envelope = _envelope("d" * 32, _REVIEW, trial._CREATE_WORKFLOW_V3)
+    setup.envelopes[envelope.envelope_id] = envelope
+    return trial.TrialCreateRequest(
+        envelope_id=envelope.envelope_id,
+        reviewed_trial_ref=trial._PROFILE_REF_V3,
+    )
+
+
+def _create_v3(request):
+    return asyncio.run(trial.create_doppler_share_trial_v3(request, True))
+
+
 def _receive(setup, capture_ref):
     return asyncio.run(trial.observe_doppler_share_receive_page(
         trial.TrialReceivePageRequest(
@@ -330,7 +343,10 @@ def test_mounted_profile_is_nonauthoritative_and_sensitive(monkeypatch):
     paths = app.openapi()["paths"]
     for suffix in ("profile", "create", "receive-page"):
         assert f"/v1/foundry/h1-doppler-share-trial/{suffix}" in paths
+    for suffix in ("profile-v3", "create-v3"):
+        assert f"/v1/foundry/h1-doppler-share-trial/{suffix}" in paths
     profile = asyncio.run(trial.doppler_share_trial_profile(True))
+    v3_profile = asyncio.run(trial.doppler_share_trial_profile_v3(True))
     assert profile["reviewed_trial_ref"] == trial._PROFILE_REF
     assert trial._PROFILE_REF != _V1_PROFILE_REF
     assert trial._CREATE_FINGERPRINT != _V1_CREATE_FINGERPRINT
@@ -341,6 +357,13 @@ def test_mounted_profile_is_nonauthoritative_and_sensitive(monkeypatch):
     assert profile["ambiguous_response_recovery_implemented"] is False
     assert profile["create_not_before_epoch"] == 1796476800
     assert profile["finding_authority"] is False
+    assert v3_profile["reviewed_trial_ref"] == trial._PROFILE_REF_V3
+    assert v3_profile["create_workflow"] == trial._CREATE_WORKFLOW_V3
+    assert v3_profile["prior_completed_create_ref"] == trial._PROFILE_REF
+    assert v3_profile["prior_create_wait_seconds"] == 24 * 60 * 60
+    assert v3_profile["required_private_response_slots"] == 5
+    assert v3_profile["prior_share_cleanup_verified"] is False
+    assert v3_profile["finding_authority"] is False
     monkeypatch.setattr(
         auth, "get_config",
         lambda: SimpleNamespace(
@@ -358,9 +381,109 @@ def test_mounted_profile_is_nonauthoritative_and_sensitive(monkeypatch):
                 ("GET", "/v1/foundry/h1-doppler-share-trial/profile"),
                 ("POST", "/v1/foundry/h1-doppler-share-trial/create"),
                 ("POST", "/v1/foundry/h1-doppler-share-trial/receive-page"),
+                ("GET", "/v1/foundry/h1-doppler-share-trial/profile-v3"),
+                ("POST", "/v1/foundry/h1-doppler-share-trial/create-v3"),
             )]
 
-    assert [response.status_code for response in asyncio.run(requests())] == [401] * 3
+    assert [response.status_code for response in asyncio.run(requests())] == [401] * 5
+
+
+def test_v3_create_requires_completed_v2_receipt_before_h1_or_target(
+    monkeypatch, tmp_path,
+):
+    setup = _setup(monkeypatch, tmp_path)
+    request = _v3_request(setup)
+
+    with pytest.raises(HTTPException) as denied:
+        _create_v3(request)
+
+    assert denied.value.detail == "doppler_trial_prior_v2_create_unavailable"
+    assert setup.calls == [] and setup.target.requests == []
+    assert setup.receipts.load(trial._CREATE_FINGERPRINT_V3) is None
+
+
+def test_v3_create_waits_one_day_then_creates_one_receipted_share(
+    monkeypatch, tmp_path,
+):
+    setup = _setup(monkeypatch, tmp_path)
+    v2 = _create(setup)
+    prior = setup.receipts.load(trial._CREATE_FINGERPRINT)
+    request = _v3_request(setup)
+    monkeypatch.setattr(trial, "_now", lambda: prior.updated_at + 24 * 60 * 60 - 1)
+
+    with pytest.raises(HTTPException) as denied:
+        _create_v3(request)
+
+    assert denied.value.detail == "doppler_trial_prior_v2_share_wait"
+    assert [sent.method for sent in setup.target.requests] == ["GET", "POST"]
+    assert setup.receipts.load(trial._CREATE_FINGERPRINT_V3) is None
+
+    monkeypatch.setattr(trial, "_now", lambda: prior.updated_at + 24 * 60 * 60 + 1)
+    created = _create_v3(request)
+
+    assert created["status"] == "created_link_observed"
+    assert created["reviewed_trial_ref"] == trial._PROFILE_REF_V3
+    assert created["one_view_requested"] is True
+    assert created["one_day_requested"] is True
+    assert created["cleanup_verified"] is False
+    assert created["finding_authority"] is False
+    assert [sent.method for sent in setup.target.requests] == ["GET", "POST", "GET", "POST"]
+    assert setup.private.load(created["private_capture_ref"]).payload == _PAYLOAD
+    assert setup.receipts.load(trial._CREATE_FINGERPRINT).receipt_id == v2["receipt_id"]
+    assert setup.receipts.load(trial._CREATE_FINGERPRINT_V3).state == "completed"
+
+    with pytest.raises(HTTPException) as denied:
+        _create_v3(request)
+    assert denied.value.detail == "doppler_trial_create_receipt_spent"
+    assert len(setup.target.requests) == 4
+
+
+def test_v3_create_refuses_when_effect_diagnostics_would_exceed_capacity(
+    monkeypatch, tmp_path,
+):
+    setup = _setup(monkeypatch, tmp_path)
+    _create(setup)
+    prior = setup.receipts.load(trial._CREATE_FINGERPRINT)
+    request = _v3_request(setup)
+    monkeypatch.setattr(trial, "_now", lambda: prior.updated_at + 24 * 60 * 60 + 1)
+    for number in range(5):
+        setup.response.save_response(
+            receipt_id="behavioral-" + f"{number + 50:064x}",
+            envelope_id=f"{number + 50:032x}",
+            reviewed_form_ref=discovery._FORM_REF,
+            h1_review_ref=_REVIEW,
+            status=200, headers={"content-type": "application/json"}, body=b"{}",
+        )
+    calls_before = len(setup.calls)
+    requests_before = len(setup.target.requests)
+
+    with pytest.raises(HTTPException) as denied:
+        _create_v3(request)
+
+    assert denied.value.status_code == 409
+    assert len(setup.calls) == calls_before
+    assert len(setup.target.requests) == requests_before
+    assert setup.receipts.load(trial._CREATE_FINGERPRINT_V3) is None
+
+
+def test_v3_create_scope_drift_aborts_before_second_post(monkeypatch, tmp_path):
+    setup = _setup(monkeypatch, tmp_path)
+    _create(setup)
+    prior = setup.receipts.load(trial._CREATE_FINGERPRINT)
+    request = _v3_request(setup)
+    monkeypatch.setattr(trial, "_now", lambda: prior.updated_at + 24 * 60 * 60 + 1)
+    setup.snapshots[trial.SEND].forbidden.add(trial.SEND)
+
+    with pytest.raises(HTTPException) as denied:
+        _create_v3(request)
+
+    assert denied.value.status_code == 409
+    assert [sent.method for sent in setup.target.requests] == ["GET", "POST", "GET"]
+    spent = setup.receipts.load(trial._CREATE_FINGERPRINT_V3)
+    assert spent.state == "aborted"
+    assert spent.terminal_evidence["post_dispatched"] is False
+    assert spent.terminal_evidence["orphaned_owned_state_possible"] is False
+    assert spent.terminal_evidence["reviewed_trial_ref"] == trial._PROFILE_REF_V3
 
 
 def test_create_then_receive_page_is_private_and_receipted(monkeypatch, tmp_path):
