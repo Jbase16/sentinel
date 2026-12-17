@@ -302,6 +302,86 @@ def _replay_denial(value: Mapping[str, Any], status: int) -> bool:
     )
 
 
+class _ExpiredPage(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.stack: list[tuple[str, dict[str, str | None]]] = []
+        self.body_attrs: list[dict[str, str | None]] = []
+        self.titles: list[str] = []
+        self.messages: list[str] = []
+        self.visible: list[str] = []
+        self.form_count = 0
+        self.duplicate_attribute = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = dict(attrs)
+        if len(values) != len(attrs):
+            self.duplicate_attribute = True
+        if tag == "body":
+            self.body_attrs.append(values)
+        elif tag == "form":
+            self.form_count += 1
+        self.stack.append((tag, values))
+
+    def handle_endtag(self, tag: str) -> None:
+        for index in range(len(self.stack) - 1, -1, -1):
+            if self.stack[index][0] == tag:
+                self.stack = self.stack[:index]
+                break
+
+    def handle_data(self, data: str) -> None:
+        value = data.strip()
+        if not value or any(tag in {"script", "style"} for tag, _ in self.stack):
+            return
+        self.visible.append(value)
+        if self.stack and self.stack[-1][0] == "title":
+            self.titles.append(value)
+        if [tag for tag, _ in self.stack[-3:]] == ["main", "div", "h1"]:
+            main, container, heading = (attrs for _, attrs in self.stack[-3:])
+            if (
+                main == {"class": "main-content-container"}
+                and container == {"class": "error-container"}
+                and heading == {"class": "error"}
+            ):
+                self.messages.append(value)
+
+
+def _html_expired_denial(
+    status: int, headers: Mapping[str, str], body: bytes,
+) -> bool:
+    """Recognize only the observed target error page, not its internal cause."""
+
+    if (
+        status != 400
+        or re.fullmatch(
+            r"text/html(?:\s*;\s*charset\s*=\s*utf-8)?",
+            headers.get("content-type", "").strip(), re.IGNORECASE,
+        ) is None
+        or type(body) is not bytes or len(body) > _MAX_RESPONSE_BYTES
+    ):
+        return False
+    try:
+        markup = body.decode("utf-8", errors="strict")
+        page = _ExpiredPage()
+        page.feed(markup)
+        page.close()
+    except (UnicodeError, ValueError):
+        return False
+    return bool(
+        not page.duplicate_attribute
+        and page.body_attrs == [{"class": "page_not_found"}]
+        and page.form_count == 0
+        and page.titles == ["Share Something | Doppler Share"]
+        and page.messages == ["This link does not exist or has expired."]
+        and not any(
+            re.search(r"csrf|session|captcha|challenge|rate limit", item, re.IGNORECASE)
+            for item in page.visible
+        )
+        and "encrypted_secret" not in markup
+        and "sentinel-owned-share-" not in markup
+    )
+
+
 def _fingerprint(capture_ref: str) -> str:
     return request_fingerprint({
         "schema_version": 1,
@@ -596,6 +676,10 @@ async def run_doppler_share_effect(
                         and _owned_canary(replay_value, capture.payload)
                     )
                     replay_denied = _replay_denial(replay_value, replay_status)
+                if not replay_owned and not replay_denied:
+                    replay_denied = _html_expired_denial(
+                        replay_status, replay_headers, replay_bytes,
+                    )
                 status = (
                     "replay_effect_observed" if replay_owned
                     else "replay_denied_observed" if replay_denied
@@ -899,6 +983,10 @@ async def run_doppler_share_replay_continuation(
                         and _owned_canary(replay_value, capture.payload)
                     )
                     replay_denied = _replay_denial(replay_value, replay_status)
+                if not replay_owned and not replay_denied:
+                    replay_denied = _html_expired_denial(
+                        replay_status, replay_headers, replay_bytes,
+                    )
                 status = (
                     "replay_effect_observed" if replay_owned
                     else "replay_denied_observed" if replay_denied
