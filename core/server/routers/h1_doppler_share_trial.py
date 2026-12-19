@@ -115,6 +115,23 @@ _CREATE_FINGERPRINT_V3 = request_fingerprint({
     "reviewed_trial_ref": _PROFILE_REF_V3,
     "target_origin": ORIGIN,
 })
+_PROFILE_REF_V4 = stable_hash("h1_doppler_share_trial", {
+    "schema_version": 4,
+    "target_origin": ORIGIN,
+    "reviewed_form_ref": discovery._FORM_REF,
+    "create": "one fresh synthetic encrypted share, one view, one day",
+    "prior_completed_create_ref": _PROFILE_REF_V3,
+    "prior_completed_create_fingerprint": _CREATE_FINGERPRINT_V3,
+    "prior_create_wait_seconds": 0,
+    "receive_page": False,
+})
+_CREATE_WORKFLOW_V4 = f"h1_doppler_share_trial_v4:create:{_PROFILE_REF_V4}"
+_CREATE_FINGERPRINT_V4 = request_fingerprint({
+    "schema_version": 1,
+    "kind": "h1_doppler_share_trial_create",
+    "reviewed_trial_ref": _PROFILE_REF_V4,
+    "target_origin": ORIGIN,
+})
 _HOME_PREFLIGHT_FINGERPRINT = request_fingerprint({
     "schema_version": 1,
     "kind": "h1_doppler_share_trial_homepage_preflight",
@@ -341,6 +358,39 @@ def _prior_v2_create_confirmed(receipts: BehavioralReceiptStore) -> None:
         raise DopplerTrialDenied("doppler_trial_prior_v2_clock_invalid")
 
 
+def _prior_v3_create_confirmed(receipts: BehavioralReceiptStore) -> None:
+    """Require the exact completed v3 one-share receipt before a v4 mutation."""
+
+    prior = receipts.load(_CREATE_FINGERPRINT_V3)
+    if (
+        prior is None or prior.state != "completed"
+        or prior.receipt_id != f"behavioral-{_CREATE_FINGERPRINT_V3}"
+        or not isinstance(prior.outcome, Mapping)
+        or prior.outcome.get("kind") != "h1_doppler_share_trial_create"
+        or prior.outcome.get("reviewed_trial_ref") != _PROFILE_REF_V3
+        or prior.outcome.get("reviewed_form_ref") != discovery._FORM_REF
+        or prior.outcome.get("target_ref") != _TARGET_REF
+        or prior.outcome.get("status") != "created_link_observed"
+        or prior.outcome.get("application_request_count") != 2
+        or prior.outcome.get("mutation_request_count") != 1
+        or prior.outcome.get("one_view_requested") is not True
+        or prior.outcome.get("one_day_requested") is not True
+        or prior.outcome.get("expiry_verified") is not False
+        or prior.outcome.get("cleanup_verified") is not False
+        or prior.outcome.get("orphaned_owned_state_possible") is not True
+        or prior.outcome.get("finding_authority") is not False
+        or prior.outcome.get("promotion_authority") is not False
+    ):
+        raise DopplerTrialDenied("doppler_trial_prior_v3_create_unavailable")
+    now = _now()
+    if (
+        type(prior.updated_at) is not float or not math.isfinite(prior.updated_at)
+        or type(now) is not float or not math.isfinite(now)
+        or prior.updated_at > now + 60
+    ):
+        raise DopplerTrialDenied("doppler_trial_prior_v3_clock_invalid")
+
+
 def _receive_terminal(
     state: _ReceiveState, capture_ref: str, review_ref: str,
 ) -> dict[str, Any]:
@@ -402,6 +452,30 @@ async def doppler_share_trial_profile_v3(
         "homepage_preflight_one_shot": True,
         "homepage_preflight_private_response_slots": 1,
         "prior_completed_create_ref": _PROFILE_REF,
+        "prior_create_wait_seconds": 0,
+        "maximum_create_stage_requests": 2,
+        "maximum_create_stage_mutations": 1,
+        "required_private_response_slots": 5,
+        "one_view_requested": True,
+        "one_day_requested": True,
+        "prior_share_cleanup_verified": False,
+        "ambiguous_response_recovery_implemented": False,
+        "finding_authority": False,
+        "promotion_authority": False,
+    }
+
+
+@router.get("/h1-doppler-share-trial/profile-v4")
+async def doppler_share_trial_profile_v4(
+    _: bool = Depends(verify_sensitive_token),
+) -> dict[str, Any]:
+    return {
+        "schema_version": 4,
+        "target_origin": ORIGIN,
+        "reviewed_trial_ref": _PROFILE_REF_V4,
+        "reviewed_form_ref": discovery._FORM_REF,
+        "create_workflow": _CREATE_WORKFLOW_V4,
+        "prior_completed_create_ref": _PROFILE_REF_V3,
         "prior_create_wait_seconds": 0,
         "maximum_create_stage_requests": 2,
         "maximum_create_stage_mutations": 1,
@@ -573,6 +647,19 @@ async def create_doppler_share_trial_v3(
     )
 
 
+@router.post("/h1-doppler-share-trial/create-v4")
+async def create_doppler_share_trial_v4(
+    req: TrialCreateRequest,
+    _: bool = Depends(verify_sensitive_token),
+) -> dict[str, Any]:
+    if req.reviewed_trial_ref != _PROFILE_REF_V4:
+        raise HTTPException(status_code=409, detail="doppler_trial_profile_changed")
+    return await _create_trial(
+        req, profile_ref=_PROFILE_REF_V4, workflow=_CREATE_WORKFLOW_V4,
+        fingerprint=_CREATE_FINGERPRINT_V4, prior_gate=_prior_v3_create_confirmed,
+    )
+
+
 async def _create_trial(
     req: TrialCreateRequest, *, profile_ref: str, workflow: str,
     fingerprint: str, prior_gate: Callable[[BehavioralReceiptStore], None],
@@ -626,6 +713,8 @@ async def _create_trial(
                 if preflight_get_dispatched:
                     # Separate routes have separate in-process pacers.
                     await _pace_after_create(preflight.updated_at)
+        elif profile_ref == _PROFILE_REF_V4:
+            response_store.preflight_capacity(5)
         else:
             response_store.preflight()
         snapshot = await asyncio.to_thread(
