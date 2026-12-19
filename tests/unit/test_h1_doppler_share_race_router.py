@@ -18,6 +18,7 @@ from core.server.routers import h1_doppler_share_discovery as discovery
 from core.server.routers import h1_doppler_share_effect as effect
 from core.server.routers import h1_doppler_share_trial as trial
 from tests.unit import test_h1_doppler_share_effect_router as fixtures
+from tests.unit import test_h1_doppler_share_html_denial as denial_pages
 
 
 class _PairedTarget:
@@ -58,6 +59,11 @@ class _PairedTarget:
         if self.post_arrivals == 2:
             self.both_posts_ready.set()
         await asyncio.wait_for(self.both_posts_ready.wait(), timeout=2.0)
+        if body["_csrf"] == fixtures._PAGE_B_CSRF and self.mode == "html-not-found":
+            return httpx.Response(
+                400, content=denial_pages._NOT_FOUND_PAGE,
+                headers={"content-type": "text/html; charset=utf-8"},
+            )
         if body["_csrf"] == fixtures._PAGE_B_CSRF and self.mode != "double":
             return httpx.Response(403, json={
                 "csrf": "synthetic-denial-csrf",
@@ -173,6 +179,7 @@ def test_race_profile_is_mounted_and_nonauthoritative():
 @pytest.mark.parametrize("mode,expected,owned,denied", [
     ("double", "concurrent_double_read_candidate_cleanup_unverified", [True, True], [False, False]),
     ("denied", "paired_read_denied_observed", [True, False], [False, True]),
+    ("html-not-found", "paired_read_denied_observed", [True, False], [False, True]),
 ])
 def test_paired_effect_settles_two_posts_and_spends_receipt(
     monkeypatch, tmp_path, mode, expected, owned, denied,

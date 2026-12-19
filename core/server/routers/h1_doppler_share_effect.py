@@ -416,7 +416,7 @@ class _ExpiredPage(HTMLParser):
 def _html_expired_denial(
     status: int, headers: Mapping[str, str], body: bytes,
 ) -> bool:
-    """Recognize only the observed target error page, not its internal cause."""
+    """Recognize observed target denial pages, not their internal cause."""
 
     if (
         status != 400
@@ -439,7 +439,10 @@ def _html_expired_denial(
         and page.body_attrs == [{"class": "page_not_found"}]
         and page.form_count == 0
         and page.titles == ["Share Something | Doppler Share"]
-        and page.messages == ["This link does not exist or has expired."]
+        and page.messages in (
+            ["This link does not exist or has expired."],
+            ["Share secret not found."],
+        )
         and not any(
             re.search(r"csrf|session|captcha|challenge|rate limit", item, re.IGNORECASE)
             for item in page.visible

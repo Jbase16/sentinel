@@ -22,12 +22,13 @@ from core.server.routers import h1_doppler_share_trial as trial
 from scripts.verify_h1_doppler_share_race import (
     ShareRaceVerificationDenied,
     main,
+    verify_aborted_race,
     verify_race,
 )
 from tests.unit import test_verify_h1_doppler_share_two_session as fixture
 
 
-def _seed(tmp_path, *, mode: str):
+def _seed(tmp_path, *, mode: str, abort: bool = False):
     receipts = BehavioralReceiptStore(tmp_path / "behavioral_receipts")
     private = DopplerPrivateShareStore(tmp_path / "h1_doppler_private_shares")
     responses = DopplerPrivateResponseStore(tmp_path / "h1_doppler_private_responses")
@@ -85,15 +86,28 @@ def _seed(tmp_path, *, mode: str):
         "success": False, "csrf": "owned-denial-csrf",
         "messages": ["This share has expired"],
     }).encode()
+    html_denied = (
+        '<!doctype html><html><head><title>Share Something | Doppler Share'
+        '</title></head><body class="page_not_found">'
+        '<main class="main-content-container"><div class="error-container">'
+        '<h1 class="error">Share secret not found.</h1>'
+        '</div></main></body></html>'
+    ).encode()
     owned = fixture._owned_response()
     post_a = denied if mode == "denied_a" else owned
-    post_b = denied if mode == "denied_b" else owned
+    post_b = (
+        html_denied if mode == "html_denied_b"
+        else denied if mode == "denied_b" else owned
+    )
     saved = {}
     for stage, status, body, media in (
         ("page_a", 200, fixture._page(fixture._CSRF_A), "text/html; charset=utf-8"),
         ("page_b", 200, fixture._page(fixture._CSRF_B), "text/html; charset=utf-8"),
         ("post_a", 403 if mode == "denied_a" else 200, post_a, "application/json"),
-        ("post_b", 403 if mode == "denied_b" else 200, post_b, "application/json"),
+        (
+            "post_b", 400 if mode == "html_denied_b" else 403 if mode == "denied_b" else 200,
+            post_b, "text/html; charset=utf-8" if mode == "html_denied_b" else "application/json",
+        ),
     ):
         saved[stage] = responses.save_response(
             receipt_id=reservation.receipt.receipt_id,
@@ -106,9 +120,7 @@ def _seed(tmp_path, *, mode: str):
         "concurrent_double_read_candidate_cleanup_unverified" if mode == "double"
         else "paired_read_denied_observed"
     )
-    receipts.complete(
-        fingerprint, reservation_token=reservation.reservation_token,
-        outcome={
+    outcome = {
             "kind": "h1_doppler_share_race_effect",
             "schema_version": 1,
             "status": status,
@@ -124,16 +136,44 @@ def _seed(tmp_path, *, mode: str):
                for stage, response in saved.items()},
             "application_request_count": 4,
             "post_a_owned_canary_verified": mode != "denied_a",
-            "post_b_owned_canary_verified": mode != "denied_b",
+            "post_b_owned_canary_verified": mode not in {"denied_b", "html_denied_b"},
             "post_a_denial_observed": mode == "denied_a",
-            "post_b_denial_observed": mode == "denied_b",
+            "post_b_denial_observed": mode in {"denied_b", "html_denied_b"},
             "server_overlap_verified": False,
             "cleanup_verified": False,
             "orphaned_owned_state_possible": True,
             "finding_authority": False,
             "promotion_authority": False,
-        },
-    )
+    }
+    if abort:
+        receipts.abort(
+            fingerprint,
+            reservation_token=reservation.reservation_token,
+            reason="h1_doppler_share_race_effect_incomplete",
+            terminal_evidence={
+                "kind": "h1_doppler_share_race_effect_terminal",
+                "schema_version": 1,
+                "target_ref": trial._TARGET_REF,
+                "reviewed_effect_ref": effect._RACE_REF,
+                "source_capture_ref": capture.capture_ref,
+                "source_create_ref": trial._PROFILE_REF_V4,
+                "h1_review_ref": fixture._REVIEW,
+                "get_a_dispatched": True,
+                "get_b_dispatched": True,
+                "post_a_dispatched": True,
+                "post_b_dispatched": True,
+                **{f"private_{stage}_ref": response.diagnostic_ref
+                   for stage, response in saved.items()},
+                "orphaned_owned_state_possible": True,
+                "finding_authority": False,
+                "promotion_authority": False,
+            },
+        )
+    else:
+        receipts.complete(
+            fingerprint, reservation_token=reservation.reservation_token,
+            outcome=outcome,
+        )
     return capture.capture_ref, reservation.receipt.receipt_id, responses, saved
 
 
@@ -249,6 +289,59 @@ def test_verifier_refuses_unavailable_or_invalid_private_response(tmp_path, fail
         verify_race(tmp_path, capture_ref)
 
 
+def test_aborted_receipt_recovers_only_redacted_denial_without_writes(tmp_path):
+    capture_ref, receipt_id, _, _ = _seed(
+        tmp_path, mode="html_denied_b", abort=True,
+    )
+    before = {str(path): path.read_bytes() for path in tmp_path.rglob("*.json")}
+    result = verify_aborted_race(tmp_path, capture_ref)
+    after = {str(path): path.read_bytes() for path in tmp_path.rglob("*.json")}
+    assert before == after
+    assert result["kind"] == "aborted_receipt_recovered_classification"
+    assert result["receipt_state"] == "aborted"
+    assert result["effect_receipt_id"] == receipt_id
+    assert result["status"] == "paired_read_denied_observed"
+    assert result["post_a_owned_canary_verified"] is True
+    assert result["post_b_denial_observed"] is True
+    for name in (
+        "server_overlap_verified", "wire_session_binding_independently_verified",
+        "request_order_independently_verified", "cleanup_verified",
+        "finding_authority", "promotion_authority",
+    ):
+        assert result[name] is False
+    assert fixture._LINK not in json.dumps(result)
+    assert fixture._PAYLOAD.canary not in json.dumps(result)
+    with pytest.raises(ShareRaceVerificationDenied):
+        verify_race(tmp_path, capture_ref)
+
+
+def test_aborted_recovery_requires_aborted_receipt_with_full_terminal(tmp_path):
+    capture_ref, _, _, _ = _seed(tmp_path, mode="denied_b")
+    with pytest.raises(ShareRaceVerificationDenied):
+        verify_aborted_race(tmp_path, capture_ref)
+
+    other = tmp_path / "aborted"
+    capture_ref, receipt_id, _, _ = _seed(other, mode="html_denied_b", abort=True)
+    path = other / "behavioral_receipts" / f"{receipt_id}.json"
+    record = json.loads(path.read_text())
+    record["terminal_evidence"]["private_post_b_ref"] = None
+    path.write_text(json.dumps(record))
+    with pytest.raises(ShareRaceVerificationDenied):
+        verify_aborted_race(other, capture_ref)
+
+
+def test_aborted_recovery_derives_double_success_without_promoting_receipt(tmp_path):
+    capture_ref, _, _, _ = _seed(tmp_path, mode="double", abort=True)
+    result = verify_aborted_race(tmp_path, capture_ref)
+    assert result["status"] == "concurrent_double_read_candidate_cleanup_unverified"
+    assert result["receipt_state"] == "aborted"
+    assert result["post_a_owned_canary_verified"] is True
+    assert result["post_b_owned_canary_verified"] is True
+    assert result["server_overlap_verified"] is False
+    assert result["finding_authority"] is False
+    assert result["promotion_authority"] is False
+
+
 def test_cli_is_redacted_and_missing_root_refuses(tmp_path, monkeypatch, capsys):
     capture_ref, _, _, _ = _seed(tmp_path, mode="double")
     monkeypatch.setenv("SENTINEL_DATA_DIR", str(tmp_path))
@@ -262,3 +355,17 @@ def test_cli_is_redacted_and_missing_root_refuses(tmp_path, monkeypatch, capsys)
     assert json.loads(capsys.readouterr().out) == {
         "verified": False, "reason": "evidence_unverified",
     }
+
+
+def test_cli_aborted_mode_keeps_abort_state_visible(tmp_path, monkeypatch, capsys):
+    capture_ref, _, _, _ = _seed(tmp_path, mode="html_denied_b", abort=True)
+    monkeypatch.setenv("SENTINEL_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        sys, "argv", ["verify", "--capture-ref", capture_ref, "--aborted"],
+    )
+    assert main() == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["verified"] is True
+    assert result["kind"] == "aborted_receipt_recovered_classification"
+    assert result["receipt_state"] == "aborted"
+    assert fixture._LINK not in json.dumps(result)

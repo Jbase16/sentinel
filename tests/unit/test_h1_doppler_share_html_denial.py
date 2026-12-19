@@ -15,10 +15,14 @@ _EXPIRED_PAGE = (
     "<h1 class=\"error\">This link does not exist or has expired.</h1>"
     "</div></main></body></html>"
 ).encode()
+_NOT_FOUND_PAGE = _EXPIRED_PAGE.replace(
+    b"This link does not exist or has expired.", b"Share secret not found.",
+)
 
 
 def test_exact_observed_expired_or_not_found_page_is_a_response_denial():
     assert _html_expired_denial(400, _HEADERS, _EXPIRED_PAGE)
+    assert _html_expired_denial(400, _HEADERS, _NOT_FOUND_PAGE)
     assert _html_expired_denial(
         400, {"content-type": "text/html"}, _EXPIRED_PAGE,
     )
@@ -28,11 +32,13 @@ def test_exact_observed_expired_or_not_found_page_is_a_response_denial():
     ("status", "headers", "body"),
     [
         (403, _HEADERS, _EXPIRED_PAGE),
+        (403, _HEADERS, _NOT_FOUND_PAGE),
         (400, {"content-type": "application/json"}, _EXPIRED_PAGE),
         (400, _HEADERS, _EXPIRED_PAGE + b" " * (16 * 1024)),
         (400, _HEADERS, _EXPIRED_PAGE + b"\xff"),
         (400, _HEADERS, _EXPIRED_PAGE.replace(b"Share Something", b"Bad Request")),
         (400, _HEADERS, _EXPIRED_PAGE.replace(b"has expired", b"is invalid")),
+        (400, _HEADERS, _NOT_FOUND_PAGE.replace(b"not found", b"unavailable")),
         (
             400, _HEADERS,
             _EXPIRED_PAGE.replace(

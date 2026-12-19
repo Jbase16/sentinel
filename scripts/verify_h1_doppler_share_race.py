@@ -59,8 +59,10 @@ def _post_effect(response: Any, payload: Any) -> tuple[bool, bool]:
     return owned, denied
 
 
-def _verify_race(data_dir: Path, capture_ref: str) -> dict[str, Any]:
-    """Return only content-free references and hashes on a complete match."""
+def _verify_race(
+    data_dir: Path, capture_ref: str, *, aborted: bool,
+) -> dict[str, Any]:
+    """Re-derive retained content under one exact receipt-state contract."""
 
     _require(data_dir.is_absolute() and data_dir.is_dir())
     receipts = BehavioralReceiptStore(data_dir / "behavioral_receipts")
@@ -102,19 +104,37 @@ def _verify_race(data_dir: Path, capture_ref: str) -> dict[str, Any]:
     )
 
     observed = receipts.load(effect._race_fingerprint(capture_ref))
-    _require(observed is not None and observed.state == "completed")
-    outcome = observed.outcome
-    _require(isinstance(outcome, Mapping))
+    _require(observed is not None)
+    if aborted:
+        _require(
+            observed.state == "aborted"
+            and observed.abort_reason == "h1_doppler_share_race_effect_incomplete"
+            and observed.outcome is None
+            and isinstance(observed.terminal_evidence, Mapping)
+        )
+        outcome = observed.terminal_evidence
+        _require(
+            outcome.get("kind") == "h1_doppler_share_race_effect_terminal"
+            and all(outcome.get(f"{stage}_dispatched") is True for stage in (
+                "get_a", "get_b", "post_a", "post_b",
+            ))
+            and outcome.get("orphaned_owned_state_possible") is True
+        )
+    else:
+        _require(observed.state == "completed" and isinstance(observed.outcome, Mapping))
+        outcome = observed.outcome
+        _require(
+            outcome.get("kind") == "h1_doppler_share_race_effect"
+            and outcome.get("application_request_count") == 4
+            and outcome.get("server_overlap_verified") is False
+            and outcome.get("cleanup_verified") is False
+        )
     _require(
-        outcome.get("kind") == "h1_doppler_share_race_effect"
-        and outcome.get("reviewed_effect_ref") == effect._RACE_REF
+        outcome.get("reviewed_effect_ref") == effect._RACE_REF
         and outcome.get("target_ref") == trial._TARGET_REF
         and outcome.get("source_capture_ref") == capture_ref
         and outcome.get("source_create_ref") == trial._PROFILE_REF_V4
         and outcome.get("h1_review_ref") == capture.h1_review_ref
-        and outcome.get("application_request_count") == 4
-        and outcome.get("server_overlap_verified") is False
-        and outcome.get("cleanup_verified") is False
         and outcome.get("finding_authority") is False
         and outcome.get("promotion_authority") is False
         and observed.context.target_ref == target_context
@@ -162,7 +182,8 @@ def _verify_race(data_dir: Path, capture_ref: str) -> dict[str, Any]:
         page_refs.append(page_ref)
     _require(
         csrf_values[0] != csrf_values[1]
-        and page_refs[0] == page_refs[1] == outcome.get("page_contract_ref")
+        and page_refs[0] == page_refs[1]
+        and (aborted or page_refs[0] == outcome.get("page_contract_ref"))
     )
 
     owned_a, denied_a = _post_effect(responses["post_a"], capture.payload)
@@ -173,17 +194,25 @@ def _verify_race(data_dir: Path, capture_ref: str) -> dict[str, Any]:
         status = "paired_read_denied_observed"
     else:
         raise ShareRaceVerificationDenied("share_race_evidence_unverified")
-    _require(
-        outcome.get("status") == status
-        and outcome.get("post_a_owned_canary_verified") is owned_a
-        and outcome.get("post_b_owned_canary_verified") is owned_b
-        and outcome.get("post_a_denial_observed") is denied_a
-        and outcome.get("post_b_denial_observed") is denied_b
-    )
+    if not aborted:
+        _require(
+            outcome.get("status") == status
+            and outcome.get("post_a_owned_canary_verified") is owned_a
+            and outcome.get("post_b_owned_canary_verified") is owned_b
+            and outcome.get("post_a_denial_observed") is denied_a
+            and outcome.get("post_b_denial_observed") is denied_b
+        )
     return {
         "schema_version": 1,
-        "kind": "h1_doppler_share_race_offline_verification",
-        "verification_scope": "retained_content_and_receipt_bindings",
+        "kind": (
+            "aborted_receipt_recovered_classification" if aborted
+            else "h1_doppler_share_race_offline_verification"
+        ),
+        "verification_scope": (
+            "retained_content_and_abort_terminal_bindings" if aborted
+            else "retained_content_and_receipt_bindings"
+        ),
+        "receipt_state": observed.state,
         "status": status,
         "source_create_receipt_id": created.receipt_id,
         "effect_receipt_id": observed.receipt_id,
@@ -210,7 +239,16 @@ def verify_race(data_dir: Path, capture_ref: str) -> dict[str, Any]:
     """Normalize corrupt or unavailable private records to a denied proof."""
 
     try:
-        return _verify_race(data_dir, capture_ref)
+        return _verify_race(data_dir, capture_ref, aborted=False)
+    except (DopplerPrivateStoreError, ReceiptStoreError) as exc:
+        raise ShareRaceVerificationDenied("share_race_evidence_unverified") from exc
+
+
+def verify_aborted_race(data_dir: Path, capture_ref: str) -> dict[str, Any]:
+    """Classify complete retained responses without completing an aborted receipt."""
+
+    try:
+        return _verify_race(data_dir, capture_ref, aborted=True)
     except (DopplerPrivateStoreError, ReceiptStoreError) as exc:
         raise ShareRaceVerificationDenied("share_race_evidence_unverified") from exc
 
@@ -218,13 +256,15 @@ def verify_race(data_dir: Path, capture_ref: str) -> dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--capture-ref", required=True)
+    parser.add_argument("--aborted", action="store_true")
     args = parser.parse_args()
     data_dir = os.environ.get("SENTINEL_DATA_DIR")
     if not data_dir:
         print(json.dumps({"verified": False, "reason": "evidence_unavailable"}))
         return 1
     try:
-        result = verify_race(Path(data_dir), args.capture_ref)
+        verify = verify_aborted_race if args.aborted else verify_race
+        result = verify(Path(data_dir), args.capture_ref)
     except Exception:
         print(json.dumps({"verified": False, "reason": "evidence_unverified"}))
         return 1
