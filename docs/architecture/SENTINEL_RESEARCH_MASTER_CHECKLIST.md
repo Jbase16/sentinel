@@ -97,11 +97,14 @@ certify the effect.
 - [ ] Run the bounded experiment on one fresh authorized program with current
       scope and conduct rules. A no-finding result is valid product-path proof,
       not vulnerability-discovery proof.
-- [ ] Invoke the accountless Share create-and-paired-read experiment from a
+- [x] Invoke the accountless Share create-and-paired-read experiment from a
       real URL scan attempt. Bind each one-use receipt to the server-created
       scan session, signed envelope, current H1 review, exact Share origin, and
       per-attempt proof budget. Expose denial and abort as no-finding results;
       require independent effect and cleanup proof before any promotion.
+      The [current-build live URL-scan record](H1_DOPPLER_SHARE_URL_SCAN_2026-12-19.md)
+      covers one admitted denial with no finding; it does not establish an
+      independent target cleanup or a successful bypass.
 
 ### Next experiments, admitted only after the first bet is measured
 
@@ -488,10 +491,13 @@ recognize, so its durable receipt aborted. On `2467695`, the corrected parser
 and read-only verifier classified the retained private responses as one owned
 read plus one denial without changing that receipt or sending more target
 traffic. No bypass, finding, report, or independent cleanup was proved.
-The Share routes remain dedicated one-use Foundry calls; the general URL scan
-does not dispatch them. Their next production step is a repeatable,
-per-scan-attempt Share experiment with server-bound receipt identity and an
-explicit URL-scan caller under current H1 admission and proof budgets.
+The [current-build Share URL scan](H1_DOPPLER_SHARE_URL_SCAN_2026-12-19.md)
+then entered the accountless creation and paired-read experiment from
+`/v1/scans/start` on `54bb7e9`, with scan-bound receipts, current H1 review,
+exact-origin scope, and six budgeted application requests. One paired read
+returned the owned canary and the other a target denial. The scan completed
+`completed_no_finding` with zero findings and report items. Independent target
+cleanup, target-server overlap, and wire-session binding remain unproved.
 
 The [Doppler dashboard account pilot](H1_DOPPLER_ACCOUNT_PILOT_2026-12-04.md)
 used three counted HackerOne-alias signup submissions, independently verified
