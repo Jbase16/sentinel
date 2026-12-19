@@ -97,6 +97,11 @@ certify the effect.
 - [ ] Run the bounded experiment on one fresh authorized program with current
       scope and conduct rules. A no-finding result is valid product-path proof,
       not vulnerability-discovery proof.
+- [ ] Invoke the accountless Share create-and-paired-read experiment from a
+      real URL scan attempt. Bind each one-use receipt to the server-created
+      scan session, signed envelope, current H1 review, exact Share origin, and
+      per-attempt proof budget. Expose denial and abort as no-finding results;
+      require independent effect and cleanup proof before any promotion.
 
 ### Next experiments, admitted only after the first bet is measured
 
@@ -470,6 +475,23 @@ was identified and its existing system log secured and redacted. Follow-on
 commit `1ec3e6d` suppresses third-party transport logs and secures active and
 rotated system logs; related tests, the security gate, and a no-target backend
 smoke passed. The VAL and live-effect evidence remain bound to `e92902c`.
+
+The [December 19 paired first-read VAL acceptance](VAL_S26_PAIRED_FIRST_READ_HTTP_2026-12-19.md)
+observed both lab twins receive an overlapping pair: the secure twin allowed
+one owned read and denied the other, while the vulnerable twin returned the
+owned canary twice. That controlled result does not establish target server
+overlap on Doppler. The [separate Doppler paired live trial](H1_DOPPLER_SHARE_PAIRED_LIVE_2026-12-19.md)
+created one synthetic one-view Share and dispatched two independent receive
+GETs and paired POSTs on `118041c`. One POST returned the owned canary; the
+other returned a target denial that the route's then-current parser did not
+recognize, so its durable receipt aborted. On `2467695`, the corrected parser
+and read-only verifier classified the retained private responses as one owned
+read plus one denial without changing that receipt or sending more target
+traffic. No bypass, finding, report, or independent cleanup was proved.
+The Share routes remain dedicated one-use Foundry calls; the general URL scan
+does not dispatch them. Their next production step is a repeatable,
+per-scan-attempt Share experiment with server-bound receipt identity and an
+explicit URL-scan caller under current H1 admission and proof budgets.
 
 The [Doppler dashboard account pilot](H1_DOPPLER_ACCOUNT_PILOT_2026-12-04.md)
 used three counted HackerOne-alias signup submissions, independently verified
