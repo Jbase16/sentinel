@@ -4281,6 +4281,8 @@ def redacted_terminal_evidence(
         return redacted_h1_doppler_share_effect_terminal_evidence(value)
     if value.get("kind") == "h1_doppler_share_two_session_effect_terminal":
         return redacted_h1_doppler_share_two_session_effect_terminal_evidence(value)
+    if value.get("kind") == "h1_doppler_share_race_effect_terminal":
+        return redacted_h1_doppler_share_race_effect_terminal_evidence(value)
     if value.get("kind") == "h1_doppler_share_replay_continuation_terminal":
         return redacted_h1_doppler_share_replay_continuation_terminal_evidence(value)
     return redacted_graph_bound_prerequisite_denial_evidence(value)
@@ -5790,6 +5792,127 @@ def redacted_h1_doppler_share_two_session_effect_terminal_evidence(
     return dict(value)
 
 
+def redacted_h1_doppler_share_race_effect_outcome(
+    value: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Keep only a bounded paired-read result, without asserting server overlap."""
+
+    fields = {
+        "kind", "schema_version", "status", "target_ref", "reviewed_effect_ref",
+        "source_capture_ref", "source_create_ref", "h1_review_ref",
+        "page_contract_ref", "private_page_a_ref", "private_page_b_ref",
+        "private_post_a_ref", "private_post_b_ref", "application_request_count",
+        "post_a_owned_canary_verified", "post_b_owned_canary_verified",
+        "post_a_denial_observed", "post_b_denial_observed",
+        "server_overlap_verified", "cleanup_verified", "orphaned_owned_state_possible",
+        "finding_authority", "promotion_authority",
+    }
+    refs = {
+        "target_ref": "h1_doppler_share_target",
+        "reviewed_effect_ref": "h1_doppler_share_race_effect",
+        "source_capture_ref": "h1_doppler_share_capture",
+        "source_create_ref": "h1_doppler_share_trial",
+        "h1_review_ref": "h1_active_review_sha256",
+        "page_contract_ref": "h1_doppler_receive_page",
+        "private_page_a_ref": "h1_doppler_share_diagnostic",
+        "private_page_b_ref": "h1_doppler_share_diagnostic",
+        "private_post_a_ref": "h1_doppler_share_diagnostic",
+        "private_post_b_ref": "h1_doppler_share_diagnostic",
+    }
+    if (
+        not isinstance(value, Mapping) or set(value) != fields
+        or value["kind"] != "h1_doppler_share_race_effect"
+        or type(value["schema_version"]) is not int or value["schema_version"] != 1
+        or type(value["status"]) is not str or value["status"] not in {
+            "concurrent_double_read_candidate_cleanup_unverified",
+            "paired_read_denied_observed",
+        }
+        or any(not _h1_share_trial_ref(value[key], prefix) for key, prefix in refs.items())
+        or len({
+            value[key] for key in (
+                "private_page_a_ref", "private_page_b_ref",
+                "private_post_a_ref", "private_post_b_ref",
+            )
+        }) != 4
+        or type(value["application_request_count"]) is not int
+        or value["application_request_count"] != 4
+        or any(type(value[key]) is not bool for key in (
+            "post_a_owned_canary_verified", "post_b_owned_canary_verified",
+            "post_a_denial_observed", "post_b_denial_observed",
+        ))
+        or value["server_overlap_verified"] is not False
+        or value["cleanup_verified"] is not False
+        or value["orphaned_owned_state_possible"] is not True
+        or value["finding_authority"] is not False
+        or value["promotion_authority"] is not False
+    ):
+        raise ReceiptStoreError("Doppler Share race effect outcome is invalid")
+    owned = (
+        value["post_a_owned_canary_verified"], value["post_b_owned_canary_verified"],
+    )
+    denied = (value["post_a_denial_observed"], value["post_b_denial_observed"])
+    if value["status"] == "concurrent_double_read_candidate_cleanup_unverified":
+        valid = owned == (True, True) and denied == (False, False)
+    else:
+        valid = owned in {(True, False), (False, True)} and denied == tuple(
+            not flag for flag in owned
+        )
+    if not valid:
+        raise ReceiptStoreError("Doppler Share race effect flags are invalid")
+    return dict(value)
+
+
+def redacted_h1_doppler_share_race_effect_terminal_evidence(
+    value: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Preserve bounded partial dispatch without imposing POST completion order."""
+
+    fields = {
+        "kind", "schema_version", "target_ref", "reviewed_effect_ref",
+        "source_capture_ref", "source_create_ref", "h1_review_ref",
+        "get_a_dispatched", "get_b_dispatched", "post_a_dispatched",
+        "post_b_dispatched", "private_page_a_ref", "private_page_b_ref",
+        "private_post_a_ref", "private_post_b_ref",
+        "orphaned_owned_state_possible", "finding_authority", "promotion_authority",
+    }
+    refs = {
+        "target_ref": "h1_doppler_share_target",
+        "reviewed_effect_ref": "h1_doppler_share_race_effect",
+        "source_capture_ref": "h1_doppler_share_capture",
+        "source_create_ref": "h1_doppler_share_trial",
+        "h1_review_ref": "h1_active_review_sha256",
+    }
+    stages = (
+        ("get_a_dispatched", "private_page_a_ref"),
+        ("get_b_dispatched", "private_page_b_ref"),
+        ("post_a_dispatched", "private_post_a_ref"),
+        ("post_b_dispatched", "private_post_b_ref"),
+    )
+    if (
+        not isinstance(value, Mapping) or set(value) != fields
+        or value["kind"] != "h1_doppler_share_race_effect_terminal"
+        or type(value["schema_version"]) is not int or value["schema_version"] != 1
+        or any(not _h1_share_trial_ref(value[key], prefix) for key, prefix in refs.items())
+        or any(type(value[dispatched]) is not bool for dispatched, _ in stages)
+        or any(
+            value[private_ref] is not None
+            and not _h1_share_trial_ref(value[private_ref], "h1_doppler_share_diagnostic")
+            for _, private_ref in stages
+        )
+        or any(value[private_ref] is not None and not value[dispatched] for dispatched, private_ref in stages)
+        or (value["get_b_dispatched"] and value["private_page_a_ref"] is None)
+        or (
+            (value["post_a_dispatched"] or value["post_b_dispatched"])
+            and (value["private_page_a_ref"] is None or value["private_page_b_ref"] is None)
+        )
+        or value["orphaned_owned_state_possible"] is not True
+        or value["finding_authority"] is not False
+        or value["promotion_authority"] is not False
+    ):
+        raise ReceiptStoreError("Doppler Share race effect terminal is invalid")
+    return dict(value)
+
+
 def redacted_h1_doppler_share_replay_continuation_outcome(
     value: Mapping[str, Any],
 ) -> Dict[str, Any]:
@@ -6188,6 +6311,8 @@ def _redacted_outcome_without_native(
         return redacted_h1_doppler_share_effect_outcome(response)
     if response.get("kind") == "h1_doppler_share_two_session_effect":
         return redacted_h1_doppler_share_two_session_effect_outcome(response)
+    if response.get("kind") == "h1_doppler_share_race_effect":
+        return redacted_h1_doppler_share_race_effect_outcome(response)
     if response.get("kind") == "h1_doppler_share_replay_continuation":
         return redacted_h1_doppler_share_replay_continuation_outcome(response)
     if response.get("kind") == "graph_bound_prerequisite_execution":

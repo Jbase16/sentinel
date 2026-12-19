@@ -344,6 +344,7 @@ async def _bounded_request(
     budget: ProofBudget, action_class: str,
     body: bytes | None = None,
     on_dispatch: Any = None,
+    before_dispatch: Any = None,
     pacer_slot_reserved: bool = False,
     post_referer: str = HOME,
     expected_cookie_header: str | None = None,
@@ -368,6 +369,9 @@ async def _bounded_request(
             and request.headers.get("cookie") != expected_cookie_header
         ):
             raise DopplerDiscoveryDenied("doppler_request_cookie_changed")
+        if before_dispatch is not None:
+            await before_dispatch()
+            admit_egress(url, authorize)
         dispatched = True
         if on_dispatch is not None:
             on_dispatch()
