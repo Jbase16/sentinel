@@ -13,7 +13,7 @@ import json
 import re
 from dataclasses import dataclass
 from html.parser import HTMLParser
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
@@ -138,6 +138,19 @@ _RACE_REF = stable_hash("h1_doppler_share_race_effect", {
     "max_requests": 4,
 })
 _RACE_WORKFLOW = f"h1_doppler_share_race_effect_v1:{_RACE_REF}"
+_RACE_REF_SCAN = stable_hash("h1_doppler_share_race_effect", {
+    "schema_version": 2,
+    "source_trial_ref": trial._PROFILE_REF_SCAN,
+    "receive_js_sha256": "c3f18ecbe615c7e44f98e77bf2906204f60725384a1cf026e050cda53d554578",
+    "request_order": ["GET A", "GET B", "paired POST A and POST B"],
+    "independent_clients_csrf_and_cookies": True,
+    "one_pre_reserved_pair_pacing_slot": True,
+    "local_two_party_dispatch_barrier": True,
+    "server_scan_attempt_required": True,
+    "server_overlap_verified": False,
+    "max_requests": 4,
+})
+_RACE_WORKFLOW_SCAN = f"h1_doppler_share_scan_effect_v1:{_RACE_REF_SCAN}"
 
 
 class TwoSessionEffectRequest(BaseModel):
@@ -556,16 +569,29 @@ def _race_fingerprint(capture_ref: str) -> str:
     })
 
 
+def _scan_race_fingerprint(scan_id: str, capture_ref: str) -> str:
+    trial._scan_create_fingerprint(scan_id)
+    return request_fingerprint({
+        "schema_version": 1,
+        "kind": "h1_doppler_share_race_effect",
+        "reviewed_effect_ref": _RACE_REF_SCAN,
+        "scan_id": scan_id,
+        "source_capture_ref": capture_ref,
+    })
+
+
 def _race_terminal(
     state: _RaceState, req: RaceEffectRequest, review_ref: str,
+    *, effect_ref: str = _RACE_REF,
+    create_ref: str = trial._PROFILE_REF_V4,
 ) -> dict[str, Any]:
     return {
         "kind": "h1_doppler_share_race_effect_terminal",
         "schema_version": 1,
         "target_ref": _TARGET_REF,
-        "reviewed_effect_ref": _RACE_REF,
+        "reviewed_effect_ref": effect_ref,
         "source_capture_ref": req.private_capture_ref,
-        "source_create_ref": trial._PROFILE_REF_V4,
+        "source_create_ref": create_ref,
         "h1_review_ref": review_ref,
         "get_a_dispatched": state.get_a_dispatched,
         "get_b_dispatched": state.get_b_dispatched,
@@ -1522,25 +1548,89 @@ async def run_doppler_share_race_effect(
 ) -> dict[str, Any]:
     if req.reviewed_effect_ref != _RACE_REF:
         raise HTTPException(status_code=409, detail="doppler_race_profile_changed")
+    return await _run_race_effect(
+        req, effect_ref=_RACE_REF, workflow=_RACE_WORKFLOW,
+        create_ref=trial._PROFILE_REF_V4,
+        create_workflow=trial._CREATE_WORKFLOW_V4,
+        create_fingerprint=trial._CREATE_FINGERPRINT_V4,
+    )
+
+
+async def _run_scan_race_effect(
+    *, scan_id: str, envelope_id: str, private_capture_ref: str,
+    expected_review_digest: str,
+    scan_scope_filter: Callable[[str], bool],
+    client_headers: Mapping[str, str],
+    private_store: DopplerPrivateShareStore,
+    response_store: DopplerPrivateResponseStore,
+) -> dict[str, Any]:
+    """Spend one paired effect for the exact internally admitted scan."""
+
+    req = RaceEffectRequest(
+        envelope_id=envelope_id, reviewed_effect_ref=_RACE_REF_SCAN,
+        private_capture_ref=private_capture_ref,
+    )
+    return await _run_race_effect(
+        req, effect_ref=_RACE_REF_SCAN, workflow=_RACE_WORKFLOW_SCAN,
+        create_ref=trial._PROFILE_REF_SCAN,
+        create_workflow=trial._CREATE_WORKFLOW_SCAN,
+        create_fingerprint=trial._scan_create_fingerprint(scan_id),
+        scan_id=scan_id, expected_review_digest=expected_review_digest,
+        scan_scope_filter=scan_scope_filter, client_headers=client_headers,
+        private_store_override=private_store,
+        response_store_override=response_store,
+    )
+
+
+async def _run_race_effect(
+    req: RaceEffectRequest, *, effect_ref: str, workflow: str,
+    create_ref: str, create_workflow: str, create_fingerprint: str,
+    scan_id: str | None = None, expected_review_digest: str | None = None,
+    scan_scope_filter: Callable[[str], bool] | None = None,
+    client_headers: Mapping[str, str] | None = None,
+    private_store_override: DopplerPrivateShareStore | None = None,
+    response_store_override: DopplerPrivateResponseStore | None = None,
+) -> dict[str, Any]:
     try:
+        if req.reviewed_effect_ref != effect_ref:
+            raise DopplerEffectDenied("doppler_race_profile_changed")
+        if effect_ref == _RACE_REF_SCAN:
+            if (
+                scan_id is None or workflow != _RACE_WORKFLOW_SCAN
+                or create_ref != trial._PROFILE_REF_SCAN
+                or create_workflow != trial._CREATE_WORKFLOW_SCAN
+                or create_fingerprint != trial._scan_create_fingerprint(scan_id)
+                or type(expected_review_digest) is not str
+                or scan_scope_filter is None or client_headers is None
+                or private_store_override is None or response_store_override is None
+            ):
+                raise DopplerEffectDenied("doppler_scan_race_contract_invalid")
+        elif (
+            effect_ref != _RACE_REF or scan_id is not None
+            or expected_review_digest is not None
+            or scan_scope_filter is not None or client_headers is not None
+        ):
+            raise DopplerEffectDenied("doppler_race_contract_invalid")
         h1_client = HackerOneClient()
         envelope = trial._envelope(
-            req.envelope_id, _RACE_WORKFLOW,
+            req.envelope_id, workflow,
             h1_client.credential_username(),
         )
         receipts = BehavioralReceiptStore()
         receipts.preflight()
-        created = receipts.load(trial._CREATE_FINGERPRINT_V4)
+        created = receipts.load(create_fingerprint)
         if (
             created is None or created.state != "completed"
             or not isinstance(created.outcome, Mapping)
             or created.outcome.get("kind") != "h1_doppler_share_trial_create"
-            or created.outcome.get("reviewed_trial_ref") != trial._PROFILE_REF_V4
+            or created.outcome.get("reviewed_trial_ref") != create_ref
             or created.outcome.get("private_capture_ref") != req.private_capture_ref
         ):
             raise DopplerEffectDenied("doppler_race_source_proof_unavailable")
-        capture = DopplerPrivateShareStore().load(req.private_capture_ref)
-        response_store = DopplerPrivateResponseStore()
+        capture = (
+            private_store_override or DopplerPrivateShareStore()
+        ).load(req.private_capture_ref)
+        response_store = response_store_override or DopplerPrivateResponseStore()
         response_store.preflight_capacity(4)
         if (
             capture.receipt_id != created.receipt_id
@@ -1558,15 +1648,19 @@ async def run_doppler_share_race_effect(
             or create_envelope.target_handle != "doppler"
             or create_envelope.authorized_origins != [ORIGIN]
             or create_envelope.researcher_identity != envelope.researcher_identity
-            or not create_envelope.permits_workflow(trial._CREATE_WORKFLOW_V4)
+            or not create_envelope.permits_workflow(create_workflow)
         ):
             raise DopplerEffectDenied("doppler_race_researcher_binding_changed")
         url = capture.link.request_url
+        if scan_scope_filter is not None and not scan_scope_filter(url):
+            raise DopplerEffectDenied("doppler_scan_scope_denied")
         snapshot = await asyncio.to_thread(
             fetch_h1_active_snapshot, h1_client,
             handle="doppler", target_url=url,
         )
-        admission = snapshot.admit(envelope)
+        admission = snapshot.admit(
+            envelope, expected_review_digest=expected_review_digest,
+        )
         review_ref = snapshot.required_basis_marker
         if (
             snapshot.target_origin != ORIGIN
@@ -1574,7 +1668,10 @@ async def run_doppler_share_race_effect(
             or not admission.allows(url)
         ):
             raise DopplerEffectDenied("doppler_race_h1_scope_denied")
-        fingerprint = _race_fingerprint(req.private_capture_ref)
+        fingerprint = (
+            _scan_race_fingerprint(scan_id, req.private_capture_ref)
+            if scan_id is not None else _race_fingerprint(req.private_capture_ref)
+        )
         reservation = receipts.reserve(
             fingerprint,
             context=redacted_receipt_context(
@@ -1621,9 +1718,10 @@ async def run_doppler_share_race_effect(
                     return bool(
                         target == url and admission.allows(target)
                         and refreshed.allows(target)
+                        and (scan_scope_filter is None or scan_scope_filter(target))
                         and envelope.is_approved()
                         and envelope.authorized_origins == [ORIGIN]
-                        and envelope.permits_workflow(_RACE_WORKFLOW)
+                        and envelope.permits_workflow(workflow)
                     )
 
                 async def before_dispatch() -> None:
@@ -1659,9 +1757,11 @@ async def run_doppler_share_race_effect(
             await trial._pace_after_create(created.updated_at)
             async with create_async_client(
                 verify=True, trust_env=False, timeout=httpx.Timeout(20.0),
+                **({"headers": dict(client_headers)} if client_headers is not None else {}),
             ) as client_a:
                 async with create_async_client(
                     verify=True, trust_env=False, timeout=httpx.Timeout(20.0),
+                    **({"headers": dict(client_headers)} if client_headers is not None else {}),
                 ) as client_b:
                     page_a_status, page_a_body, page_a_headers = await checked_request(
                         client_a, method="GET",
@@ -1775,9 +1875,9 @@ async def run_doppler_share_race_effect(
                         "schema_version": 1,
                         "status": status,
                         "target_ref": _TARGET_REF,
-                        "reviewed_effect_ref": _RACE_REF,
+                        "reviewed_effect_ref": effect_ref,
                         "source_capture_ref": req.private_capture_ref,
-                        "source_create_ref": trial._PROFILE_REF_V4,
+                        "source_create_ref": create_ref,
                         "h1_review_ref": review_ref,
                         "page_contract_ref": page_ref_a,
                         "private_page_a_ref": state.private_page_a_ref,
@@ -1804,7 +1904,10 @@ async def run_doppler_share_race_effect(
                 receipts.abort(
                     fingerprint, reservation_token=reservation.reservation_token,
                     reason="h1_doppler_share_race_effect_incomplete",
-                    terminal_evidence=_race_terminal(state, req, review_ref),
+                    terminal_evidence=_race_terminal(
+                        state, req, review_ref,
+                        effect_ref=effect_ref, create_ref=create_ref,
+                    ),
                 )
             except ReceiptStoreError:
                 pass

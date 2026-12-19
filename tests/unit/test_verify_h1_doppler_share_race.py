@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import time
+import uuid
 
 import pytest
 
@@ -24,15 +25,36 @@ from scripts.verify_h1_doppler_share_race import (
     main,
     verify_aborted_race,
     verify_race,
+    verify_scan_race,
 )
 from tests.unit import test_verify_h1_doppler_share_two_session as fixture
 
 
-def _seed(tmp_path, *, mode: str, abort: bool = False):
+def _seed(
+    tmp_path, *, mode: str, abort: bool = False,
+    scan_id: str | None = None, cross_envelope: bool = False,
+):
     receipts = BehavioralReceiptStore(tmp_path / "behavioral_receipts")
-    private = DopplerPrivateShareStore(tmp_path / "h1_doppler_private_shares")
-    responses = DopplerPrivateResponseStore(tmp_path / "h1_doppler_private_responses")
-    create_envelope, effect_envelope = "e" * 32, "f" * 32
+    if scan_id is None:
+        capture_root = tmp_path / "h1_doppler_private_shares"
+        response_root = tmp_path / "h1_doppler_private_responses"
+        create_fingerprint = trial._CREATE_FINGERPRINT_V4
+        create_profile_ref = trial._PROFILE_REF_V4
+        effect_profile_ref = effect._RACE_REF
+    else:
+        private_root = tmp_path / "h1_doppler_share_scan_attempts" / scan_id
+        capture_root = private_root / "captures"
+        response_root = private_root / "responses"
+        create_fingerprint = trial._scan_create_fingerprint(scan_id)
+        create_profile_ref = trial._PROFILE_REF_SCAN
+        effect_profile_ref = effect._RACE_REF_SCAN
+    private = DopplerPrivateShareStore(capture_root)
+    responses = DopplerPrivateResponseStore(response_root)
+    create_envelope = "e" * 32
+    effect_envelope = (
+        create_envelope if scan_id is not None and not cross_envelope
+        else "f" * 32
+    )
 
     def context(envelope_id):
         return redacted_receipt_context(
@@ -41,7 +63,7 @@ def _seed(tmp_path, *, mode: str, abort: bool = False):
         )
 
     create = receipts.reserve(
-        trial._CREATE_FINGERPRINT_V4, context=context(create_envelope),
+        create_fingerprint, context=context(create_envelope),
     )
     assert create.reservation_token is not None
     capture = private.save(
@@ -53,14 +75,14 @@ def _seed(tmp_path, *, mode: str, abort: bool = False):
         link=build_private_share_link(fixture._LINK, fixture._PAYLOAD),
     )
     receipts.complete(
-        trial._CREATE_FINGERPRINT_V4,
+        create_fingerprint,
         reservation_token=create.reservation_token,
         outcome={
             "kind": "h1_doppler_share_trial_create",
             "schema_version": 1,
             "status": "created_link_observed",
             "target_ref": trial._TARGET_REF,
-            "reviewed_trial_ref": trial._PROFILE_REF_V4,
+            "reviewed_trial_ref": create_profile_ref,
             "reviewed_form_ref": discovery._FORM_REF,
             "h1_review_ref": fixture._REVIEW,
             "page_ref": "h1_doppler_share_page:" + "b" * 64,
@@ -79,7 +101,10 @@ def _seed(tmp_path, *, mode: str, abort: bool = False):
             "promotion_authority": False,
         },
     )
-    fingerprint = effect._race_fingerprint(capture.capture_ref)
+    fingerprint = (
+        effect._race_fingerprint(capture.capture_ref) if scan_id is None
+        else effect._scan_race_fingerprint(scan_id, capture.capture_ref)
+    )
     reservation = receipts.reserve(fingerprint, context=context(effect_envelope))
     assert reservation.reservation_token is not None
     denied = json.dumps({
@@ -125,9 +150,9 @@ def _seed(tmp_path, *, mode: str, abort: bool = False):
             "schema_version": 1,
             "status": status,
             "target_ref": trial._TARGET_REF,
-            "reviewed_effect_ref": effect._RACE_REF,
+            "reviewed_effect_ref": effect_profile_ref,
             "source_capture_ref": capture.capture_ref,
-            "source_create_ref": trial._PROFILE_REF_V4,
+            "source_create_ref": create_profile_ref,
             "h1_review_ref": fixture._REVIEW,
             "page_contract_ref": effect._parse_receive_page(
                 fixture._page(fixture._CSRF_A), capture.link,
@@ -154,9 +179,9 @@ def _seed(tmp_path, *, mode: str, abort: bool = False):
                 "kind": "h1_doppler_share_race_effect_terminal",
                 "schema_version": 1,
                 "target_ref": trial._TARGET_REF,
-                "reviewed_effect_ref": effect._RACE_REF,
+                "reviewed_effect_ref": effect_profile_ref,
                 "source_capture_ref": capture.capture_ref,
-                "source_create_ref": trial._PROFILE_REF_V4,
+                "source_create_ref": create_profile_ref,
                 "h1_review_ref": fixture._REVIEW,
                 "get_a_dispatched": True,
                 "get_b_dispatched": True,
@@ -369,3 +394,70 @@ def test_cli_aborted_mode_keeps_abort_state_visible(tmp_path, monkeypatch, capsy
     assert result["kind"] == "aborted_receipt_recovered_classification"
     assert result["receipt_state"] == "aborted"
     assert fixture._LINK not in json.dumps(result)
+
+
+@pytest.mark.parametrize("mode,status", [
+    ("denied_b", "paired_read_denied_observed"),
+    ("double", "concurrent_double_read_candidate_cleanup_unverified"),
+])
+def test_scan_verifier_uses_exact_attempt_partition_without_writes(
+    tmp_path, mode, status,
+):
+    scan_id = str(uuid.uuid4())
+    capture_ref, _, _, _ = _seed(tmp_path, mode=mode, scan_id=scan_id)
+    before = {str(path): path.read_bytes() for path in tmp_path.rglob("*.json")}
+    result = verify_scan_race(tmp_path, scan_id, capture_ref)
+    after = {str(path): path.read_bytes() for path in tmp_path.rglob("*.json")}
+    assert before == after
+    assert result["scan_id"] == scan_id
+    assert result["status"] == status
+    assert result["receipt_state"] == "completed"
+    assert result["finding_authority"] is False
+    assert result["promotion_authority"] is False
+    assert fixture._LINK not in json.dumps(result)
+    assert fixture._PAYLOAD.canary not in json.dumps(result)
+    with pytest.raises(ShareRaceVerificationDenied):
+        verify_scan_race(tmp_path, str(uuid.uuid4()), capture_ref)
+
+
+def test_scan_verifier_preserves_aborted_receipt_and_rejects_bad_scan_id(tmp_path):
+    scan_id = str(uuid.uuid4())
+    capture_ref, _, _, _ = _seed(
+        tmp_path, mode="html_denied_b", abort=True, scan_id=scan_id,
+    )
+    result = verify_scan_race(tmp_path, scan_id, capture_ref, aborted=True)
+    assert result["status"] == "paired_read_denied_observed"
+    assert result["receipt_state"] == "aborted"
+    assert result["cleanup_verified"] is False
+    with pytest.raises(ShareRaceVerificationDenied):
+        verify_scan_race(tmp_path, "../other", capture_ref, aborted=True)
+    with pytest.raises(ShareRaceVerificationDenied):
+        verify_scan_race(tmp_path, scan_id, capture_ref)
+
+
+def test_scan_cli_requires_exact_attempt_identity(tmp_path, monkeypatch, capsys):
+    scan_id = str(uuid.uuid4())
+    capture_ref, _, _, _ = _seed(tmp_path, mode="denied_b", scan_id=scan_id)
+    monkeypatch.setenv("SENTINEL_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(sys, "argv", [
+        "verify", "--capture-ref", capture_ref, "--scan-id", scan_id,
+    ])
+    assert main() == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["verified"] is True
+    assert result["status"] == "paired_read_denied_observed"
+    assert fixture._LINK not in json.dumps(result)
+    monkeypatch.setattr(sys, "argv", [
+        "verify", "--capture-ref", capture_ref, "--scan-id", str(uuid.uuid4()),
+    ])
+    assert main() == 1
+    assert json.loads(capsys.readouterr().out)["verified"] is False
+
+
+def test_scan_verifier_rejects_cross_envelope_pair(tmp_path):
+    scan_id = str(uuid.uuid4())
+    capture_ref, _, _, _ = _seed(
+        tmp_path, mode="denied_b", scan_id=scan_id, cross_envelope=True,
+    )
+    with pytest.raises(ShareRaceVerificationDenied):
+        verify_scan_race(tmp_path, scan_id, capture_ref)

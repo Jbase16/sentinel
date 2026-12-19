@@ -37,6 +37,8 @@ class BehavioralOneClickProfile(BaseModel):
         "concurrency_effect",
         "anonymous_passive",
         "h1_derived_artifact_capture",
+        "h1_doppler_share",
+        "val_s26_race",
     ] = "paired_persona"
     completion: Literal["continue_scan", "behavioral_phase_only"] = "continue_scan"
     envelope_id: str = Field(..., pattern=r"^[0-9a-f]{32}$")
@@ -77,6 +79,25 @@ class BehavioralOneClickProfile(BaseModel):
             or self.workflow_effect is not None
         ):
             raise ValueError("active behavioral profiles are mutually exclusive")
+        if self.mode in {"h1_doppler_share", "val_s26_race"}:
+            if self.completion != "behavioral_phase_only":
+                raise ValueError(
+                    "accountless HTTP experiment requires behavioral_phase_only completion"
+                )
+            if any(
+                value is not None
+                for value in (
+                    self.source_persona_id, self.peer_persona_id,
+                    self.peer_target_url, self.prior_source_records,
+                    self.prior_peer_records, self.role_monotonicity,
+                    self.capability_effect, self.workflow_effect,
+                    self.concurrency_effect,
+                )
+            ):
+                raise ValueError(
+                    "accountless HTTP experiment forbids personas and paired capture artifacts"
+                )
+            return self
         if self.mode == "anonymous_passive":
             if (
                 self.source_persona_id is not None
@@ -181,6 +202,14 @@ class BehavioralOneClickProfile(BaseModel):
     @property
     def is_h1_derived_artifact_capture(self) -> bool:
         return self.mode == "h1_derived_artifact_capture"
+
+    @property
+    def is_h1_doppler_share(self) -> bool:
+        return self.mode == "h1_doppler_share"
+
+    @property
+    def is_val_s26_race(self) -> bool:
+        return self.mode == "val_s26_race"
 
     @property
     def is_behavioral_phase_only(self) -> bool:
@@ -717,6 +746,27 @@ class ScanRequest(BaseModel):
             and not self.bounty_handle
         ):
             raise ValueError("H1 derived artifact capture requires a live program handle")
+        if (
+            self.behavioral_one_click is not None
+            and self.behavioral_one_click.is_h1_doppler_share
+        ):
+            from core.server.routers import h1_doppler_share_trial as trial
+
+            if self.target != trial.HOME or self.bounty_handle != "doppler":
+                raise ValueError("H1 Share experiment requires exact Doppler target and live handle")
+        if (
+            self.behavioral_one_click is not None
+            and self.behavioral_one_click.is_val_s26_race
+        ):
+            from core.server.routers import anonymous_one_use as val
+
+            if (
+                self.target != val._CREATE_URL
+                or self.bounty_handle is not None
+                or self.bounty_json is not None
+                or self.scope != [val.VAL_ORIGIN]
+            ):
+                raise ValueError("VAL S26 race requires exact owned target and origin scope")
         if self.authorization_envelope_id is not None:
             if self.mode not in {"bug_bounty", "owned_lab"}:
                 raise ValueError(
@@ -1246,6 +1296,198 @@ async def _handoff_ordinary_orchestration_result(
     return None
 
 
+def _accountless_scan_result(
+    *, kind: str, mode: str, status: str, receipt_id: str,
+    receipt_state: str, request_count: Optional[int],
+    classification: Optional[str] = None,
+    effect_state: Optional[str] = None,
+    owned_state_possible: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Keep only receipt-bound, content-free fields in scan results."""
+
+    result: Dict[str, Any] = {
+        "kind": kind,
+        "mode": mode,
+        "status": status,
+        "finding": None,
+        "finding_confirmed": False,
+        "finding_authority": False,
+        "promotion_authority": False,
+        "cleanup_verified": False,
+        "observation": {"classification": classification or status},
+        "orchestration_receipt": {
+            "receipt_id": receipt_id,
+            "state": receipt_state,
+        },
+    }
+    if request_count is not None:
+        result["execution"] = {"requests_sent": request_count}
+    if effect_state is not None:
+        result["effect_state"] = effect_state
+    if owned_state_possible is not None:
+        result["orphaned_owned_state_possible"] = owned_state_possible
+    return result
+
+
+async def _run_h1_doppler_share_one_click_phase(
+    req: ScanRequest, *, session: Any,
+) -> Dict[str, Any]:
+    """Use the server-owned scan and current H1 admission for one Share trial."""
+
+    from core.server.routers import h1_doppler_share_trial as trial
+    from core.server.routers.h1_doppler_share_scan import (
+        run_h1_doppler_share_scan_attempt,
+    )
+
+    profile = req.behavioral_one_click
+    scope_context = getattr(session, "scope_context", None)
+    admission = getattr(scope_context, "h1_active_admission", None)
+    scan_authorizer = _behavioral_scan_scope_authorizer(session)
+    identity_headers = getattr(scope_context, "identity_headers", {})
+    required_header = getattr(scope_context, "h1_required_per_request_header", None)
+    required_header_present = (
+        required_header is None
+        or (
+            isinstance(required_header, str)
+            and isinstance(identity_headers, dict)
+            and any(
+                isinstance(name, str)
+                and name.casefold() == required_header.casefold()
+                and isinstance(value, str) and bool(value.strip())
+                for name, value in identity_headers.items()
+            )
+        )
+    )
+    if (
+        profile is None or not profile.is_h1_doppler_share
+        or req.target != trial.HOME or req.bounty_handle != "doppler"
+        or getattr(session, "target", None) != req.target
+        or getattr(scope_context, "scan_id", None) != session.id
+        or admission is None or admission.handle != "doppler"
+        or admission.target_origin != trial.ORIGIN
+        or admission.authorization_envelope_id != profile.envelope_id
+        or not required_header_present
+        or scan_authorizer is None
+        or not all(
+            admission.allows(url) and scan_authorizer(url)
+            for url in (trial.HOME, trial.SEND)
+        )
+    ):
+        raise HTTPException(status_code=409, detail="h1_share_scan_admission_unavailable")
+
+    raw = await run_h1_doppler_share_scan_attempt(
+        session=session, envelope_id=profile.envelope_id,
+        scan_scope_filter=scan_authorizer,
+    )
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=409, detail="h1_share_scan_result_invalid")
+    status = raw.get("status")
+    receipt = raw.get("orchestration_receipt")
+    count = raw.get("application_request_count")
+    effect_state = raw.get("effect_state")
+    owned_state_possible = raw.get("orphaned_owned_state_possible")
+    if (
+        raw.get("kind") != "h1_doppler_share_scan_attempt"
+        or raw.get("mode") != "h1_doppler_share"
+        or status not in {
+            "paired_read_denied_observed",
+            "concurrent_double_read_candidate_cleanup_unverified",
+            "aborted",
+        }
+        or raw.get("finding") is not None
+        or raw.get("finding_confirmed") is not False
+        or raw.get("finding_authority") is not False
+        or raw.get("promotion_authority") is not False
+        or raw.get("cleanup_verified") is not False
+        or not isinstance(receipt, dict)
+        or not isinstance(receipt.get("receipt_id"), str)
+        or re.fullmatch(r"behavioral-[0-9a-f]{64}", receipt["receipt_id"]) is None
+        or not (
+            (status != "aborted" and effect_state == "completed"
+             and receipt.get("state") == "completed")
+            or (status == "aborted" and effect_state == "aborted"
+                and receipt.get("state") == "aborted")
+            or (status == "aborted" and effect_state == "not_started"
+                and receipt.get("state") in {"completed", "aborted"}
+                and raw.get("source_create_receipt_id") == receipt["receipt_id"])
+            or (status == "aborted" and effect_state == "unsettled"
+                and receipt.get("state") == "completed"
+                and raw.get("source_create_receipt_id") == receipt["receipt_id"]
+                and count is None)
+        )
+        or type(owned_state_possible) is not bool
+        or (receipt.get("state") == "completed" and owned_state_possible is not True)
+        or (status != "aborted" and count != 6)
+        or (effect_state == "not_started" and receipt.get("state") == "completed"
+            and count != 2)
+        or (
+            count is not None
+            and (type(count) is not int or not 0 <= count <= 6)
+        )
+    ):
+        raise HTTPException(status_code=409, detail="h1_share_scan_result_invalid")
+    return _accountless_scan_result(
+        kind="h1_doppler_share_scan_attempt", mode="h1_doppler_share",
+        status=status, receipt_id=receipt["receipt_id"],
+        receipt_state=receipt["state"], request_count=count,
+        effect_state=effect_state, owned_state_possible=owned_state_possible,
+    )
+
+
+async def _run_val_s26_race_one_click_phase(
+    req: ScanRequest, *, session: Any,
+) -> Dict[str, Any]:
+    """Enter the owned HTTP lab through its mounted bounded race route."""
+
+    from core.server.routers import anonymous_one_use as val
+
+    profile = req.behavioral_one_click
+    scope_context = getattr(session, "scope_context", None)
+    registry = getattr(scope_context, "registry", None)
+    scan_authorizer = _behavioral_scan_scope_authorizer(session)
+    if (
+        profile is None or not profile.is_val_s26_race
+        or req.target != val._CREATE_URL
+        or getattr(session, "target", None) != req.target
+        or getattr(scope_context, "scan_id", None) != session.id
+        or req.bounty_handle is not None or req.bounty_json is not None
+        or registry is None or not registry.permits_unrestricted_origin(req.target)
+        or scan_authorizer is None or not scan_authorizer(req.target)
+    ):
+        raise HTTPException(status_code=409, detail="val_s26_race_scan_admission_unavailable")
+    observed = await val.run_val_s26_race(
+        val.RunValAnonymousOneUseRequest(
+            envelope_id=profile.envelope_id,
+            reviewed_profile_ref=val._RACE_PROFILE_REF,
+            target_origin=val.VAL_ORIGIN,
+        ),
+        _=True,
+    )
+    if (
+        not isinstance(observed, dict)
+        or observed.get("kind") != "anonymous_one_use_race_experiment"
+        or observed.get("reviewed_profile_ref") != val._RACE_PROFILE_REF
+        or observed.get("verdict") not in {
+            "one_use_honored_under_overlap",
+            "concurrent_double_reveal_observed_cleanup_unverified",
+        }
+        or observed.get("request_count") != 5
+        or observed.get("overlap_arrivals_bound") is not True
+        or observed.get("cleanup_verified") is not False
+        or observed.get("finding_authority") is not False
+        or observed.get("promotion_authority") is not False
+        or not isinstance(observed.get("receipt_id"), str)
+        or re.fullmatch(r"behavioral-[0-9a-f]{64}", observed["receipt_id"]) is None
+    ):
+        raise HTTPException(status_code=409, detail="val_s26_race_scan_result_invalid")
+    return _accountless_scan_result(
+        kind="anonymous_one_use_race_experiment", mode="val_s26_race",
+        status="observed", receipt_id=observed["receipt_id"],
+        receipt_state="completed", request_count=5,
+        classification=observed["verdict"],
+    )
+
+
 async def _run_behavioral_one_click_phase(
     req: ScanRequest,
     *,
@@ -1258,7 +1500,12 @@ async def _run_behavioral_one_click_phase(
         return None
 
     ordinary_orchestration_config = None
-    if not profile.is_anonymous_passive and not profile.is_h1_derived_artifact_capture:
+    if (
+        not profile.is_anonymous_passive
+        and not profile.is_h1_derived_artifact_capture
+        and not profile.is_h1_doppler_share
+        and not profile.is_val_s26_race
+    ):
         from core.server.ordinary_orchestration import (
             OrdinaryClickOrchestrationConfig,
         )
@@ -1291,7 +1538,15 @@ async def _run_behavioral_one_click_phase(
             "ordinary scan traffic."
         )
     try:
-        if profile.is_anonymous_passive:
+        if profile.is_h1_doppler_share:
+            result = await _run_h1_doppler_share_one_click_phase(
+                req, session=session,
+            )
+        elif profile.is_val_s26_race:
+            result = await _run_val_s26_race_one_click_phase(
+                req, session=session,
+            )
+        elif profile.is_anonymous_passive:
             result = await _run_anonymous_passive_one_click_phase(
                 req,
                 session=session,
@@ -1598,6 +1853,11 @@ async def _run_behavioral_one_click_phase(
         finding=finding,
         expected_session_id=session.id,
     )
+    if profile.is_val_s26_race:
+        summary["experiment_verdict"] = result["observation"]["classification"]
+    if profile.is_h1_doppler_share:
+        summary["effect_state"] = result["effect_state"]
+        summary["owned_state_possible"] = result["orphaned_owned_state_possible"]
     if h1_artifact_lineage is not None:
         summary.update({
             "finding_id": None,
@@ -2095,6 +2355,8 @@ async def begin_scan_logic(req: ScanRequest) -> str:
             or (
                 req.behavioral_one_click is not None
                 and not req.behavioral_one_click.is_anonymous_passive
+                and not req.behavioral_one_click.is_h1_doppler_share
+                and not req.behavioral_one_click.is_val_s26_race
             )
         )
         if native_behavioral and (

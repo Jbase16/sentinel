@@ -13,6 +13,7 @@ import json
 import math
 import os
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -132,6 +133,31 @@ _CREATE_FINGERPRINT_V4 = request_fingerprint({
     "reviewed_trial_ref": _PROFILE_REF_V4,
     "target_origin": ORIGIN,
 })
+_PROFILE_REF_SCAN = stable_hash("h1_doppler_share_trial", {
+    "schema_version": 5,
+    "target_origin": ORIGIN,
+    "reviewed_form_ref": discovery._FORM_REF,
+    "create": "one synthetic encrypted share, one view, one day per admitted scan",
+    "server_scan_attempt_required": True,
+    "prior_historical_receipt_required": False,
+    "receive_page": False,
+})
+_CREATE_WORKFLOW_SCAN = f"h1_doppler_share_scan_create_v1:{_PROFILE_REF_SCAN}"
+
+
+def _scan_create_fingerprint(scan_id: str) -> str:
+    try:
+        if type(scan_id) is not str or str(uuid.UUID(scan_id)) != scan_id:
+            raise ValueError("scan ID is not canonical")
+    except ValueError as exc:
+        raise DopplerTrialDenied("doppler_scan_attempt_invalid") from exc
+    return request_fingerprint({
+        "schema_version": 1,
+        "kind": "h1_doppler_share_trial_create",
+        "reviewed_trial_ref": _PROFILE_REF_SCAN,
+        "target_origin": ORIGIN,
+        "scan_id": scan_id,
+    })
 _HOME_PREFLIGHT_FINGERPRINT = request_fingerprint({
     "schema_version": 1,
     "kind": "h1_doppler_share_trial_homepage_preflight",
@@ -660,11 +686,57 @@ async def create_doppler_share_trial_v4(
     )
 
 
+async def _create_scan_trial(
+    *, scan_id: str, envelope_id: str, expected_review_digest: str,
+    scan_scope_filter: Callable[[str], bool],
+    client_headers: Mapping[str, str],
+    private_store: DopplerPrivateShareStore,
+    pending_store: DopplerPrivatePendingPayloadStore,
+    response_store: DopplerPrivateResponseStore,
+) -> dict[str, Any]:
+    """Create one synthetic Share for an internally admitted scan session."""
+
+    return await _create_trial(
+        TrialCreateRequest(
+            envelope_id=envelope_id, reviewed_trial_ref=_PROFILE_REF_SCAN,
+        ),
+        profile_ref=_PROFILE_REF_SCAN, workflow=_CREATE_WORKFLOW_SCAN,
+        fingerprint=_scan_create_fingerprint(scan_id), prior_gate=None,
+        scan_id=scan_id, expected_review_digest=expected_review_digest,
+        scan_scope_filter=scan_scope_filter,
+        client_headers=client_headers,
+        private_store_override=private_store,
+        pending_store_override=pending_store,
+        response_store_override=response_store,
+    )
+
+
 async def _create_trial(
     req: TrialCreateRequest, *, profile_ref: str, workflow: str,
-    fingerprint: str, prior_gate: Callable[[BehavioralReceiptStore], None],
+    fingerprint: str, prior_gate: Callable[[BehavioralReceiptStore], None] | None,
+    scan_id: str | None = None, expected_review_digest: str | None = None,
+    scan_scope_filter: Callable[[str], bool] | None = None,
+    client_headers: Mapping[str, str] | None = None,
+    private_store_override: DopplerPrivateShareStore | None = None,
+    pending_store_override: DopplerPrivatePendingPayloadStore | None = None,
+    response_store_override: DopplerPrivateResponseStore | None = None,
 ) -> dict[str, Any]:
     try:
+        if profile_ref == _PROFILE_REF_SCAN:
+            if (
+                scan_id is None or prior_gate is not None
+                or fingerprint != _scan_create_fingerprint(scan_id)
+                or workflow != _CREATE_WORKFLOW_SCAN
+                or type(expected_review_digest) is not str
+                or scan_scope_filter is None or client_headers is None
+            ):
+                raise DopplerTrialDenied("doppler_scan_create_contract_invalid")
+        elif (
+            scan_id is not None or prior_gate is None
+            or expected_review_digest is not None or scan_scope_filter is not None
+            or client_headers is not None
+        ):
+            raise DopplerTrialDenied("doppler_trial_create_contract_invalid")
         h1_client = HackerOneClient()
         envelope = _envelope(
             req.envelope_id, workflow,
@@ -672,13 +744,14 @@ async def _create_trial(
         )
         receipts = BehavioralReceiptStore()
         receipts.preflight()
-        _prior_discovery_elapsed(receipts)
-        prior_gate(receipts)
-        private_store = DopplerPrivateShareStore()
+        if prior_gate is not None:
+            _prior_discovery_elapsed(receipts)
+            prior_gate(receipts)
+        private_store = private_store_override or DopplerPrivateShareStore()
         private_store.preflight()
-        pending_store = DopplerPrivatePendingPayloadStore()
+        pending_store = pending_store_override or DopplerPrivatePendingPayloadStore()
         pending_store.preflight()
-        response_store = DopplerPrivateResponseStore()
+        response_store = response_store_override or DopplerPrivateResponseStore()
         if profile_ref == _PROFILE_REF_V3:
             response_store.preflight_capacity(5)
             preflight = receipts.load(_HOME_PREFLIGHT_FINGERPRINT)
@@ -713,7 +786,7 @@ async def _create_trial(
                 if preflight_get_dispatched:
                     # Separate routes have separate in-process pacers.
                     await _pace_after_create(preflight.updated_at)
-        elif profile_ref == _PROFILE_REF_V4:
+        elif profile_ref in {_PROFILE_REF_V4, _PROFILE_REF_SCAN}:
             response_store.preflight_capacity(5)
         else:
             response_store.preflight()
@@ -721,11 +794,17 @@ async def _create_trial(
             fetch_h1_active_snapshot, h1_client,
             handle="doppler", target_url=HOME,
         )
-        admission = snapshot.admit(envelope)
+        admission = snapshot.admit(
+            envelope, expected_review_digest=expected_review_digest,
+        )
         if snapshot.target_origin != ORIGIN or not all(
             admission.allows(url) for url in (HOME, SEND)
         ):
             raise DopplerTrialDenied("doppler_trial_h1_scope_denied")
+        if scan_scope_filter is not None and not all(
+            scan_scope_filter(url) for url in (HOME, SEND)
+        ):
+            raise DopplerTrialDenied("doppler_scan_scope_denied")
         review_ref = snapshot.required_basis_marker
         reservation = receipts.reserve(
             fingerprint,
@@ -749,6 +828,7 @@ async def _create_trial(
             def allowed(url: str) -> bool:
                 return bool(
                     url in {HOME, SEND} and admission.allows(url)
+                    and (scan_scope_filter is None or scan_scope_filter(url))
                     and envelope.is_approved()
                     and envelope.authorized_origins == [ORIGIN]
                     and envelope.permits_workflow(workflow)
@@ -756,6 +836,7 @@ async def _create_trial(
 
             async with create_async_client(
                 verify=True, trust_env=False, timeout=httpx.Timeout(20.0),
+                **({"headers": dict(client_headers)} if client_headers is not None else {}),
             ) as client:
                 status, home_body, home_headers = await discovery._bounded_request(
                     client, method="GET", url=HOME, authorize=allowed,
@@ -803,7 +884,10 @@ async def _create_trial(
                     raise DopplerTrialDenied("doppler_trial_h1_review_changed")
 
                 def post_allowed(url: str) -> bool:
-                    return bool(url == SEND and allowed(url) and refreshed.allows(url))
+                    return bool(
+                        url == SEND and allowed(url) and refreshed.allows(url)
+                        and (scan_scope_filter is None or scan_scope_filter(url))
+                    )
 
                 post_status, post_body, post_headers = await discovery._bounded_request(
                     client, method="POST", url=SEND, authorize=post_allowed,
@@ -823,7 +907,11 @@ async def _create_trial(
                 if not discovery._json_response_media_type(post_headers):
                     raise DopplerTrialDenied("doppler_trial_create_media_type_unconfirmed")
                 link = discovery._creation_link(post_body, post_status, payload)
-                if not refreshed.allows(link.request_url):
+                if (
+                    not refreshed.allows(link.request_url)
+                    or (scan_scope_filter is not None
+                        and not scan_scope_filter(link.request_url))
+                ):
                     raise DopplerTrialDenied("doppler_trial_link_scope_unreviewed")
                 captured = private_store.save(
                     receipt_id=reservation.receipt.receipt_id,

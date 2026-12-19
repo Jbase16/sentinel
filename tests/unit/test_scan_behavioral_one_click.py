@@ -1482,6 +1482,446 @@ async def test_anonymous_passive_scan_skips_reasoning_tools_and_verification(
     assert registry.resolve("https://outside.test/app").verdict != ScopeDecision.ALLOW
 
 
+def test_accountless_share_and_val_profiles_require_exact_phase_authority():
+    from core.server.routers import anonymous_one_use as val
+    from core.server.routers import h1_doppler_share_trial as trial
+
+    share = ScanRequest(
+        target=trial.HOME, mode="bug_bounty", bounty_handle="doppler",
+        behavioral_one_click={
+            "mode": "h1_doppler_share",
+            "completion": "behavioral_phase_only",
+            "envelope_id": ENVELOPE_ID,
+        },
+    )
+    assert share.behavioral_one_click.is_h1_doppler_share
+    assert share.behavioral_one_click.is_behavioral_phase_only
+    with pytest.raises(ValidationError, match="exact Doppler target and live handle"):
+        ScanRequest(
+            target=trial.SEND, mode="bug_bounty", bounty_handle="doppler",
+            behavioral_one_click=share.behavioral_one_click,
+        )
+    with pytest.raises(ValidationError, match="exact Doppler target and live handle"):
+        ScanRequest(
+            target=trial.HOME, mode="bug_bounty", bounty_handle="other",
+            behavioral_one_click=share.behavioral_one_click,
+        )
+    with pytest.raises(ValidationError, match="behavioral_phase_only"):
+        BehavioralOneClickProfile(
+            mode="h1_doppler_share", envelope_id=ENVELOPE_ID,
+        )
+    with pytest.raises(ValidationError, match="forbids personas"):
+        BehavioralOneClickProfile(
+            mode="h1_doppler_share", completion="behavioral_phase_only",
+            envelope_id=ENVELOPE_ID, source_persona_id=SOURCE_PERSONA_ID,
+        )
+
+    owned = ScanRequest(
+        target=val._CREATE_URL, mode="bug_bounty", scope=[val.VAL_ORIGIN],
+        behavioral_one_click={
+            "mode": "val_s26_race", "completion": "behavioral_phase_only",
+            "envelope_id": ENVELOPE_ID,
+        },
+    )
+    assert owned.behavioral_one_click.is_val_s26_race
+    with pytest.raises(ValidationError, match="exact owned target and origin scope"):
+        ScanRequest(
+            target=val._CREATE_URL, mode="bug_bounty",
+            behavioral_one_click=owned.behavioral_one_click,
+        )
+    with pytest.raises(ValidationError, match="exact owned target and origin scope"):
+        ScanRequest(
+            target=val._CREATE_URL, mode="bug_bounty",
+            scope=[val._CREATE_URL],
+            behavioral_one_click=owned.behavioral_one_click,
+        )
+
+
+@pytest.mark.parametrize(
+    ("effect_status", "receipt_state", "effect_state", "owned_state_possible",
+     "count", "phase_status"),
+    [
+        ("paired_read_denied_observed", "completed", "completed", True, 6,
+         "completed_no_finding"),
+        ("concurrent_double_read_candidate_cleanup_unverified", "completed",
+         "completed", True, 6, "completed_no_finding"),
+        ("aborted", "aborted", "aborted", True, None, "aborted"),
+        ("aborted", "completed", "not_started", True, 2, "aborted"),
+        ("aborted", "completed", "unsettled", True, None, "aborted"),
+        ("aborted", "aborted", "not_started", False, None, "aborted"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_h1_share_scan_phase_has_bounded_no_finding_result(
+    monkeypatch, effect_status, receipt_state, effect_state,
+    owned_state_possible, count, phase_status,
+):
+    from core.server.routers import h1_doppler_share_scan as share_scan
+    from core.server.routers import h1_doppler_share_trial as trial
+    from core.server.routers import scans
+
+    state = ApplicationState()
+    state.scan_state = {"session_id": "behavioral-direct-session"}
+    monkeypatch.setattr(ApplicationState, "_instance", state)
+    session = _Session()
+    session.target = trial.HOME
+    admission = SimpleNamespace(
+        handle="doppler", target_origin=trial.ORIGIN,
+        authorization_envelope_id=ENVELOPE_ID,
+        allows=lambda url: url in {trial.HOME, trial.SEND},
+    )
+    session.scope_context = SimpleNamespace(
+        scan_id=session.id, h1_active_admission=admission,
+        identity_headers={"X-HackerOne-Research": "owned"},
+        h1_required_per_request_header="X-HackerOne-Research",
+    )
+    monkeypatch.setattr(
+        scans, "_behavioral_scan_scope_authorizer",
+        lambda _session: lambda url: url in {trial.HOME, trial.SEND},
+    )
+    received = []
+
+    async def execute(*, session, envelope_id, scan_scope_filter):
+        received.append((session.id, envelope_id))
+        assert session.scope_context.identity_headers == {
+            "X-HackerOne-Research": "owned",
+        }
+        assert scan_scope_filter(trial.HOME)
+        assert scan_scope_filter(trial.SEND)
+        assert not scan_scope_filter(trial.ORIGIN + "/s/denied-by-scan")
+        result = {
+            "kind": "h1_doppler_share_scan_attempt",
+            "mode": "h1_doppler_share",
+            "status": effect_status,
+            "finding": None, "finding_confirmed": False,
+            "finding_authority": False, "promotion_authority": False,
+            "cleanup_verified": False,
+            "effect_state": effect_state,
+            "orphaned_owned_state_possible": owned_state_possible,
+            "source_create_receipt_id": "behavioral-" + "a" * 64,
+            "orchestration_receipt": {
+                "receipt_id": "behavioral-" + "a" * 64,
+                "state": receipt_state,
+            },
+            "private_capture_ref": "must-not-leak",
+        }
+        if count is not None:
+            result["application_request_count"] = count
+        return result
+
+    monkeypatch.setattr(share_scan, "run_h1_doppler_share_scan_attempt", execute)
+    monkeypatch.setattr(
+        "core.server.ordinary_orchestration.OrdinaryClickOrchestrationConfig.from_environment",
+        lambda: SimpleNamespace(enabled=True),
+    )
+    request = ScanRequest(
+        target=trial.HOME, mode="bug_bounty", bounty_handle="doppler",
+        behavioral_one_click={
+            "mode": "h1_doppler_share",
+            "completion": "behavioral_phase_only",
+            "envelope_id": ENVELOPE_ID,
+        },
+    )
+    result = await _run_behavioral_one_click_phase(request, session=session)
+
+    assert received == [(session.id, ENVELOPE_ID)]
+    assert result["status"] == effect_status
+    assert "must-not-leak" not in str(result)
+    assert session.findings.added == []
+    summary = state.scan_state["behavioral_one_click"]
+    assert summary["status"] == phase_status
+    assert summary["result_status"] == effect_status
+    assert summary["receipt_id"] == "behavioral-" + "a" * 64
+    assert summary["receipt_state"] == receipt_state
+    assert summary["requests_sent"] == count
+    assert summary["effect_state"] == effect_state
+    assert summary["owned_state_possible"] is owned_state_possible
+    assert summary["finding_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_h1_share_scan_refuses_changed_admission_before_helper(monkeypatch):
+    from core.server.routers import h1_doppler_share_scan as share_scan
+    from core.server.routers import h1_doppler_share_trial as trial
+    from core.server.routers import scans
+
+    state = ApplicationState()
+    state.scan_state = {"session_id": "behavioral-direct-session"}
+    monkeypatch.setattr(ApplicationState, "_instance", state)
+    session = _Session()
+    session.target = trial.HOME
+    session.scope_context = SimpleNamespace(
+        scan_id=session.id,
+        h1_active_admission=SimpleNamespace(
+            handle="doppler", target_origin=trial.ORIGIN,
+            authorization_envelope_id="f" * 32,
+            allows=lambda _url: True,
+        ),
+    )
+    monkeypatch.setattr(
+        scans, "_behavioral_scan_scope_authorizer",
+        lambda _session: lambda _url: True,
+    )
+
+    async def forbidden(**_kwargs):
+        pytest.fail("changed admission must not dispatch Share work")
+
+    monkeypatch.setattr(share_scan, "run_h1_doppler_share_scan_attempt", forbidden)
+    request = ScanRequest(
+        target=trial.HOME, mode="bug_bounty", bounty_handle="doppler",
+        behavioral_one_click={
+            "mode": "h1_doppler_share", "completion": "behavioral_phase_only",
+            "envelope_id": ENVELOPE_ID,
+        },
+    )
+    with pytest.raises(SentinelError, match="Behavioral one-click phase was refused"):
+        await _run_behavioral_one_click_phase(request, session=session)
+    assert session.findings.added == []
+    assert state.scan_state["behavioral_one_click"]["status"] == "refused"
+
+
+@pytest.mark.parametrize(
+    "context_fields",
+    [
+        {"h1_required_per_request_header": "X-HackerOne-Research"},
+        {
+            "identity_headers": {"X-Other": "owned"},
+            "h1_required_per_request_header": "X-HackerOne-Research",
+        },
+    ],
+)
+@pytest.mark.asyncio
+async def test_h1_share_scan_refuses_missing_required_attribution_before_helper(
+    monkeypatch, context_fields,
+):
+    from core.server.routers import h1_doppler_share_scan as share_scan
+    from core.server.routers import h1_doppler_share_trial as trial
+    from core.server.routers import scans
+
+    state = ApplicationState()
+    state.scan_state = {"session_id": "behavioral-direct-session"}
+    monkeypatch.setattr(ApplicationState, "_instance", state)
+    session = _Session()
+    session.target = trial.HOME
+    session.scope_context = SimpleNamespace(
+        scan_id=session.id,
+        h1_active_admission=SimpleNamespace(
+            handle="doppler", target_origin=trial.ORIGIN,
+            authorization_envelope_id=ENVELOPE_ID,
+            allows=lambda _url: True,
+        ),
+        **context_fields,
+    )
+    monkeypatch.setattr(
+        scans, "_behavioral_scan_scope_authorizer",
+        lambda _session: lambda _url: True,
+    )
+
+    async def forbidden(**_kwargs):
+        pytest.fail("missing required attribution must stop before target traffic")
+
+    monkeypatch.setattr(share_scan, "run_h1_doppler_share_scan_attempt", forbidden)
+    request = ScanRequest(
+        target=trial.HOME, mode="bug_bounty", bounty_handle="doppler",
+        behavioral_one_click={
+            "mode": "h1_doppler_share", "completion": "behavioral_phase_only",
+            "envelope_id": ENVELOPE_ID,
+        },
+    )
+    with pytest.raises(SentinelError, match="Behavioral one-click phase was refused"):
+        await _run_behavioral_one_click_phase(request, session=session)
+    assert state.scan_state["behavioral_one_click"]["status"] == "refused"
+
+
+@pytest.mark.asyncio
+async def test_h1_share_url_scan_calls_registered_attempt_and_surfaces_no_finding(
+    monkeypatch,
+):
+    from core.bounty.h1_active_admission import fetch_h1_active_snapshot
+    from core.bounty.h1_client import (
+        H1ProgramSnapshot, H1ScopeDTO, H1ScopeElement,
+        H1ScopeExclusionsSnapshot, HackerOneClient,
+    )
+    from core.foundry.authorization import AuthorizationEnvelope
+    from core.server.routers import h1_doppler_share_scan as share_scan
+    from core.server.routers import h1_doppler_share_trial as trial
+    from core.server.routers import h1_doppler_share_effect as effect
+    from core.server.routers.scans import get_scan_results
+
+    scope = H1ScopeDTO(
+        handle="doppler",
+        in_scope=[H1ScopeElement(trial.ORIGIN, "URL", True, "")],
+    )
+    program = H1ProgramSnapshot(
+        "doppler", "Use owned synthetic secrets", "open", "a" * 64,
+    )
+    monkeypatch.setattr(HackerOneClient, "fetch_via_api", lambda _self, _handle: scope)
+    monkeypatch.setattr(
+        HackerOneClient, "fetch_program_via_api", lambda _self, _handle: program,
+    )
+    monkeypatch.setattr(
+        HackerOneClient, "fetch_scope_exclusions_via_api",
+        lambda _self, _handle: H1ScopeExclusionsSnapshot(
+            "doppler", (), "b" * 64,
+        ),
+    )
+    preview = fetch_h1_active_snapshot(
+        HackerOneClient(), handle="doppler", target_url=trial.HOME,
+    )
+    envelope = AuthorizationEnvelope(
+        envelope_id=ENVELOPE_ID,
+        researcher_identity="test-researcher",
+        target_handle="doppler",
+        authorized_origins=[trial.ORIGIN],
+        authorization_basis=f"Reviewed conduct {preview.required_basis_marker}",
+        disclosure_attestation=True,
+        allowed_workflows=[trial._CREATE_WORKFLOW_SCAN, effect._RACE_WORKFLOW_SCAN],
+    )
+    envelope.sign()
+    monkeypatch.setattr("core.foundry.authorization.get_envelope", lambda _id: envelope)
+
+    state = ApplicationState()
+    monkeypatch.setattr(ApplicationState, "_instance", state)
+    database = MagicMock()
+    database.init = AsyncMock()
+    database.blackbox.enqueue = AsyncMock()
+    database.blackbox.flush = AsyncMock()
+    database.get_issues = AsyncMock(return_value=[])
+    database.get_session = AsyncMock(return_value=None)
+    monkeypatch.setattr("core.server.routers.scans.Database.instance", lambda: database)
+    monkeypatch.setattr("core.base.session.ScanSession", _RunnerSession)
+    monkeypatch.setattr("core.toolkit.tools.get_installed_tools", lambda: {})
+    monkeypatch.setattr("core.cortex.events.get_event_bus", lambda: _RunnerEventBus())
+
+    attempts = []
+
+    async def execute(*, session, envelope_id, scan_scope_filter):
+        assert await state.get_session(session.id) is session
+        assert session.scope_context.scan_id == session.id
+        assert session.scope_context.h1_active_admission.review_digest == preview.review_digest
+        assert scan_scope_filter(trial.HOME) and scan_scope_filter(trial.SEND)
+        attempts.append((session.id, envelope_id))
+        return {
+            "kind": "h1_doppler_share_scan_attempt", "mode": "h1_doppler_share",
+            "status": "paired_read_denied_observed",
+            "finding": None, "finding_confirmed": False,
+            "finding_authority": False, "promotion_authority": False,
+            "cleanup_verified": False,
+            "effect_state": "completed",
+            "orphaned_owned_state_possible": True,
+            "orchestration_receipt": {
+                "receipt_id": "behavioral-" + "c" * 64,
+                "state": "completed",
+            },
+            "application_request_count": 6,
+            "private_capture_ref": "must-not-leak",
+        }
+
+    monkeypatch.setattr(share_scan, "run_h1_doppler_share_scan_attempt", execute)
+    request = ScanRequest(
+        target=trial.HOME, mode="bug_bounty", bounty_handle="doppler",
+        behavioral_one_click={
+            "mode": "h1_doppler_share", "completion": "behavioral_phase_only",
+            "envelope_id": ENVELOPE_ID,
+        },
+    )
+    scan_id = await begin_scan_logic(request)
+    await state.active_scan_task
+
+    assert attempts == [(scan_id, ENVELOPE_ID)]
+    assert state.scan_state["status"] == "completed"
+    summary = state.scan_state["behavioral_one_click"]
+    assert summary["status"] == "completed_no_finding"
+    assert summary["result_status"] == "paired_read_denied_observed"
+    assert summary["receipt_id"] == "behavioral-" + "c" * 64
+    assert summary["requests_sent"] == 6
+    assert summary["effect_state"] == "completed"
+    assert summary["owned_state_possible"] is True
+    assert summary["finding_id"] is None
+    assert "must-not-leak" not in str(summary)
+
+    read_model = SimpleNamespace(
+        revision=0, finding_views=lambda: [],
+        filter_cited_issues=lambda _issues: [], evidence_views=lambda: [],
+    )
+    monkeypatch.setattr(
+        "core.epistemic.ledger.load_canonical_session_read_model",
+        lambda _id: read_model,
+    )
+    monkeypatch.setattr(
+        "core.cortex.canonical_graph.build_causal_graph_snapshot",
+        lambda _model, issues: SimpleNamespace(
+            graph_dto={"count": {"edges": 0}, "edges": []},
+            attack_path_contract={},
+        ),
+    )
+    results = await get_scan_results()
+    assert results["findings"] == []
+    assert results["behavioral_one_click"] == summary
+    assert results["summary"]["counts"]["findings"] == 0
+
+
+@pytest.mark.asyncio
+async def test_val_s26_race_scan_surfaces_verdict_without_finding(monkeypatch):
+    from core.server.routers import anonymous_one_use as val
+    from core.server.routers import scans
+
+    state = ApplicationState()
+    state.scan_state = {"session_id": "behavioral-direct-session"}
+    monkeypatch.setattr(ApplicationState, "_instance", state)
+    session = _Session()
+    session.target = val._CREATE_URL
+    session.scope_context = SimpleNamespace(
+        scan_id=session.id,
+        registry=SimpleNamespace(permits_unrestricted_origin=lambda _url: True),
+    )
+    monkeypatch.setattr(
+        scans, "_behavioral_scan_scope_authorizer",
+        lambda _session: lambda url: url == val._CREATE_URL,
+    )
+
+    async def observe(request, _):
+        assert request.envelope_id == ENVELOPE_ID
+        assert request.reviewed_profile_ref == val._RACE_PROFILE_REF
+        assert _ is True
+        return {
+            "kind": "anonymous_one_use_race_experiment",
+            "reviewed_profile_ref": val._RACE_PROFILE_REF,
+            "verdict": "concurrent_double_reveal_observed_cleanup_unverified",
+            "request_count": 5, "overlap_arrivals_bound": True,
+            "cleanup_verified": False, "finding_authority": False,
+            "promotion_authority": False,
+            "receipt_id": "behavioral-" + "b" * 64,
+            "phase_refs": ["must-not-leak"],
+        }
+
+    monkeypatch.setattr(val, "run_val_s26_race", observe)
+    monkeypatch.setattr(
+        "core.server.ordinary_orchestration.OrdinaryClickOrchestrationConfig.from_environment",
+        lambda: SimpleNamespace(enabled=True),
+    )
+    request = ScanRequest(
+        target=val._CREATE_URL, mode="bug_bounty", scope=[val.VAL_ORIGIN],
+        behavioral_one_click={
+            "mode": "val_s26_race", "completion": "behavioral_phase_only",
+            "envelope_id": ENVELOPE_ID,
+        },
+    )
+    result = await _run_behavioral_one_click_phase(request, session=session)
+
+    assert result["status"] == "observed"
+    assert "must-not-leak" not in str(result)
+    assert session.findings.added == []
+    summary = state.scan_state["behavioral_one_click"]
+    assert summary["status"] == "completed_no_finding"
+    assert summary["result_status"] == "observed"
+    assert summary["experiment_verdict"] == (
+        "concurrent_double_reveal_observed_cleanup_unverified"
+    )
+    assert summary["receipt_id"] == "behavioral-" + "b" * 64
+    assert summary["requests_sent"] == 5
+
+
 @pytest.mark.parametrize(
     "scope_line",
     ["https://example.test/only", "https://user@example.test"],

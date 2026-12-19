@@ -2,7 +2,8 @@
 """Recompute one Doppler Share paired-read result from retained private evidence.
 
 The diagnostics retain responses, not wire Cookie headers, request order, or
-server timing. This verifier makes no independent session or overlap claim.
+server timing. Pass --scan-id for an isolated URL-scan attempt. This verifier
+makes no independent session or overlap claim.
 """
 
 from __future__ import annotations
@@ -61,19 +62,40 @@ def _post_effect(response: Any, payload: Any) -> tuple[bool, bool]:
 
 def _verify_race(
     data_dir: Path, capture_ref: str, *, aborted: bool,
+    scan_id: str | None = None,
 ) -> dict[str, Any]:
     """Re-derive retained content under one exact receipt-state contract."""
 
     _require(data_dir.is_absolute() and data_dir.is_dir())
+    if scan_id is None:
+        create_fingerprint = trial._CREATE_FINGERPRINT_V4
+        create_profile_ref = trial._PROFILE_REF_V4
+        effect_fingerprint = effect._race_fingerprint(capture_ref)
+        effect_profile_ref = effect._RACE_REF
+        capture_root = data_dir / "h1_doppler_private_shares"
+        response_root = data_dir / "h1_doppler_private_responses"
+    else:
+        try:
+            create_fingerprint = trial._scan_create_fingerprint(scan_id)
+            effect_fingerprint = effect._scan_race_fingerprint(
+                scan_id, capture_ref,
+            )
+        except (ValueError, TypeError) as exc:
+            raise ShareRaceVerificationDenied("share_race_evidence_unverified") from exc
+        create_profile_ref = trial._PROFILE_REF_SCAN
+        effect_profile_ref = effect._RACE_REF_SCAN
+        private_root = data_dir / "h1_doppler_share_scan_attempts" / scan_id
+        capture_root = private_root / "captures"
+        response_root = private_root / "responses"
     receipts = BehavioralReceiptStore(data_dir / "behavioral_receipts")
-    created = receipts.load(trial._CREATE_FINGERPRINT_V4)
+    created = receipts.load(create_fingerprint)
     _require(created is not None and created.state == "completed")
     source = created.outcome
     _require(isinstance(source, Mapping))
     _require(
         source.get("kind") == "h1_doppler_share_trial_create"
         and source.get("status") == "created_link_observed"
-        and source.get("reviewed_trial_ref") == trial._PROFILE_REF_V4
+        and source.get("reviewed_trial_ref") == create_profile_ref
         and source.get("target_ref") == trial._TARGET_REF
         and source.get("reviewed_form_ref") == discovery._FORM_REF
         and source.get("private_capture_ref") == capture_ref
@@ -85,9 +107,7 @@ def _verify_race(
         and source.get("finding_authority") is False
         and source.get("promotion_authority") is False
     )
-    capture = DopplerPrivateShareStore(
-        data_dir / "h1_doppler_private_shares",
-    ).load(capture_ref)
+    capture = DopplerPrivateShareStore(capture_root).load(capture_ref)
     target_context = stable_hash("behavioral_receipt_target", trial.ORIGIN)
     anonymous_context = stable_hash("behavioral_receipt_persona", "anonymous")
     _require(
@@ -103,7 +123,7 @@ def _verify_race(
         and created.context.peer_persona_ref == anonymous_context
     )
 
-    observed = receipts.load(effect._race_fingerprint(capture_ref))
+    observed = receipts.load(effect_fingerprint)
     _require(observed is not None)
     if aborted:
         _require(
@@ -130,10 +150,10 @@ def _verify_race(
             and outcome.get("cleanup_verified") is False
         )
     _require(
-        outcome.get("reviewed_effect_ref") == effect._RACE_REF
+        outcome.get("reviewed_effect_ref") == effect_profile_ref
         and outcome.get("target_ref") == trial._TARGET_REF
         and outcome.get("source_capture_ref") == capture_ref
-        and outcome.get("source_create_ref") == trial._PROFILE_REF_V4
+        and outcome.get("source_create_ref") == create_profile_ref
         and outcome.get("h1_review_ref") == capture.h1_review_ref
         and outcome.get("finding_authority") is False
         and outcome.get("promotion_authority") is False
@@ -141,6 +161,8 @@ def _verify_race(
         and observed.context.source_persona_ref == anonymous_context
         and observed.context.peer_persona_ref == anonymous_context
     )
+    if scan_id is not None:
+        _require(observed.context.envelope_ref == created.context.envelope_ref)
     response_refs = {
         stage: outcome.get(f"private_{stage}_ref")
         for stage in ("page_a", "page_b", "post_a", "post_b")
@@ -149,9 +171,7 @@ def _verify_race(
         all(type(ref) is str for ref in response_refs.values())
         and len(set(response_refs.values())) == 4
     )
-    response_store = DopplerPrivateResponseStore(
-        data_dir / "h1_doppler_private_responses",
-    )
+    response_store = DopplerPrivateResponseStore(response_root)
     responses = {
         stage: response_store.load_response(ref)
         for stage, ref in response_refs.items()
@@ -202,7 +222,7 @@ def _verify_race(
             and outcome.get("post_a_denial_observed") is denied_a
             and outcome.get("post_b_denial_observed") is denied_b
         )
-    return {
+    result = {
         "schema_version": 1,
         "kind": (
             "aborted_receipt_recovered_classification" if aborted
@@ -233,6 +253,9 @@ def _verify_race(
         "finding_authority": False,
         "promotion_authority": False,
     }
+    if scan_id is not None:
+        result["scan_id"] = scan_id
+    return result
 
 
 def verify_race(data_dir: Path, capture_ref: str) -> dict[str, Any]:
@@ -253,18 +276,38 @@ def verify_aborted_race(data_dir: Path, capture_ref: str) -> dict[str, Any]:
         raise ShareRaceVerificationDenied("share_race_evidence_unverified") from exc
 
 
+def verify_scan_race(
+    data_dir: Path, scan_id: str, capture_ref: str, *, aborted: bool = False,
+) -> dict[str, Any]:
+    """Recompute one scan-bound pair from its isolated private custody."""
+
+    try:
+        return _verify_race(
+            data_dir, capture_ref, aborted=aborted, scan_id=scan_id,
+        )
+    except (DopplerPrivateStoreError, ReceiptStoreError) as exc:
+        raise ShareRaceVerificationDenied("share_race_evidence_unverified") from exc
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--capture-ref", required=True)
     parser.add_argument("--aborted", action="store_true")
+    parser.add_argument("--scan-id")
     args = parser.parse_args()
     data_dir = os.environ.get("SENTINEL_DATA_DIR")
     if not data_dir:
         print(json.dumps({"verified": False, "reason": "evidence_unavailable"}))
         return 1
     try:
-        verify = verify_aborted_race if args.aborted else verify_race
-        result = verify(Path(data_dir), args.capture_ref)
+        if args.scan_id is not None:
+            result = verify_scan_race(
+                Path(data_dir), args.scan_id, args.capture_ref,
+                aborted=args.aborted,
+            )
+        else:
+            verify = verify_aborted_race if args.aborted else verify_race
+            result = verify(Path(data_dir), args.capture_ref)
     except Exception:
         print(json.dumps({"verified": False, "reason": "evidence_unverified"}))
         return 1
