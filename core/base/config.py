@@ -30,6 +30,8 @@ from typing import Optional, List, Dict, Any
 from dataclasses import dataclass, field
 from enum import Enum
 
+from core.base.private_storage import private_directory, private_file
+
 
 _SENSITIVE_QUERY_PARAM_RE = re.compile(
     r"([?&](?:access_token|api_token|authorization|api_key|token|auth|key)=)[^&\s]*",
@@ -742,9 +744,9 @@ class SentinelConfig:
         # parents=True means "create parent directories too if needed"
         # exist_ok=True means "don't error if the directory already exists"
         """Function __post_init__."""
-        self.storage.base_dir.mkdir(parents=True, exist_ok=True)
-        self.storage.evidence_path.mkdir(parents=True, exist_ok=True)
-        self.storage.reports_path.mkdir(parents=True, exist_ok=True)
+        private_directory(self.storage.base_dir, parents=True)
+        private_directory(self.storage.evidence_path)
+        private_directory(self.storage.reports_path)
 
         # Write the API token to a discoverable file so UI clients can authenticate
         # This solves the "Auth Singularity" - backend generates token, UI discovers it
@@ -765,16 +767,16 @@ class SentinelConfig:
         used by the auth handler from what's on disk.
         """
         token_path = self.storage.base_dir / "api_token"
-        try:
-            current = token_path.read_text() if token_path.exists() else ""
+        descriptor = private_file(token_path)
+        with os.fdopen(descriptor, "r+", encoding="utf-8") as token_file:
+            current = token_file.read()
             if current == self.security.api_token:
-                # Already in sync — do not log or touch the file.
+                # Already in sync — do not change the token content.
                 return
-            token_path.write_text(self.security.api_token)
-            token_path.chmod(0o600)
-            logging.getLogger(__name__).info(f"[Config] API token written to {token_path}")
-        except OSError as e:
-            logging.getLogger(__name__).warning(f"[Config] Failed to write token file: {e}")
+            token_file.seek(0)
+            token_file.truncate()
+            token_file.write(self.security.api_token)
+        logging.getLogger(__name__).info(f"[Config] API token written to {token_path}")
 
     # Class method: builds a SentinelConfig by reading environment variables
     # @classmethod means this is called on the class itself (SentinelConfig.from_env())
@@ -813,7 +815,7 @@ class SentinelConfig:
         if not token:
             base_dir = Path(os.getenv("SENTINEL_DATA_DIR", str(Path.home() / ".sentinelforge")))
             existing_token_path = base_dir / "api_token"
-            if existing_token_path.exists():
+            if existing_token_path.exists() and not existing_token_path.is_symlink():
                 try:
                     file_token = existing_token_path.read_text().strip()
                     # Sanity check: real tokens are ≥32 url-safe chars.

@@ -61,6 +61,7 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 from core.base.scope import canonical_origin
+from core.base.private_storage import private_directory, private_file
 
 logger = logging.getLogger(__name__)
 
@@ -466,12 +467,20 @@ def save_envelope(envelope: AuthorizationEnvelope) -> Path:
     researcher's attestation."""
     envelope.sign()
     d = _store_dir()
-    d.mkdir(parents=True, exist_ok=True)
+    private_directory(d, parents=True)
     path = d / f"envelope-{envelope.envelope_id}.json"
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(envelope.to_dict(), indent=2))
-    os.chmod(tmp, 0o600)
-    tmp.replace(path)
+    if path.is_symlink():
+        raise OSError("authorization envelope path is a symlink")
+    tmp = d / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        descriptor = private_file(
+            tmp, flags=os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+        )
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            output.write(json.dumps(envelope.to_dict(), indent=2))
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
     logger.info(
         "[authz] saved envelope %s for %s (context=%s)",
         envelope.envelope_id, envelope.target_handle, envelope.context().value,

@@ -31,9 +31,11 @@ import logging
 import os
 import asyncio
 import sqlite3
+from pathlib import Path
 from typing import List, Dict, Optional, Any, Tuple
 
 from core.base.config import get_config
+from core.base.private_storage import private_directory, private_file
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +61,7 @@ class Database:
     def __init__(self):
         config = get_config()
         self.db_path = str(config.storage.db_path)
-        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
+        private_directory(Path(self.db_path).parent, parents=True)
 
         self._initialized = False
         self._init_lock: Optional[asyncio.Lock] = None
@@ -88,6 +90,7 @@ class Database:
                 return
 
             try:
+                os.close(private_file(Path(self.db_path)))
                 self._db_connection = await aiosqlite.connect(self.db_path, timeout=30.0, isolation_level=None)
                 await self._db_connection.execute("PRAGMA journal_mode=WAL;")
                 await self._db_connection.execute("PRAGMA synchronous=NORMAL;")

@@ -7,12 +7,15 @@ Includes backup/restore functionality for safe rollbacks.
 
 import aiosqlite
 import logging
+import os
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 from dataclasses import dataclass
 from typing import List, Optional
 import re
+
+from core.base.private_storage import private_directory, private_file
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +75,7 @@ class MigrationRunner:
 
         # Backup directory (same directory as database)
         self.backup_dir = self.db_path.parent / ".db_backups"
-        self.backup_dir.mkdir(exist_ok=True)
+        private_directory(self.backup_dir)
 
         logger.info(f"[MigrationRunner] Initialized for {db_path}")
         logger.info(f"[MigrationRunner] Migrations directory: {migrations_dir}")
@@ -106,6 +109,7 @@ class MigrationRunner:
         Returns:
             Current version number (0 if no migrations applied yet)
         """
+        os.close(private_file(self.db_path))
         async with aiosqlite.connect(self.db_path) as conn:
             # Check if schema_version table exists
             cursor = await conn.execute(
@@ -204,6 +208,7 @@ class MigrationRunner:
             backup_label = f"v{migration.version - 1}_before_{migration.name}"
             await self.create_backup(label=backup_label)
 
+        os.close(private_file(self.db_path))
         async with aiosqlite.connect(self.db_path) as conn:
             try:
                 # Ensure schema_version table exists
@@ -282,9 +287,17 @@ class MigrationRunner:
         logger.info(f"[MigrationRunner] Creating backup: {backup_path}")
 
         # Use SQLite backup API for atomic copy
-        async with aiosqlite.connect(self.db_path) as source:
-            async with aiosqlite.connect(backup_path) as dest:
-                await source.backup(dest)
+        os.close(private_file(self.db_path, flags=os.O_RDWR))
+        os.close(private_file(
+            backup_path, flags=os.O_RDWR | os.O_CREAT | os.O_EXCL,
+        ))
+        try:
+            async with aiosqlite.connect(self.db_path) as source:
+                async with aiosqlite.connect(backup_path) as dest:
+                    await source.backup(dest)
+        except BaseException:
+            backup_path.unlink(missing_ok=True)
+            raise
 
         logger.info(f"[MigrationRunner] ✅ Backup created: {backup_path}")
 
@@ -308,20 +321,36 @@ class MigrationRunner:
         Args:
             backup_path: Path to the backup file to restore from
         """
-        if not backup_path.exists():
+        if not backup_path.exists() and not backup_path.is_symlink():
             raise FileNotFoundError(f"Backup not found: {backup_path}")
+        os.close(private_file(backup_path, flags=os.O_RDONLY))
 
         logger.info(f"[MigrationRunner] Restoring from backup: {backup_path}")
 
         # Create a safety backup of current state before restoring
         safety_backup = self.db_path.parent / f"{self.db_path.name}.pre_restore"
-        if self.db_path.exists():
-            shutil.copy2(self.db_path, safety_backup)
+        if self.db_path.exists() or self.db_path.is_symlink():
+            os.close(private_file(self.db_path, flags=os.O_RDONLY))
+            safety_created = False
+            try:
+                os.close(private_file(
+                    safety_backup, flags=os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                ))
+                safety_created = True
+                shutil.copyfile(self.db_path, safety_backup)
+            except BaseException:
+                if safety_created:
+                    safety_backup.unlink(missing_ok=True)
+                raise
             logger.info(f"[MigrationRunner] Safety backup created: {safety_backup}")
+        else:
+            os.close(private_file(
+                self.db_path, flags=os.O_RDWR | os.O_CREAT | os.O_EXCL,
+            ))
 
         try:
             # Replace current database with backup
-            shutil.copy2(backup_path, self.db_path)
+            shutil.copyfile(backup_path, self.db_path)
 
             logger.info(f"[MigrationRunner] ✅ Database restored from {backup_path}")
 
@@ -340,8 +369,8 @@ class MigrationRunner:
 
             # Attempt to restore safety backup
             if safety_backup.exists():
-                logger.warning(f"[MigrationRunner] Restoring safety backup")
-                shutil.copy2(safety_backup, self.db_path)
+                logger.warning("[MigrationRunner] Restoring safety backup")
+                shutil.copyfile(safety_backup, self.db_path)
 
             raise
 

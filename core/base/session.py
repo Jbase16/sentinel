@@ -17,6 +17,7 @@
 # - Lifecycle: Create → Run Tools → Analyze → Generate Report → Archive
 #
 
+import os
 import uuid
 import time
 import re
@@ -31,6 +32,7 @@ from core.data.findings_store import FindingsStore  # Stores security vulnerabil
 from core.data.issues_store import IssuesStore  # Stores confirmed issues/exploits
 from core.data.killchain_store import KillchainStore  # Tracks attack progression
 from core.data.evidence_store import EvidenceStore  # Stores raw tool outputs
+from core.base.private_storage import private_directory, private_file
 
 logger = logging.getLogger(__name__)
 
@@ -227,13 +229,17 @@ class ScanSession:
 
             # Get log directory path
             log_dir = cfg.storage.base_dir / cfg.log.log_dir
-            log_dir.mkdir(parents=True, exist_ok=True)
+            private_directory(log_dir, parents=True)
 
             # Generate unique log file path
             self._log_file = _generate_scan_log_path(self.target, log_dir)
 
             # Open file for writing (append mode in case session is resumed)
-            self._log_file_handle = open(self._log_file, 'a', encoding='utf-8')
+            descriptor = private_file(
+                self._log_file,
+                flags=os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_EXCL,
+            )
+            self._log_file_handle = os.fdopen(descriptor, 'a', encoding='utf-8')
 
             # Write session header
             header = f"=== Scan Session: {self.id} ===\n"
@@ -251,9 +257,17 @@ class ScanSession:
 
             logger.info(f"Session log file: {self._log_file}")
         except Exception as e:
-            logger.warning(f"Failed to create session log file: {e}")
+            if self._logging_handler is not None:
+                logging.getLogger().removeHandler(self._logging_handler)
+                self._logging_handler.close()
+                self._logging_handler = None
+            if self._log_file_handle is not None:
+                self._log_file_handle.close()
             self._log_file = None
             self._log_file_handle = None
+            if isinstance(e, OSError):
+                raise
+            logger.warning(f"Failed to create session log file: {e}")
 
     def close_log_file(self) -> None:
         """
