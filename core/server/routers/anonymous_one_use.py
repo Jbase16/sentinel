@@ -8,6 +8,7 @@ to a finding. External H1 targets require a separately reviewed adapter.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -50,12 +51,14 @@ from core.server.routers.derived_artifact import _controlled_origin, _exact_url
 router = APIRouter(tags=["foundry"])
 VAL_ORIGIN = "https://app.sentinel-lab.test:8443"
 WORKFLOW = "anonymous_one_use_experiment"
+RACE_WORKFLOW = "anonymous_one_use_race_experiment"
 _CREATE_URL = VAL_ORIGIN + "/api/public-one-use"
 _ARTIFACT_ID = re.compile(r"aou-[0-9a-f]{24}\Z")
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{24,256}\Z")
 _CANARY = re.compile(r"sentinel-owned-anonymous-[0-9a-f]{32}\Z")
 _MAX_RESPONSE_BYTES = 65_536
 _MAX_REQUESTS = 11
+_MAX_RACE_REQUESTS = 5
 _PROFILE_REF = stable_hash("anonymous_one_use_profile", {
     "schema_version": 1,
     "scenario": "OCB-S26",
@@ -63,6 +66,16 @@ _PROFILE_REF = stable_hash("anonymous_one_use_profile", {
     "create": "POST /api/public-one-use",
     "read": "POST /api/public-one-use/{artifact_id}/reveal",
     "retire": "POST /api/public-one-use/{artifact_id}/retire",
+    "max_views": 1,
+})
+_RACE_PROFILE_REF = stable_hash("anonymous_one_use_profile", {
+    "schema_version": 1,
+    "scenario": "OCB-S26",
+    "target_origin": VAL_ORIGIN,
+    "create": "POST /api/public-one-use",
+    "paired_read": "POST /api/public-one-use/{artifact_id}/race-reveal",
+    "retire": "POST /api/public-one-use/{artifact_id}/retire",
+    "overlap_witness": "X-Lab-Overlap: 2",
     "max_views": 1,
 })
 
@@ -117,11 +130,17 @@ def _retire_url(artifact_id: str) -> str:
     return f"{_CREATE_URL}/{artifact_id}/retire"
 
 
+def _race_url(artifact_id: str) -> str:
+    if _ARTIFACT_ID.fullmatch(artifact_id) is None:
+        raise AnonymousOneUseDenied("val_s26_artifact_id_invalid")
+    return f"{_CREATE_URL}/{artifact_id}/race-reveal"
+
+
 def _exact_val_url(url: str) -> bool:
     if url == _CREATE_URL:
         return True
     match = re.fullmatch(
-        re.escape(_CREATE_URL) + r"/(aou-[0-9a-f]{24})/(?:reveal|retire)", url,
+        re.escape(_CREATE_URL) + r"/(aou-[0-9a-f]{24})/(?:reveal|race-reveal|retire)", url,
     )
     return bool(match and _exact_url(url, VAL_ORIGIN))
 
@@ -238,8 +257,11 @@ def _decode_effect(exchange: AnonymousPhaseExchange) -> DecodedEffect:
     return DecodedEffect.unknown()
 
 
-def _phase_ref(run_ref: str, exchange: AnonymousPhaseExchange) -> str:
-    return stable_hash("anonymous_one_use_phase", {
+def _phase_ref(
+    run_ref: str, exchange: AnonymousPhaseExchange, *,
+    race_pair_id: str | None = None,
+) -> str:
+    evidence = {
         "run_ref": run_ref,
         "phase": exchange.phase,
         "method": exchange.method,
@@ -250,24 +272,36 @@ def _phase_ref(run_ref: str, exchange: AnonymousPhaseExchange) -> str:
         "status": exchange.response_status,
         "response_sha256": hashlib.sha256(exchange.response_body).hexdigest(),
         "transport_state": exchange.transport_state,
-    })
+    }
+    if race_pair_id is not None:
+        evidence["target_race_pair_id"] = race_pair_id
+        evidence["target_overlap_arrivals"] = 2
+    return stable_hash("anonymous_one_use_phase", evidence)
 
 
-async def _run_val_s26(envelope: Any, run_ref: str) -> dict[str, Any]:
+async def _run_val_s26(
+    envelope: Any, run_ref: str, *, race_probe: bool = False,
+) -> dict[str, Any]:
+    profile_ref = _RACE_PROFILE_REF if race_probe else _PROFILE_REF
+    workflow = RACE_WORKFLOW if race_probe else WORKFLOW
+    request_limit = _MAX_RACE_REQUESTS if race_probe else _MAX_REQUESTS
     profile = AnonymousOneUseProfile(
         target_origin=VAL_ORIGIN, run_ref=run_ref,
-        reviewed_profile_ref=_PROFILE_REF, create_method="POST",
+        reviewed_profile_ref=profile_ref, create_method="POST",
         create_url=_CREATE_URL, read_method="POST",
         terminal_mode="explicit_delete", terminal_method="POST",
     )
     budget = ProofBudget(
-        max_total_requests=_MAX_REQUESTS, max_requests_per_endpoint=7,
-        max_cross_object_reads=0, max_privilege_mutations=9, max_creates=2,
+        max_total_requests=request_limit, max_requests_per_endpoint=7,
+        max_cross_object_reads=0,
+        max_privilege_mutations=4 if race_probe else 9,
+        max_creates=1 if race_probe else 2,
         allow_delete=True, allow_real_user_data_access=False,
     )
     pacer = H1RequestPacer(minimum_interval_seconds=1.0)
     phases: list[AnonymousPhaseExchange] = []
     created: list[_Issued] = []
+    overlap_headers: dict[str, tuple[str | None, str | None]] = {}
     count = 0
 
     def in_scope(url: str) -> bool:
@@ -275,14 +309,16 @@ async def _run_val_s26(envelope: Any, run_ref: str) -> dict[str, Any]:
             _exact_val_url(url) and _controlled_origin(VAL_ORIGIN)
             and envelope.is_approved()
             and envelope.authorized_origins == [VAL_ORIGIN]
-            and envelope.permits_workflow(WORKFLOW)
-            and envelope.permits_workflow(f"{WORKFLOW}:{_PROFILE_REF}")
+            and envelope.permits_workflow(workflow)
+            and envelope.permits_workflow(f"{workflow}:{profile_ref}")
             and envelope.authorizes_origin(url)
         )
 
     async def send(
         phase: str, url: str, body: dict[str, str], *, artifact_id: str = "",
         token: str = "", action_class: str = PRIVILEGE_MUTATION,
+        pair_barrier: asyncio.Barrier | None = None,
+        pacer_slot_reserved: bool = False,
     ) -> AnonymousPhaseExchange:
         nonlocal count
         if not in_scope(url) or not _exact_url(url, VAL_ORIGIN):
@@ -294,7 +330,8 @@ async def _run_val_s26(envelope: Any, run_ref: str) -> dict[str, Any]:
         wire_body = json.dumps(body, separators=(",", ":")).encode("utf-8")
         dispatched = False
         try:
-            await pacer.before_request()
+            if not pacer_slot_reserved:
+                await pacer.before_request()
             if not in_scope(url):
                 raise AnonymousOneUseDenied("val_s26_scope_changed")
             admit_egress(url, in_scope)
@@ -308,6 +345,13 @@ async def _run_val_s26(envelope: Any, run_ref: str) -> dict[str, Any]:
                         "Content-Type": "application/json",
                     },
                 )
+                if pair_barrier is not None:
+                    try:
+                        await asyncio.wait_for(pair_barrier.wait(), timeout=5.0)
+                    except (asyncio.BrokenBarrierError, TimeoutError) as exc:
+                        raise AnonymousOneUseDenied("val_s26_pair_not_synchronized") from exc
+                    if not in_scope(url):
+                        raise AnonymousOneUseDenied("val_s26_scope_changed")
                 dispatched = True
                 response = await client.send(request, stream=True, follow_redirects=False)
                 try:
@@ -322,6 +366,11 @@ async def _run_val_s26(envelope: Any, run_ref: str) -> dict[str, Any]:
                         pieces.append(piece)
                     response_body = b"".join(pieces)
                     response_status = response.status_code
+                    if pair_barrier is not None:
+                        overlap_headers[phase] = (
+                            response.headers.get("X-Lab-Overlap"),
+                            response.headers.get("X-Lab-Race-Pair"),
+                        )
                 finally:
                     await response.aclose()
         except AnonymousOneUseDenied:
@@ -346,6 +395,98 @@ async def _run_val_s26(envelope: Any, run_ref: str) -> dict[str, Any]:
         )
 
     try:
+        if race_probe:
+            canary = f"sentinel-owned-anonymous-{secrets.token_hex(16)}"
+            creation = await send(
+                "create_a", _CREATE_URL, {"body": canary},
+                action_class=OWNED_CREATE,
+            )
+            issued = _creation(creation, canary)
+            created.append(issued)
+            artifact = issued.artifact
+            if not _verify_producer(artifact):
+                raise AnonymousOneUseDenied("val_s26_creation_unconfirmed")
+            race_url = _race_url(artifact.artifact_id)
+            await pacer.before_request()
+            barrier = asyncio.Barrier(2)
+            pair = await asyncio.gather(
+                send(
+                    "race_read_a", race_url, {"token": artifact.bearer_token},
+                    artifact_id=artifact.artifact_id, token=artifact.bearer_token,
+                    pair_barrier=barrier, pacer_slot_reserved=True,
+                ),
+                send(
+                    "race_read_b", race_url, {"token": artifact.bearer_token},
+                    artifact_id=artifact.artifact_id, token=artifact.bearer_token,
+                    pair_barrier=barrier, pacer_slot_reserved=True,
+                ),
+                return_exceptions=True,
+            )
+            for item in pair:
+                if isinstance(item, BaseException):
+                    raise item
+            phases.extend(pair)
+            first_overlap, first_pair = overlap_headers.get("race_read_a", (None, None))
+            second_overlap, second_pair = overlap_headers.get("race_read_b", (None, None))
+            if (
+                first_overlap != "2" or second_overlap != "2"
+                or type(first_pair) is not str
+                or re.fullmatch(r"[0-9a-f]{16}", first_pair) is None
+                or second_pair != first_pair
+            ):
+                raise AnonymousOneUseDenied("val_s26_target_overlap_unconfirmed")
+            effects = [_decode_effect(item) for item in pair]
+            content_count = sum(
+                effect.kind == "content" and effect.content == artifact.owned_canary
+                for effect in effects
+            )
+            no_effect_count = sum(effect.kind == "no_effect" for effect in effects)
+            if content_count == 2:
+                verdict = "concurrent_double_reveal_observed_cleanup_unverified"
+            elif content_count == 1 and no_effect_count == 1:
+                verdict = "one_use_honored_under_overlap"
+            else:
+                raise AnonymousOneUseDenied("val_s26_race_effect_ambiguous")
+            retired = await send(
+                "terminal_a", _retire_url(artifact.artifact_id),
+                {"token": issued.cleanup_token}, artifact_id=artifact.artifact_id,
+                token=issued.cleanup_token,
+            )
+            phases.append(retired)
+            if retired.response_status != 200 or _strict_json(retired.response_body) != {"retired": True}:
+                raise AnonymousOneUseDenied("val_s26_retire_unconfirmed")
+            after = await send(
+                "post_terminal_a", _read_url(artifact.artifact_id),
+                {"token": artifact.bearer_token}, artifact_id=artifact.artifact_id,
+                token=artifact.bearer_token,
+            )
+            phases.append(after)
+            if after.response_status != 404 or _strict_json(after.response_body) != {"error": "not_found"}:
+                raise AnonymousOneUseDenied("val_s26_post_retire_effect_ambiguous")
+            all_exchanges = [creation, *phases]
+            if count != _MAX_RACE_REQUESTS or len(all_exchanges) != _MAX_RACE_REQUESTS:
+                raise AnonymousOneUseDenied("val_s26_phase_count_invalid")
+            return {
+                "kind": "anonymous_one_use_race_experiment",
+                "schema_version": 1,
+                "status": "observed",
+                "target_ref": stable_hash("anonymous_one_use_target", VAL_ORIGIN),
+                "run_ref": run_ref,
+                "reviewed_profile_ref": profile_ref,
+                "verdict": verdict,
+                "request_count": count,
+                "phase_refs": [
+                    _phase_ref(
+                        run_ref, item,
+                        race_pair_id=first_pair if item.phase.startswith("race_read_") else None,
+                    )
+                    for item in all_exchanges
+                ],
+                "overlap_arrivals_bound": True,
+                "cleanup_verified": False,
+                "finding_authority": False,
+                "promotion_authority": False,
+            }
         for name in ("a", "b"):
             canary = f"sentinel-owned-anonymous-{secrets.token_hex(16)}"
             creation = await send(
@@ -437,12 +578,31 @@ async def val_s26_profile(_: bool = Depends(verify_sensitive_token)) -> dict[str
     }
 
 
-@router.post("/anonymous-one-use/val-s26-run")
-async def run_val_s26(
+@router.get("/anonymous-one-use/val-s26-race-profile")
+async def val_s26_race_profile(_: bool = Depends(verify_sensitive_token)) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "scenario": "OCB-S26",
+        "target_origin": VAL_ORIGIN,
+        "reviewed_profile_ref": _RACE_PROFILE_REF,
+        "workflow": RACE_WORKFLOW,
+        "maximum_application_requests": _MAX_RACE_REQUESTS,
+        "paired_request_count": 2,
+        "target_overlap_witness": "X-Lab-Overlap: 2 and matching X-Lab-Race-Pair",
+        "cleanup_recovery": "operator_reset_required_after_process_loss",
+        "cleanup_verification": "separate_owned_lab_witness_required",
+        "finding_authority": False,
+        "promotion_authority": False,
+    }
+
+
+async def _run_authorized_val_s26(
     req: RunValAnonymousOneUseRequest,
-    _: bool = Depends(verify_sensitive_token),
+    *, race_probe: bool,
 ) -> dict[str, Any]:
-    if req.target_origin != VAL_ORIGIN or req.reviewed_profile_ref != _PROFILE_REF:
+    profile_ref = _RACE_PROFILE_REF if race_probe else _PROFILE_REF
+    workflow = RACE_WORKFLOW if race_probe else WORKFLOW
+    if req.target_origin != VAL_ORIGIN or req.reviewed_profile_ref != profile_ref:
         raise HTTPException(status_code=409, detail="val_s26_profile_changed")
     if not _controlled_origin(VAL_ORIGIN):
         raise HTTPException(status_code=409, detail="val_s26_origin_uncontrolled")
@@ -450,9 +610,9 @@ async def run_val_s26(
     if envelope is None:
         raise HTTPException(status_code=404, detail="val_s26_envelope_unavailable")
     try:
-        envelope.authorize_action(target_origin=VAL_ORIGIN, workflow=WORKFLOW)
+        envelope.authorize_action(target_origin=VAL_ORIGIN, workflow=workflow)
         envelope.authorize_action(
-            target_origin=VAL_ORIGIN, workflow=f"{WORKFLOW}:{_PROFILE_REF}",
+            target_origin=VAL_ORIGIN, workflow=f"{workflow}:{profile_ref}",
         )
         if (
             envelope.authorized_origins != [VAL_ORIGIN]
@@ -467,7 +627,7 @@ async def run_val_s26(
         "envelope_id": envelope.envelope_id,
         "envelope_signature": envelope.attestation_signature,
         "target_origin": VAL_ORIGIN,
-        "reviewed_profile_ref": _PROFILE_REF,
+        "reviewed_profile_ref": profile_ref,
     })
     store = BehavioralReceiptStore()
     try:
@@ -485,7 +645,7 @@ async def run_val_s26(
             "receipt_id": reservation.receipt.receipt_id,
         })
         try:
-            outcome = await _run_val_s26(envelope, run_ref)
+            outcome = await _run_val_s26(envelope, run_ref, race_probe=race_probe)
         except Exception:
             try:
                 store.abort(
@@ -504,3 +664,19 @@ async def run_val_s26(
         return {"receipt_id": completed.receipt_id, **completed.outcome}
     except (AnonymousOneUseDenied, ReceiptStoreError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/anonymous-one-use/val-s26-run")
+async def run_val_s26(
+    req: RunValAnonymousOneUseRequest,
+    _: bool = Depends(verify_sensitive_token),
+) -> dict[str, Any]:
+    return await _run_authorized_val_s26(req, race_probe=False)
+
+
+@router.post("/anonymous-one-use/val-s26-race-run")
+async def run_val_s26_race(
+    req: RunValAnonymousOneUseRequest,
+    _: bool = Depends(verify_sensitive_token),
+) -> dict[str, Any]:
+    return await _run_authorized_val_s26(req, race_probe=True)

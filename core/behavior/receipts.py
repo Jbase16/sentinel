@@ -5172,6 +5172,59 @@ def redacted_anonymous_one_use_experiment_outcome(
     return dict(value)
 
 
+def redacted_anonymous_one_use_race_experiment_outcome(
+    value: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Persist only bounded S26 race phase refs and a target-bound overlap claim."""
+
+    fields = {
+        "kind", "schema_version", "status", "target_ref", "run_ref",
+        "reviewed_profile_ref", "verdict", "request_count", "phase_refs",
+        "overlap_arrivals_bound", "cleanup_verified", "finding_authority",
+        "promotion_authority",
+    }
+    if not isinstance(value, Mapping) or set(value) != fields:
+        raise ReceiptStoreError("anonymous one-use race outcome fields are invalid")
+    refs = {
+        "target_ref": "anonymous_one_use_target",
+        "run_ref": "anonymous_one_use_run",
+        "reviewed_profile_ref": "anonymous_one_use_profile",
+    }
+    phase_refs = value["phase_refs"]
+    if (
+        value["kind"] != "anonymous_one_use_race_experiment"
+        or type(value["schema_version"]) is not int
+        or value["schema_version"] != 1
+        or value["status"] != "observed"
+        or any(
+            type(value[key]) is not str
+            or re.fullmatch(rf"{prefix}:[0-9a-f]{{64}}", value[key]) is None
+            for key, prefix in refs.items()
+        )
+        or type(value["verdict"]) is not str
+        or value["verdict"] not in {
+            "one_use_honored_under_overlap",
+            "concurrent_double_reveal_observed_cleanup_unverified",
+        }
+        or type(value["request_count"]) is not int
+        or value["request_count"] != 5
+        or type(phase_refs) is not list
+        or len(phase_refs) != 5
+        or len(set(item for item in phase_refs if type(item) is str)) != 5
+        or any(
+            type(item) is not str
+            or re.fullmatch(r"anonymous_one_use_phase:[0-9a-f]{64}", item) is None
+            for item in phase_refs
+        )
+        or value["overlap_arrivals_bound"] is not True
+        or value["cleanup_verified"] is not False
+        or value["finding_authority"] is not False
+        or value["promotion_authority"] is not False
+    ):
+        raise ReceiptStoreError("anonymous one-use race outcome identity is invalid")
+    return dict(value)
+
+
 def redacted_h1_doppler_share_discovery_outcome(
     value: Mapping[str, Any],
 ) -> Dict[str, Any]:
@@ -6121,6 +6174,8 @@ def _redacted_outcome_without_native(
         return redacted_derived_artifact_one_use_experiment_outcome(response)
     if response.get("kind") == "anonymous_one_use_experiment":
         return redacted_anonymous_one_use_experiment_outcome(response)
+    if response.get("kind") == "anonymous_one_use_race_experiment":
+        return redacted_anonymous_one_use_race_experiment_outcome(response)
     if response.get("kind") == "h1_doppler_share_discovery":
         return redacted_h1_doppler_share_discovery_outcome(response)
     if response.get("kind") == "h1_doppler_share_trial_create":
