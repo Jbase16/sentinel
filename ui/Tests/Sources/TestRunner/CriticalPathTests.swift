@@ -503,6 +503,187 @@ final class CriticalPathTests: XCTestCase {
         XCTAssertNil(body["signup_execution_envelope_id"])
     }
 
+    func testAccountlessScanSelectionRequiresExactAuthorityAndTarget() throws {
+        func envelope(
+            id: String = String(repeating: "a", count: 32),
+            handle: String, origin: String, workflows: [String]
+        ) throws -> FoundryAuthorizationEnvelope {
+            let data = try JSONSerialization.data(withJSONObject: [
+                "envelope_id": id,
+                "researcher_identity": "researcher",
+                "target_handle": handle,
+                "authorized_origins": [origin],
+                "allowed_workflows": workflows,
+                "authorization_basis": "reviewed owned experiment",
+                "disclosure_attestation": true,
+                "max_accounts_per_service": 1,
+                "legal_posture": "approved",
+                "created_at": Date().timeIntervalSince1970,
+                "expires_at": Date().timeIntervalSince1970 + 3600,
+                "context": "approved",
+            ])
+            return try JSONDecoder().decode(FoundryAuthorizationEnvelope.self, from: data)
+        }
+
+        let share = try envelope(
+            handle: "doppler", origin: AccountlessScanSelection.shareOrigin,
+            workflows: AccountlessScanSelection.requiredWorkflows(for: .h1DopplerShare)
+        )
+        func shareProfile(
+            target: String = AccountlessScanSelection.shareTarget,
+            handle: String = "doppler", scope: [String] = [],
+            hasBountyJSON: Bool = false,
+            selected: FoundryAuthorizationEnvelope? = nil,
+            expectedId: String? = nil, headerName: String? = nil
+        ) -> BehavioralOneClickProfile? {
+            AccountlessScanSelection.profile(
+                mode: .h1DopplerShare, target: target, handle: handle,
+                hasBountyJSON: hasBountyJSON, manualScope: scope,
+                envelope: selected ?? share, expectedEnvelopeId: expectedId,
+                identityHeaderName: headerName
+            )
+        }
+        let admittedShare = try XCTUnwrap(shareProfile(expectedId: share.envelopeId))
+        XCTAssertEqual(admittedShare.completion, .behavioralPhaseOnly)
+        XCTAssertNil(admittedShare.sourcePersonaId)
+        XCTAssertNil(admittedShare.peerPersonaId)
+        XCTAssertEqual(
+            AccountlessScanSelection.effectiveScope(
+                for: .h1DopplerShare, manualScope: []
+            ), []
+        )
+        XCTAssertNil(shareProfile(target: "https://share.doppler.com"))
+        XCTAssertNil(shareProfile(target: "https://share.doppler.com/private"))
+        XCTAssertNil(shareProfile(handle: "other"))
+        XCTAssertNil(shareProfile(scope: ["https://share.doppler.com/private"]))
+        XCTAssertNil(shareProfile(hasBountyJSON: true))
+        XCTAssertNotNil(shareProfile(headerName: "X-HackerOne-Research"))
+        XCTAssertNil(shareProfile(headerName: "X-Bug-Bounty"))
+        XCTAssertNil(shareProfile(expectedId: String(repeating: "b", count: 32)))
+        let incompleteShare = try envelope(
+            handle: "doppler", origin: AccountlessScanSelection.shareOrigin,
+            workflows: [AccountlessScanSelection.shareCreateWorkflow]
+        )
+        XCTAssertNil(shareProfile(selected: incompleteShare))
+
+        let val = try envelope(
+            handle: "owned-val", origin: AccountlessScanSelection.valOrigin,
+            workflows: AccountlessScanSelection.requiredWorkflows(for: .valS26Race)
+        )
+        func valProfile(
+            target: String = AccountlessScanSelection.valTarget,
+            handle: String = "", scope: [String] = [],
+            selected: FoundryAuthorizationEnvelope? = nil
+        ) -> BehavioralOneClickProfile? {
+            AccountlessScanSelection.profile(
+                mode: .valS26Race, target: target, handle: handle,
+                hasBountyJSON: false, manualScope: scope,
+                envelope: selected ?? val
+            )
+        }
+        let admittedVal = try XCTUnwrap(valProfile())
+        XCTAssertEqual(admittedVal.completion, .behavioralPhaseOnly)
+        XCTAssertNil(admittedVal.sourcePersonaId)
+        XCTAssertNil(admittedVal.peerPersonaId)
+        XCTAssertEqual(
+            AccountlessScanSelection.effectiveScope(for: .valS26Race, manualScope: []),
+            [AccountlessScanSelection.valOrigin]
+        )
+        XCTAssertNil(valProfile(target: AccountlessScanSelection.valOrigin))
+        XCTAssertNil(valProfile(handle: "doppler"))
+        XCTAssertNil(valProfile(scope: ["https://app.sentinel-lab.test:8443/api/"]))
+        let incompleteVal = try envelope(
+            handle: "owned-val", origin: AccountlessScanSelection.valOrigin,
+            workflows: [AccountlessScanSelection.valRaceWorkflow]
+        )
+        XCTAssertNil(valProfile(selected: incompleteVal))
+        XCTAssertTrue(BehavioralOneClickMode.h1DopplerShare.isBoundedAccountless)
+        XCTAssertTrue(BehavioralOneClickMode.valS26Race.isBoundedAccountless)
+        XCTAssertFalse(BehavioralOneClickMode.pairedPersona.isBoundedAccountless)
+    }
+
+    func testAccountlessScanPayloadsArePhaseOnly() throws {
+        let envelopeId = String(repeating: "c", count: 32)
+        func body(
+            mode: BehavioralOneClickMode, target: String, scope: [String]?,
+            handle: String?, headers: [String: String]?
+        ) throws -> [String: Any] {
+            try SentinelAPIClient.scanStartBody(
+                target: target, modules: ["stale-tool"], mode: "bug_bounty",
+                personas: [["name": "stale-persona"]], oob: ["stale": true],
+                scope: scope, scopeStrict: false, bountyHandle: handle,
+                bountyJSON: nil, h1ScopeReviewEnvelopeId: nil,
+                authorizationEnvelopeId: nil, signupExecutionEnvelopeId: nil,
+                identityHeaders: headers,
+                behavioralOneClick: BehavioralOneClickProfile(
+                    mode: mode, completion: .behavioralPhaseOnly,
+                    envelopeId: envelopeId
+                )
+            )
+        }
+        let share = try body(
+            mode: .h1DopplerShare, target: AccountlessScanSelection.shareTarget,
+            scope: nil, handle: "doppler",
+            headers: ["X-HackerOne-Research": "owned-researcher"]
+        )
+        let val = try body(
+            mode: .valS26Race, target: AccountlessScanSelection.valTarget,
+            scope: [AccountlessScanSelection.valOrigin], handle: nil,
+            headers: ["X-Bug-Bounty": "stale-researcher"]
+        )
+        for (mode, request) in [
+            (BehavioralOneClickMode.h1DopplerShare, share),
+            (.valS26Race, val),
+        ] {
+            let profile = try XCTUnwrap(request["behavioral_one_click"] as? [String: Any])
+            XCTAssertEqual(profile.count, 3)
+            XCTAssertEqual(profile["mode"] as? String, mode.rawValue)
+            XCTAssertEqual(profile["completion"] as? String, "behavioral_phase_only")
+            XCTAssertEqual(profile["envelope_id"] as? String, envelopeId)
+            XCTAssertNil(profile["source_persona_id"])
+            XCTAssertNil(profile["peer_persona_id"])
+            XCTAssertEqual(request["force"] as? Bool, false)
+            XCTAssertEqual(request["scope_strict"] as? Bool, true)
+            XCTAssertNil(request["modules"])
+            XCTAssertNil(request["personas"])
+            XCTAssertNil(request["oob"])
+            XCTAssertNil(SentinelAPIClient.boundedAccountlessPayload(
+                BehavioralOneClickProfile(
+                    mode: mode, completion: .continueScan,
+                    envelopeId: envelopeId
+                )
+            ))
+            XCTAssertNil(SentinelAPIClient.boundedAccountlessPayload(
+                BehavioralOneClickProfile(
+                    mode: mode, completion: .behavioralPhaseOnly,
+                    envelopeId: envelopeId,
+                    sourcePersonaId: String(repeating: "d", count: 32)
+                )
+            ))
+        }
+        XCTAssertNil(share["scope"])
+        XCTAssertEqual(share["identity_headers"] as? [String: String],
+                       ["X-HackerOne-Research": "owned-researcher"])
+        XCTAssertEqual(val["scope"] as? [String], [AccountlessScanSelection.valOrigin])
+        XCTAssertNil(val["identity_headers"])
+        XCTAssertThrowsError(try body(
+            mode: .h1DopplerShare, target: AccountlessScanSelection.shareTarget,
+            scope: nil, handle: "doppler",
+            headers: ["X-Bug-Bounty": "stale-researcher"]
+        ))
+        let ordinary = try SentinelAPIClient.scanStartBody(
+            target: "https://example.test", modules: ["ordinary-tool"],
+            mode: "standard", personas: nil, oob: nil, scope: nil,
+            scopeStrict: true, bountyHandle: nil, bountyJSON: nil,
+            h1ScopeReviewEnvelopeId: nil, authorizationEnvelopeId: nil,
+            signupExecutionEnvelopeId: nil, identityHeaders: nil,
+            behavioralOneClick: nil
+        )
+        XCTAssertEqual(ordinary["force"] as? Bool, true)
+        XCTAssertEqual(ordinary["modules"] as? [String], ["ordinary-tool"])
+        XCTAssertNil(ordinary["scope_strict"])
+    }
+
     func testFoundryClientSignsExactH1AccountURLs() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [FoundryEnvelopeCaptureProtocol.self]

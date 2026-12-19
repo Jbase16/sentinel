@@ -12,8 +12,13 @@ public enum BehavioralOneClickMode: String, Codable, CaseIterable, Identifiable,
     case roleMonotonicity = "role_monotonicity"
     case anonymousPassive = "anonymous_passive"
     case h1DerivedArtifactCapture = "h1_derived_artifact_capture"
+    case h1DopplerShare = "h1_doppler_share"
+    case valS26Race = "val_s26_race"
 
     public var id: String { rawValue }
+    public var isBoundedAccountless: Bool {
+        self == .h1DopplerShare || self == .valS26Race
+    }
 
     public var displayName: String {
         switch self {
@@ -21,6 +26,8 @@ public enum BehavioralOneClickMode: String, Codable, CaseIterable, Identifiable,
         case .roleMonotonicity: return "Role lifecycle"
         case .anonymousPassive: return "Anonymous passive"
         case .h1DerivedArtifactCapture: return "H1 leads"
+        case .h1DopplerShare: return "Doppler Share"
+        case .valS26Race: return "VAL one-use race"
         }
     }
 }

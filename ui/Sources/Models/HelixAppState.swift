@@ -863,7 +863,9 @@ public class HelixAppState: ObservableObject {
                 print("[AppState] apiClient.startScan succeeded")
 
                 // Auto-open target if Ghost Protocol is active
-                if self.isGhostActive, let url = URL(string: target),
+                if self.isGhostActive,
+                    behavioralOneClick?.mode.isBoundedAccountless != true,
+                    let url = URL(string: target),
                     ["http", "https"].contains(url.scheme?.lowercased())
                 {
                     await MainActor.run {

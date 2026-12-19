@@ -113,6 +113,97 @@ enum CrossPrincipalScanEnvelopeSelection {
     }
 }
 
+enum AccountlessScanSelection {
+    static let shareTarget = "https://share.doppler.com/"
+    static let shareOrigin = "https://share.doppler.com"
+    static let valTarget = "https://app.sentinel-lab.test:8443/api/public-one-use"
+    static let valOrigin = "https://app.sentinel-lab.test:8443"
+    static let shareCreateWorkflow =
+        "h1_doppler_share_scan_create_v1:h1_doppler_share_trial:6ae7d9765425efa2f9d73541b9954401d4ca4d83aa5e49f404e1c379ae726550"
+    static let shareEffectWorkflow =
+        "h1_doppler_share_scan_effect_v1:h1_doppler_share_race_effect:846ba3b3504f7d403c2977036b850eaceb0e241eb6cccb4d46efae4a3cd8a9d2"
+    static let valRaceWorkflow = "anonymous_one_use_race_experiment"
+    static let valRaceProfileWorkflow =
+        "anonymous_one_use_race_experiment:anonymous_one_use_profile:b758172fae195361d301ef59a86712f21e332ec7ecffbe29b786f072072821f1"
+
+    static func manualRules(_ raw: [String]) -> [String] {
+        raw.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+    }
+
+    static func requiredWorkflows(for mode: BehavioralOneClickMode) -> [String] {
+        switch mode {
+        case .h1DopplerShare:
+            return [shareCreateWorkflow, shareEffectWorkflow]
+        case .valS26Race:
+            return [valRaceWorkflow, valRaceProfileWorkflow]
+        default:
+            return []
+        }
+    }
+
+    static func effectiveScope(
+        for mode: BehavioralOneClickMode, manualScope: [String]
+    ) -> [String]? {
+        switch mode {
+        case .h1DopplerShare:
+            return manualScope.isEmpty || manualScope == [shareOrigin]
+                ? manualScope : nil
+        case .valS26Race:
+            return manualScope.isEmpty || manualScope == [valOrigin]
+                ? [valOrigin] : nil
+        default:
+            return nil
+        }
+    }
+
+    static func configurationValid(
+        mode: BehavioralOneClickMode, target: String, handle: String,
+        hasBountyJSON: Bool, manualScope: [String],
+        identityHeaderName: String? = nil
+    ) -> Bool {
+        guard !hasBountyJSON,
+              effectiveScope(for: mode, manualScope: manualScope) != nil else {
+            return false
+        }
+        switch mode {
+        case .h1DopplerShare:
+            return target == shareTarget && handle == "doppler"
+                && (identityHeaderName == nil
+                    || identityHeaderName == "X-HackerOne-Research")
+        case .valS26Race:
+            return target == valTarget && handle.isEmpty
+        default:
+            return false
+        }
+    }
+
+    static func profile(
+        mode: BehavioralOneClickMode, target: String, handle: String,
+        hasBountyJSON: Bool, manualScope: [String],
+        envelope: FoundryAuthorizationEnvelope?, expectedEnvelopeId: String? = nil,
+        identityHeaderName: String? = nil
+    ) -> BehavioralOneClickProfile? {
+        guard configurationValid(
+            mode: mode, target: target, handle: handle,
+            hasBountyJSON: hasBountyJSON, manualScope: manualScope,
+            identityHeaderName: identityHeaderName
+        ), let envelope,
+              (expectedEnvelopeId == nil || envelope.envelopeId == expectedEnvelopeId),
+              envelope.isApproved, !envelope.isExpired,
+              envelope.authorizedOrigins == [
+                mode == .h1DopplerShare ? shareOrigin : valOrigin
+              ],
+              envelope.targetHandle == (mode == .h1DopplerShare ? "doppler" : "owned-val"),
+              requiredWorkflows(for: mode).allSatisfy({ envelope.permits(workflow: $0) })
+        else { return nil }
+        return BehavioralOneClickProfile(
+            mode: mode, completion: .behavioralPhaseOnly,
+            envelopeId: envelope.envelopeId
+        )
+    }
+}
+
 enum H1CaptureScanSelection {
     static func admits(
         envelope: FoundryAuthorizationEnvelope,
@@ -434,7 +525,9 @@ struct ScanControlView: View {
                     .disabled(
                         scanTarget.isEmpty
                             || !backend.isRunning
-                            || (toolSelectionMode == .custom && selectedTools.isEmpty)
+                            || (toolSelectionMode == .custom && selectedTools.isEmpty
+                                && !(selectedMode == .bugBounty && behavioralEnabled
+                                    && behavioralProfileMode.isBoundedAccountless))
                             || (behavioralEnabled && behavioralProfile == nil)
                     )
                     .onAppear {
@@ -486,13 +579,16 @@ struct ScanControlView: View {
         if !scanTarget.isEmpty && backend.isRunning {
             print("[ScanControlView] Guard passed, proceeding to start scan")
             // Conditional branch.
-            if toolSelectionMode == .custom && selectedTools.isEmpty {
+            let boundedAccountless = selectedMode == .bugBounty
+                && behavioralEnabled && behavioralProfileMode.isBoundedAccountless
+            if toolSelectionMode == .custom && selectedTools.isEmpty
+                && !boundedAccountless {
                 showToolConfig = true
                 return
             }
             let modules: [String]
             // Switch over value.
-            switch toolSelectionMode {
+            switch boundedAccountless ? .scheduler : toolSelectionMode {
             case .scheduler:
                 modules = []
             case .custom:
@@ -504,22 +600,20 @@ struct ScanControlView: View {
 
             let personasTrimmed = personasJSON.trimmingCharacters(in: .whitespacesAndNewlines)
             let parsedPersonas = parseJSONArray(personasJSON)
-            if !personasTrimmed.isEmpty && parsedPersonas == nil {
+            if !boundedAccountless && !personasTrimmed.isEmpty && parsedPersonas == nil {
                 print("[ScanControlView] Aborting startScan: invalid Personas JSON")
                 return
             }
 
             let oobTrimmed = oobJSON.trimmingCharacters(in: .whitespacesAndNewlines)
             let parsedOob = parseJSONDict(oobJSON)
-            if !oobTrimmed.isEmpty && parsedOob == nil {
+            if !boundedAccountless && !oobTrimmed.isEmpty && parsedOob == nil {
                 print("[ScanControlView] Aborting startScan: invalid OOB JSON")
                 return
             }
 
             // Collect non-blank scope rules from appState
-            let scopeLines = appState.scopeRules
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+            let scopeLines = AccountlessScanSelection.manualRules(appState.scopeRules)
 
             let bountyHandle = appState.bountyHandle.trimmingCharacters(in: .whitespacesAndNewlines)
             let bountyJSONTrimmed = appState.bountyJSONConfig.trimmingCharacters(
@@ -576,10 +670,15 @@ struct ScanControlView: View {
                 target: scanTarget,
                 modules: modules,
                 mode: selectedMode,
-                personas: parsedPersonas,
-                oob: parsedOob,
-                scope: (isBounty && !scopeLines.isEmpty) ? scopeLines : nil,
-                scopeStrict: isBounty ? appState.scopeStrict : false,
+                personas: boundedAccountless ? nil : parsedPersonas,
+                oob: boundedAccountless ? nil : parsedOob,
+                scope: boundedAccountless
+                    ? AccountlessScanSelection.effectiveScope(
+                        for: behavioralProfileMode, manualScope: scopeLines
+                      )
+                    : ((isBounty && !scopeLines.isEmpty) ? scopeLines : nil),
+                scopeStrict: boundedAccountless ? true
+                    : (isBounty ? appState.scopeStrict : false),
                 bountyHandle: (isBounty && !bountyHandle.isEmpty) ? bountyHandle : nil,
                 bountyJSON: isBounty ? parsedBountyJSON : nil,
                 h1ScopeReviewEnvelopeId: (isBounty && !behavioralEnabled
@@ -590,7 +689,8 @@ struct ScanControlView: View {
                 signupExecutionEnvelopeId: (electionEnvelopeId.isEmpty
                     || signupExecutionEnvelopeId.isEmpty)
                     ? nil : signupExecutionEnvelopeId,
-                identityHeaders: identityHeaders,
+                identityHeaders: boundedAccountless && behavioralProfileMode == .valS26Race
+                    ? nil : identityHeaders,
                 behavioralOneClick: isBounty ? behavioralProfile : nil
             )
         } else {
@@ -606,6 +706,23 @@ struct ScanControlView: View {
               !behavioralEnvelopeId.isEmpty
         else {
             return nil
+        }
+        if behavioralProfileMode.isBoundedAccountless {
+            return AccountlessScanSelection.profile(
+                mode: behavioralProfileMode, target: scanTarget,
+                handle: appState.bountyHandle.trimmingCharacters(
+                    in: .whitespacesAndNewlines
+                ),
+                hasBountyJSON: !appState.bountyJSONConfig.trimmingCharacters(
+                    in: .whitespacesAndNewlines
+                ).isEmpty,
+                manualScope: AccountlessScanSelection.manualRules(appState.scopeRules),
+                envelope: selectedBehavioralEnvelope,
+                expectedEnvelopeId: behavioralEnvelopeId,
+                identityHeaderName: researchHandle.trimmingCharacters(
+                    in: .whitespacesAndNewlines
+                ).isEmpty ? nil : researchHeaderName
+            )
         }
         if behavioralProfileMode == .anonymousPassive {
             return BehavioralOneClickProfile(
@@ -753,13 +870,39 @@ private struct BehavioralOneClickStatusBanner: View {
                 .red
             )
         case "aborted":
-            return ("Behavioral phase aborted safely", "stop.circle.fill", .orange)
+            return summary.ownedStatePossible == true
+                ? ("Behavioral phase aborted; owned state may remain", "stop.circle.fill", .orange)
+                : ("Behavioral phase aborted", "stop.circle.fill", .orange)
         default:
             return ("Behavioral phase failed", "xmark.octagon.fill", .red)
         }
     }
 
     private var detail: String? {
+        if summary.profileMode == "h1_doppler_share" {
+            switch summary.resultStatus {
+            case "paired_read_denied_observed":
+                return "One owned read succeeded; the paired read was denied. No finding or cleanup proof."
+            case "concurrent_double_read_candidate_cleanup_unverified":
+                return "Two owned reads returned. Candidate only; server overlap and cleanup are unverified."
+            case "aborted":
+                return summary.ownedStatePossible == true
+                    ? "Attempt aborted; an owned Share may remain. Review the private receipt."
+                    : "Attempt aborted before a confirmed effect. Review the private receipt."
+            default:
+                break
+            }
+        }
+        if summary.profileMode == "val_s26_race" {
+            switch summary.observationClassification {
+            case "one_use_honored_under_overlap":
+                return "Owned lab: one-use access held under the paired read. No bounty finding."
+            case "concurrent_double_reveal_observed_cleanup_unverified":
+                return "Owned lab: both paired reads returned the canary. No bounty finding."
+            default:
+                break
+            }
+        }
         if let reason = summary.reason, !reason.isEmpty {
             return reason
         }
@@ -2025,6 +2168,8 @@ private struct AdvancedScanConfigView: View {
 
     private var requiredBehavioralWorkflows: [String] {
         switch behavioralProfileMode {
+        case .h1DopplerShare, .valS26Race:
+            return AccountlessScanSelection.requiredWorkflows(for: behavioralProfileMode)
         case .anonymousPassive:
             return [Self.passiveVisibilityWorkflow]
         case .roleMonotonicity:
@@ -2041,7 +2186,23 @@ private struct AdvancedScanConfigView: View {
 
     private var eligibleBehavioralEnvelopes: [FoundryAuthorizationEnvelope] {
         availableEnvelopes.filter { envelope in
-            envelope.isApproved
+            if behavioralProfileMode.isBoundedAccountless {
+                return AccountlessScanSelection.profile(
+                    mode: behavioralProfileMode, target: scanTarget,
+                    handle: appState.bountyHandle.trimmingCharacters(
+                        in: .whitespacesAndNewlines
+                    ),
+                    hasBountyJSON: !appState.bountyJSONConfig.trimmingCharacters(
+                        in: .whitespacesAndNewlines
+                    ).isEmpty,
+                    manualScope: AccountlessScanSelection.manualRules(appState.scopeRules),
+                    envelope: envelope,
+                    identityHeaderName: researchHandle.trimmingCharacters(
+                        in: .whitespacesAndNewlines
+                    ).isEmpty ? nil : researchHeaderName
+                ) != nil
+            }
+            return envelope.isApproved
                 && !envelope.isExpired
                 && envelope.authorizes(urlOrOrigin: scanTarget)
                 && (behavioralProfileMode != .h1DerivedArtifactCapture
@@ -2173,11 +2334,37 @@ private struct AdvancedScanConfigView: View {
         if scanMode != .bugBounty {
             return "Behavioral one-click is available only in Bug Bounty mode."
         }
+        if behavioralProfileMode.isBoundedAccountless &&
+            !AccountlessScanSelection.configurationValid(
+                mode: behavioralProfileMode, target: scanTarget,
+                handle: appState.bountyHandle.trimmingCharacters(
+                    in: .whitespacesAndNewlines
+                ),
+                hasBountyJSON: !appState.bountyJSONConfig.trimmingCharacters(
+                    in: .whitespacesAndNewlines
+                ).isEmpty,
+                manualScope: AccountlessScanSelection.manualRules(appState.scopeRules),
+                identityHeaderName: researchHandle.trimmingCharacters(
+                    in: .whitespacesAndNewlines
+                ).isEmpty ? nil : researchHeaderName
+            ) {
+            switch behavioralProfileMode {
+            case .h1DopplerShare:
+                return "Use Target https://share.doppler.com/, HackerOne handle doppler, and no extra scope rules or only https://share.doppler.com. Clear normalized HackerOne JSON; select X-HackerOne-Research if an attribution handle is set."
+            case .valS26Race:
+                return "Use Target https://app.sentinel-lab.test:8443/api/public-one-use, no HackerOne handle or JSON, and no extra scope rules or only the VAL origin."
+            default:
+                return nil
+            }
+        }
         if eligibleBehavioralEnvelopes.isEmpty {
             return "No approved envelope authorizes this target and behavioral workflow."
         }
         if behavioralEnvelopeId.isEmpty {
             return "Select an approved authorization envelope."
+        }
+        if behavioralProfileMode.isBoundedAccountless {
+            return nil
         }
         if behavioralProfileMode == .anonymousPassive {
             return nil
@@ -2268,7 +2455,7 @@ private struct AdvancedScanConfigView: View {
                     Text(mode.displayName).tag(mode)
                 }
             }
-            .pickerStyle(.segmented)
+            .pickerStyle(.menu)
             .disabled(!behavioralEnabled)
 
             Picker("Envelope", selection: $behavioralEnvelopeId) {
@@ -2283,7 +2470,8 @@ private struct AdvancedScanConfigView: View {
             .pickerStyle(.menu)
             .disabled(!behavioralEnabled)
 
-            if behavioralProfileMode != .anonymousPassive {
+            if behavioralProfileMode != .anonymousPassive
+                && !behavioralProfileMode.isBoundedAccountless {
                 HStack(spacing: 12) {
                     Picker("Source", selection: $behavioralSourcePersonaId) {
                         Text("Select Alice").tag("")
@@ -2311,10 +2499,17 @@ private struct AdvancedScanConfigView: View {
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 }
-            } else {
+            } else if behavioralProfileMode == .anonymousPassive {
                 Label(
                     "No persona or authenticated session will be used. The backend permits only bounded same-origin GET requests.",
                     systemImage: "eye"
+                )
+                .font(.caption2)
+                .foregroundColor(.secondary)
+            } else {
+                Label(
+                    "Uses one signed envelope and bounded accountless HTTP requests. No personas, ordinary tools, or native browser window are started by this profile.",
+                    systemImage: "link"
                 )
                 .font(.caption2)
                 .foregroundColor(.secondary)
@@ -2396,6 +2591,10 @@ private struct AdvancedScanConfigView: View {
 
     private var behavioralProfileDescription: String {
         switch behavioralProfileMode {
+        case .h1DopplerShare:
+            return "Creates one owned, one-view Doppler Share and measures one paired first read under current HackerOne scope."
+        case .valS26Race:
+            return "Measures the paired one-use read on the owned VAL lab, then retires its synthetic artifact."
         case .anonymousPassive:
             return "Observes already-public same-origin pages without authentication, adaptive execution, or ordinary scan tools."
         case .roleMonotonicity:
@@ -2409,6 +2608,10 @@ private struct AdvancedScanConfigView: View {
 
     private var behavioralReadyDescription: String {
         switch behavioralProfileMode {
+        case .h1DopplerShare:
+            return "Ready for one bounded Share create and paired read. A denial or abort is not a finding; cleanup is unverified."
+        case .valS26Race:
+            return "Ready for the owned lab paired read under its exact origin scope and five-request budget."
         case .anonymousPassive:
             return "Ready. The backend will revalidate the origin, passive workflow, scope, and 15-request zero-mutation budget before traffic."
         case .roleMonotonicity:
@@ -2422,6 +2625,10 @@ private struct AdvancedScanConfigView: View {
 
     private var behavioralAuthorityDescription: String {
         switch behavioralProfileMode {
+        case .h1DopplerShare:
+            return "The backend rechecks the signed workflows, exact Share scope, current HackerOne policy, and each request. A double read remains a candidate pending independent proof."
+        case .valS26Race:
+            return "The backend accepts only the owned VAL origin and signed race workflows. Lab observations do not become bounty findings."
         case .anonymousPassive:
             return "This selection does not create authority. It passes only the existing signed envelope; passive observations cannot become adaptive findings or receipts."
         case .roleMonotonicity:

@@ -154,6 +154,7 @@ public struct BehavioralOneClickPhaseSummary: Decodable, Equatable {
     public let cleanupStepsCompleted: Int?
     public let profileMode: String?
     public let observationClassification: String?
+    public let ownedStatePossible: Bool?
     public let observationCount: Int?
     public let adaptiveExecutionStatus: String?
     public let independentProofStatus: String?
@@ -172,6 +173,7 @@ public struct BehavioralOneClickPhaseSummary: Decodable, Equatable {
         case cleanupStepsCompleted = "cleanup_steps_completed"
         case profileMode = "profile_mode"
         case observationClassification = "observation_classification"
+        case ownedStatePossible = "owned_state_possible"
         case observationCount = "observation_count"
         case adaptiveExecutionStatus = "adaptive_execution_status"
         case independentProofStatus = "independent_proof_status"

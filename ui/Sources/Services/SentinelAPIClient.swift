@@ -128,6 +128,128 @@ public struct SentinelAPIClient: Sendable {
 
     // MARK: - Scan Operations
 
+    static func boundedAccountlessPayload(
+        _ selected: BehavioralOneClickProfile
+    ) -> [String: Any]? {
+        guard selected.mode.isBoundedAccountless,
+              selected.completion == .behavioralPhaseOnly,
+              selected.sourcePersonaId == nil,
+              selected.peerPersonaId == nil,
+              selected.peerTargetURL == nil,
+              selected.roleMonotonicityJSON == nil else { return nil }
+        return [
+            "mode": selected.mode.rawValue,
+            "completion": selected.completion.rawValue,
+            "envelope_id": selected.envelopeId,
+        ]
+    }
+
+    static func scanStartBody(
+        target: String, modules: [String], mode: String,
+        personas: [[String: Any]]?, oob: [String: Any]?,
+        scope: [String]?, scopeStrict: Bool,
+        bountyHandle: String?, bountyJSON: [String: Any]?,
+        h1ScopeReviewEnvelopeId: String?, authorizationEnvelopeId: String?,
+        signupExecutionEnvelopeId: String?, identityHeaders: [String: String]?,
+        behavioralOneClick: BehavioralOneClickProfile?
+    ) throws -> [String: Any] {
+        let bounded = behavioralOneClick?.mode.isBoundedAccountless == true
+        if bounded && mode != "bug_bounty" {
+            throw APIError.serverError(
+                code: "BEHAVIORAL_PROFILE_INVALID",
+                message: "Accountless experiment requires Bug Bounty scan mode."
+            )
+        }
+        var body: [String: Any] = [
+            "target": target, "force": !bounded, "mode": mode,
+        ]
+        if !bounded && !modules.isEmpty {
+            body["modules"] = modules
+        }
+        if !bounded, let personas, !personas.isEmpty {
+            body["personas"] = personas
+        }
+        if !bounded, let oob, !oob.isEmpty {
+            body["oob"] = oob
+        }
+        if let scope, !scope.isEmpty {
+            body["scope"] = scope
+        }
+        if bounded || (scopeStrict && scope?.isEmpty == false) {
+            body["scope_strict"] = true
+        }
+        if let bountyHandle, !bountyHandle.isEmpty {
+            body["bounty_handle"] = bountyHandle
+        }
+        if let bountyJSON, !bountyJSON.isEmpty {
+            body["bounty_json"] = bountyJSON
+        }
+        if let h1ScopeReviewEnvelopeId, !h1ScopeReviewEnvelopeId.isEmpty {
+            body["h1_scope_review_envelope_id"] = h1ScopeReviewEnvelopeId
+        }
+        if let authorizationEnvelopeId, !authorizationEnvelopeId.isEmpty {
+            body["authorization_envelope_id"] = authorizationEnvelopeId
+        }
+        if let signupExecutionEnvelopeId, !signupExecutionEnvelopeId.isEmpty {
+            body["signup_execution_envelope_id"] = signupExecutionEnvelopeId
+        }
+        if behavioralOneClick?.mode == .h1DopplerShare,
+           let identityHeaders, !identityHeaders.isEmpty {
+            guard identityHeaders.count == 1,
+                  let name = identityHeaders.keys.first,
+                  name.caseInsensitiveCompare("X-HackerOne-Research") == .orderedSame else {
+                throw APIError.serverError(
+                    code: "BEHAVIORAL_PROFILE_INVALID",
+                    message: "Doppler Share accepts only X-HackerOne-Research attribution."
+                )
+            }
+            body["identity_headers"] = identityHeaders
+        } else if behavioralOneClick?.mode != .valS26Race,
+                  let identityHeaders, !identityHeaders.isEmpty {
+            body["identity_headers"] = identityHeaders
+        }
+        if let behavioralOneClick, behavioralOneClick.mode.isBoundedAccountless {
+            guard let accountlessProfile = Self.boundedAccountlessPayload(
+                behavioralOneClick
+            ) else {
+                throw APIError.serverError(
+                    code: "BEHAVIORAL_PROFILE_INVALID",
+                    message: "Accountless scan profile must use one envelope and phase-only completion."
+                )
+            }
+            body["behavioral_one_click"] = accountlessProfile
+        }
+        if let behavioralOneClick, !behavioralOneClick.mode.isBoundedAccountless {
+            var profile: [String: Any] = [
+                "mode": behavioralOneClick.mode.rawValue,
+                "completion": behavioralOneClick.completion.rawValue,
+                "envelope_id": behavioralOneClick.envelopeId,
+            ]
+            if let source = behavioralOneClick.sourcePersonaId {
+                profile["source_persona_id"] = source
+            }
+            if let peer = behavioralOneClick.peerPersonaId {
+                profile["peer_persona_id"] = peer
+            }
+            if let peerTargetURL = behavioralOneClick.peerTargetURL {
+                profile["peer_target_url"] = peerTargetURL
+            }
+            if let rawRole = behavioralOneClick.roleMonotonicityJSON {
+                guard let data = rawRole.data(using: .utf8),
+                      let role = try? JSONSerialization.jsonObject(with: data),
+                      let roleObject = role as? [String: Any] else {
+                    throw APIError.serverError(
+                        code: "BEHAVIORAL_PROFILE_INVALID",
+                        message: "Role lifecycle specification must be a JSON object."
+                    )
+                }
+                profile["role_monotonicity"] = roleObject
+            }
+            body["behavioral_one_click"] = profile
+        }
+        return body
+    }
+
     /// Kick off a scan for a given target.
     ///
     /// NOTE:
@@ -156,75 +278,16 @@ public struct SentinelAPIClient: Sendable {
         var request = authenticatedRequest(url: url, method: "POST")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        var body: [String: Any] = ["target": target, "force": true, "mode": mode]
-        if !modules.isEmpty {
-            body["modules"] = modules
-        }
-        if let personas, !personas.isEmpty {
-            body["personas"] = personas
-        }
-        if let oob, !oob.isEmpty {
-            body["oob"] = oob
-        }
-        // Scope enforcement — only include when rules are non-empty
-        if let scope, !scope.isEmpty {
-            body["scope"] = scope
-            if scopeStrict {
-                body["scope_strict"] = true
-            }
-        }
-        
-        // Bounty Integration
-        if let bountyHandle, !bountyHandle.isEmpty {
-            body["bounty_handle"] = bountyHandle
-        }
-        if let bountyJSON, !bountyJSON.isEmpty {
-            body["bounty_json"] = bountyJSON
-        }
-        if let h1ScopeReviewEnvelopeId, !h1ScopeReviewEnvelopeId.isEmpty {
-            body["h1_scope_review_envelope_id"] = h1ScopeReviewEnvelopeId
-        }
-        if let authorizationEnvelopeId, !authorizationEnvelopeId.isEmpty {
-            body["authorization_envelope_id"] = authorizationEnvelopeId
-        }
-        if let signupExecutionEnvelopeId, !signupExecutionEnvelopeId.isEmpty {
-            body["signup_execution_envelope_id"] = signupExecutionEnvelopeId
-        }
-        // Researcher attribution headers (e.g. X-HackerOne-Research: <handle>) —
-        // the backend injects these on every outbound request, unauthenticated
-        // probes included, via the net-adapter choke point.
-        if let identityHeaders, !identityHeaders.isEmpty {
-            body["identity_headers"] = identityHeaders
-        }
-        if let behavioralOneClick {
-            var profile: [String: Any] = [
-                "mode": behavioralOneClick.mode.rawValue,
-                "completion": behavioralOneClick.completion.rawValue,
-                "envelope_id": behavioralOneClick.envelopeId,
-            ]
-            if let source = behavioralOneClick.sourcePersonaId {
-                profile["source_persona_id"] = source
-            }
-            if let peer = behavioralOneClick.peerPersonaId {
-                profile["peer_persona_id"] = peer
-            }
-            if let peerTargetURL = behavioralOneClick.peerTargetURL {
-                profile["peer_target_url"] = peerTargetURL
-            }
-            if let rawRole = behavioralOneClick.roleMonotonicityJSON {
-                guard let data = rawRole.data(using: .utf8),
-                      let role = try? JSONSerialization.jsonObject(with: data),
-                      let roleObject = role as? [String: Any] else {
-                    throw APIError.serverError(
-                        code: "BEHAVIORAL_PROFILE_INVALID",
-                        message: "Role lifecycle specification must be a JSON object."
-                    )
-                }
-                profile["role_monotonicity"] = roleObject
-            }
-            body["behavioral_one_click"] = profile
-        }
-
+        let body = try Self.scanStartBody(
+            target: target, modules: modules, mode: mode,
+            personas: personas, oob: oob, scope: scope, scopeStrict: scopeStrict,
+            bountyHandle: bountyHandle, bountyJSON: bountyJSON,
+            h1ScopeReviewEnvelopeId: h1ScopeReviewEnvelopeId,
+            authorizationEnvelopeId: authorizationEnvelopeId,
+            signupExecutionEnvelopeId: signupExecutionEnvelopeId,
+            identityHeaders: identityHeaders,
+            behavioralOneClick: behavioralOneClick
+        )
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         let (data, response) = try await session.data(for: request)
