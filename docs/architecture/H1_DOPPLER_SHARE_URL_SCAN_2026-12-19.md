@@ -73,3 +73,28 @@ state obligation remains open. The result has `finding_authority=false` and
 HackerOne report was submitted. This receipt and synthetic Share are spent.
 Any further live attempt needs a fresh one-use identity and a new current
 scope-and-conduct review.
+
+## Current-build renewal after storage and native Scan wiring
+
+A separate fresh one-use attempt on committed Sentinel
+`eecc318e4c30d9ef8ee1b703a1f31756db66147e` returned **1 passed in
+16.51s** from the same opt-in URL-scan test. It re-fetched the authenticated
+HackerOne scope and conduct before target traffic; the reviewed digest above
+remained unchanged. Scan `039e154c-c3bd-4489-abf7-ba473a0f371f` finished
+`completed`, its phase finished `completed_no_finding`, and the effect
+completed as `paired_read_denied_observed`. The six-request receipt, scan
+results, and offline verifier agreed. There were zero canonical findings and
+zero bounty-report items. This was a fresh synthetic Share, not a replay of
+the first receipt; the test still used the mounted ASGI path rather than the
+native UI.
+
+The renewal's redacted summary is in the separate `0700` pilot root
+`/Users/jason/.sentinelforge/pilots/h1-doppler-share-url-scan-final-20261219.OiCUSd/acceptance-evidence/`,
+with SHA-256
+`1fb22c7cdd2a8615577159a55a030f34bf794f5d34f79a54b06d24b35ed9076c`.
+A metadata-only walk after the test found 27 files and 13 nested directories
+with zero group or other permission bits. The result retains
+`owned_state_possible=true`, `cleanup_verified=false`,
+`finding_authority=false`, and `promotion_authority=false`. Both one-day
+owned Shares in this record still lack independent target-expiry or removal
+proof.
