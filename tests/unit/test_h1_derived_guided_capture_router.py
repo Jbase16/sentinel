@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import json
 import sqlite3
+import uuid
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -16,12 +18,18 @@ from pydantic import ValidationError
 
 from core.behavior.active import CONTROLLED_WORKFLOW
 from core.behavior.derived_artifact_experiment import DERIVED_ARTIFACT_WORKFLOW
+from core.behavior.lineage import ValueLineageLedger
 from core.behavior.receipts import BehavioralReceiptStore
+from core.behavior.receipts import redacted_receipt_context, request_fingerprint
 from core.behavior.native_artifact_lineage import prepare_native_ordered_artifact_leads
 from core.behavior.native_capture_store import (
     NativeCaptureStoreError, NativeOrderedCaptureStore, load_native_ordered_capture,
     remember_native_ordered_capture,
 )
+from core.behavior.native_scan_lead_store import (
+    load_guided_completion, load_h1_scan_lead, persist_h1_scan_lead_manifest,
+)
+from core.behavior import h1_scan_effect_pending, h1_scan_profile_binding
 from core.bounty.h1_active_admission import H1ActiveAdmissionError, fetch_h1_active_snapshot
 from core.base import config as config_module
 from core.base.config import SentinelConfig, StorageConfig
@@ -39,6 +47,7 @@ from core.reporting.submission_candidate import (
 from core.server.routers import derived_artifact
 from core.server.routers import h1_derived_exemplar as exemplar
 from core.server.routers import h1_derived_guided_capture as route
+from core.server.routers import scans
 from core.server.routers.driver import PersonaCaptureArtifact
 from core.server.routers.h1_derived_exemplar import _discovery
 from core.verify.workbench import CandidateWorkbenchStore
@@ -183,6 +192,27 @@ def _start(harness):
     )
 
 
+def _original_scan_lead():
+    kwargs, _, _ = _fixture(navigation=False)
+    records = copy.deepcopy(kwargs["exemplar_records"][:3])
+    for record in records:
+        record["action"] = "network_capture"
+        record["type"] = "fetch"
+    prepared = prepare_native_ordered_artifact_leads(
+        records[1:2], records[2:3],
+        source_persona_id=OWNER, peer_persona_id=MEMBER,
+        source_capture_persona_id=OWNER, peer_capture_persona_id=MEMBER,
+        source_limit_reached=False, peer_limit_reached=False,
+        scope_filter=lambda url: url.startswith(ORIGIN + "/"),
+    )
+    candidate = ValueLineageLedger(prepared.ordered_records).artifact_candidates[0]
+    return route.H1GuidedOriginalScanLead(
+        scan_id="00000000-0000-4000-8000-000000000001",
+        capture_ref=prepared.summary["capture_ref"],
+        candidate_id=candidate.candidate_id,
+    ), route.h1_operation_shape_ref(candidate)
+
+
 async def _capture(harness):
     start = await route.start_h1_derived_guided_capture(_start(harness), Response(), None)
     assert start["capture_role"] == harness.role
@@ -240,6 +270,326 @@ def test_both_roles_retain_complete_private_capture_and_redact_public_result(mon
             await route.finish_h1_derived_guided_capture(
                 route.FinishH1GuidedCaptureRequest(session_ref=ref), Response(), None,
             )
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("role", ["secure_exemplar", "fresh_for_experiment"])
+def test_scan_bound_guided_capture_retains_same_operation_shape_with_fresh_refs(
+    monkeypatch, role,
+):
+    harness = _harness(monkeypatch, role=role)
+    original, shape_ref = _original_scan_lead()
+    digest = "f" * 64
+    loaded_contexts = []
+    completions = []
+
+    def load(**passed):
+        loaded_contexts.append(passed)
+        assert passed == {
+            "scan_id": original.scan_id,
+            "capture_ref": original.capture_ref,
+            "candidate_id": original.candidate_id,
+            "expected_program_handle": harness.snapshot.handle,
+            "expected_review_digest": harness.snapshot.review_digest,
+            "expected_target_origin": harness.snapshot.target_origin,
+            "expected_source_persona_id": OWNER,
+            "expected_peer_persona_id": MEMBER,
+            "expected_source_session_id": SESSION_OWNER,
+            "expected_peer_session_id": SESSION_MEMBER,
+        }
+        return SimpleNamespace(shape_ref=shape_ref, lead_manifest_digest=digest)
+
+    def bind(**passed):
+        completions.append(passed)
+        assert passed["capture_role"] == role
+        assert passed["lead"].lead_manifest_digest == digest
+        guided = passed["guided_capture"]
+        candidate = guided.select_candidate(passed["guided_candidate_id"])
+        assert route.h1_operation_shape_ref(candidate) == shape_ref
+        return SimpleNamespace(completion_ref="h1_guided_completion:" + "a" * 64)
+
+    monkeypatch.setattr(route, "load_h1_scan_lead", load)
+    monkeypatch.setattr(route, "bind_guided_completion", bind)
+    request = route.StartH1GuidedCaptureRequest.model_validate({
+        **_start(harness).model_dump(),
+        "original_scan_lead": original.model_dump(),
+    })
+
+    async def exercise():
+        started = await route.start_h1_derived_guided_capture(request, Response(), None)
+        assert started["original_scan_lead"] == original.model_dump()
+        assert started["lead_manifest_digest"] == digest
+        ref = started["session_ref"]
+        for index in range(3):
+            await route.observe_h1_derived_guided_phase(
+                route.ObserveH1GuidedCaptureRequest(
+                    session_ref=ref, phase_index=index, dwell_seconds=0.1,
+                ), Response(), None,
+            )
+        finished = await route.finish_h1_derived_guided_capture(
+            route.FinishH1GuidedCaptureRequest(session_ref=ref), Response(), None,
+        )
+        assert finished["original_scan_lead"] == original.model_dump()
+        assert finished["lead_manifest_digest"] == digest
+        assert finished["guided_completion_ref"] == "h1_guided_completion:" + "a" * 64
+        assert finished["capture_ref"] != original.capture_ref
+        assert finished["candidate_id"] != original.candidate_id
+        assert len(loaded_contexts) == 5
+        assert len(completions) == 1
+        assert len(harness.identity_calls) == 2
+        assert harness.capture_calls == [0, 1, 2]
+
+    asyncio.run(exercise())
+
+
+def test_scan_manifest_and_guided_completion_use_distinct_signed_envelopes(
+    monkeypatch, tmp_path,
+):
+    harness = _harness(monkeypatch)
+    monkeypatch.setenv("SENTINEL_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.delenv("SENTINELFORGE_BEHAVIOR_RECEIPTS", raising=False)
+    original_envelope = copy.deepcopy(harness.envelope)
+    original_envelope.envelope_id = "9" * 32
+    original_envelope.sign()
+    monkeypatch.setattr(
+        foundry_authorization, "get_envelope",
+        {
+            original_envelope.envelope_id: original_envelope,
+            harness.envelope.envelope_id: harness.envelope,
+        }.get,
+    )
+    kwargs, _, _ = _fixture(navigation=False)
+    records = copy.deepcopy(kwargs["exemplar_records"][:3])
+    for record in records:
+        record["action"] = "network_capture"
+        record["type"] = "fetch"
+    prepared = prepare_native_ordered_artifact_leads(
+        records[1:2], records[2:3],
+        source_persona_id=OWNER, peer_persona_id=MEMBER,
+        source_capture_persona_id=OWNER, peer_capture_persona_id=MEMBER,
+        source_limit_reached=False, peer_limit_reached=False,
+        scope_filter=lambda url: url.startswith(ORIGIN + "/"),
+    )
+    assert remember_native_ordered_capture(
+        prepared, target_origin=ORIGIN,
+        source_persona_id=OWNER, peer_persona_id=MEMBER,
+        envelope_id=original_envelope.envelope_id,
+        envelope_signature=original_envelope.attestation_signature,
+        source_session_id=SESSION_OWNER, peer_session_id=SESSION_MEMBER,
+    )
+    captured = load_native_ordered_capture(
+        prepared.summary["capture_ref"], expected_target_origin=ORIGIN,
+        expected_source_persona_id=OWNER, expected_peer_persona_id=MEMBER,
+        expected_envelope_id=original_envelope.envelope_id,
+        expected_envelope_signature=original_envelope.attestation_signature,
+        expected_source_session_id=SESSION_OWNER,
+        expected_peer_session_id=SESSION_MEMBER,
+    )
+    scan_id = "00000000-0000-4000-8000-000000000002"
+    target = ORIGIN + "/identity"
+    fingerprint = request_fingerprint({
+        "mode": "h1_native_derived_artifact_capture_v1",
+        "target_url": target,
+        "envelope_id": original_envelope.envelope_id,
+        "source_persona_id": OWNER,
+        "peer_persona_id": MEMBER,
+        "h1_program_handle": harness.snapshot.handle,
+        "h1_review_digest": harness.snapshot.review_digest,
+        "scan_attempt_id": hashlib.sha256(
+            f"h1_native_capture_scan:{scan_id}".encode("utf-8")
+        ).hexdigest()[:32],
+    })
+    receipt_store = BehavioralReceiptStore()
+    reservation = receipt_store.reserve(
+        fingerprint,
+        context=redacted_receipt_context(
+            target_origin=ORIGIN, envelope_id=original_envelope.envelope_id,
+            source_persona_id=OWNER, peer_persona_id=MEMBER,
+        ),
+    )
+    assert reservation.created and reservation.reservation_token
+    receipt_store.complete(
+        fingerprint, reservation_token=reservation.reservation_token,
+        outcome={
+            "kind": "cross_principal_witness_only", "schema_version": 1,
+            "status": "captured_no_proposal",
+            "witness_run_id": "behavioral_shadow_run:" + "1" * 64,
+            "proposal_count": 0, "proposal_refs": [],
+            "capture_pair": {
+                "source": {"records": 1, "bytes": 1024, "limit_reached": False},
+                "peer": {"records": 1, "bytes": 1024, "limit_reached": False},
+            },
+            "finding": None, "finding_confirmed": False,
+            "finding_authority": False, "promotion_authority": False,
+            "owned_target_origin_bound": False, "live_observed": False,
+            "real_concurrency_effect_observed": False,
+            "native_artifact_lineage": prepared.summary,
+        },
+    )
+    manifest = persist_h1_scan_lead_manifest(
+        scan_id=scan_id, scan_target_url=target,
+        program_handle=harness.snapshot.handle,
+        review_digest=harness.snapshot.review_digest,
+        envelope_id=original_envelope.envelope_id,
+        envelope_signature=original_envelope.attestation_signature,
+        target_origin=ORIGIN,
+        source_persona_id=OWNER, peer_persona_id=MEMBER,
+        source_session_id=SESSION_OWNER, peer_session_id=SESSION_MEMBER,
+        witness_receipt_id="behavioral-" + fingerprint,
+        capture=captured,
+    )
+    original = manifest.leads[0]
+    ref = route.H1GuidedOriginalScanLead(
+        scan_id=scan_id, capture_ref=original.capture_ref,
+        candidate_id=original.candidate_id,
+    )
+    request = route.StartH1GuidedCaptureRequest.model_validate({
+        **_start(harness).model_dump(), "original_scan_lead": ref.model_dump(),
+    })
+
+    async def exercise():
+        started = await route.start_h1_derived_guided_capture(request, Response(), None)
+        for index in range(3):
+            await route.observe_h1_derived_guided_phase(
+                route.ObserveH1GuidedCaptureRequest(
+                    session_ref=started["session_ref"], phase_index=index,
+                    dwell_seconds=0.1,
+                ), Response(), None,
+            )
+        finished = await route.finish_h1_derived_guided_capture(
+            route.FinishH1GuidedCaptureRequest(session_ref=started["session_ref"]),
+            Response(), None,
+        )
+        assert finished["lead_manifest_digest"] == manifest.lead_manifest_digest
+        assert finished["capture_ref"] != original.capture_ref
+        assert finished["candidate_id"] != original.candidate_id
+        current = load_h1_scan_lead(
+            scan_id=scan_id, capture_ref=original.capture_ref,
+            candidate_id=original.candidate_id,
+            expected_program_handle=harness.snapshot.handle,
+            expected_review_digest=harness.snapshot.review_digest,
+            expected_target_origin=ORIGIN,
+            expected_source_persona_id=OWNER, expected_peer_persona_id=MEMBER,
+            expected_source_session_id=SESSION_OWNER,
+            expected_peer_session_id=SESSION_MEMBER,
+        )
+        completion = load_guided_completion(
+            lead=current, capture_role="secure_exemplar",
+        )
+        assert completion.completion_ref == finished["guided_completion_ref"]
+        assert completion.parent_manifest_digest == manifest.lead_manifest_digest
+        assert completion.guided_envelope_id == harness.envelope.envelope_id
+        assert completion.guided_envelope_id != original_envelope.envelope_id
+        assert completion.guided_capture_ref == finished["capture_ref"]
+        assert completion.guided_candidate_id == finished["candidate_id"]
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("refusal", ["wrong_capture", "stale", "changed_review"])
+def test_scan_lead_refusal_precedes_guided_target_actions(monkeypatch, refusal):
+    harness = _harness(monkeypatch)
+    original, shape_ref = _original_scan_lead()
+    if refusal == "wrong_capture":
+        original = original.model_copy(update={
+            "capture_ref": "native_ordered_capture:" + "0" * 64,
+        })
+    if refusal == "changed_review":
+        harness.snapshot.review_digest = "e" * 64
+
+    def load(**passed):
+        if refusal == "wrong_capture" and passed["capture_ref"] != _original_scan_lead()[0].capture_ref:
+            raise route.H1NativeScanLeadDenied("h1_scan_lead_binding_mismatch")
+        if refusal == "stale":
+            raise route.H1NativeScanLeadDenied("h1_scan_lead_unavailable")
+        if passed["expected_review_digest"] != "d" * 64:
+            raise route.H1NativeScanLeadDenied("h1_scan_lead_binding_mismatch")
+        return SimpleNamespace(shape_ref=shape_ref, lead_manifest_digest="f" * 64)
+
+    monkeypatch.setattr(route, "load_h1_scan_lead", load)
+    request = route.StartH1GuidedCaptureRequest.model_validate({
+        **_start(harness).model_dump(),
+        "original_scan_lead": original.model_dump(),
+    })
+
+    async def exercise():
+        with pytest.raises(HTTPException, match="h1_scan_lead_(binding_mismatch|unavailable)"):
+            await route.start_h1_derived_guided_capture(request, Response(), None)
+        assert harness.identity_calls == []
+        assert harness.capture_calls == []
+        assert harness.cleanup_calls == []
+        assert route._SESSIONS == {}
+
+    asyncio.run(exercise())
+
+
+def test_scan_lead_change_blocks_phase_before_owner_create(monkeypatch):
+    harness = _harness(monkeypatch)
+    original, shape_ref = _original_scan_lead()
+    calls = 0
+
+    def load(**_passed):
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace(
+            shape_ref=shape_ref,
+            lead_manifest_digest=("f" if calls == 1 else "e") * 64,
+        )
+
+    monkeypatch.setattr(route, "load_h1_scan_lead", load)
+    request = route.StartH1GuidedCaptureRequest.model_validate({
+        **_start(harness).model_dump(),
+        "original_scan_lead": original.model_dump(),
+    })
+
+    async def exercise():
+        started = await route.start_h1_derived_guided_capture(request, Response(), None)
+        with pytest.raises(HTTPException, match="h1_guided_scan_lead_changed"):
+            await route.observe_h1_derived_guided_phase(
+                route.ObserveH1GuidedCaptureRequest(
+                    session_ref=started["session_ref"], phase_index=0,
+                    dwell_seconds=0.1,
+                ), Response(), None,
+            )
+        assert calls == 2
+        assert harness.capture_calls == []
+        assert harness.cleanup_calls == []
+
+    asyncio.run(exercise())
+
+
+def test_scan_lead_shape_change_refuses_retention_and_requires_cleanup(monkeypatch):
+    harness = _harness(monkeypatch)
+    original, _ = _original_scan_lead()
+    bind_calls = []
+    monkeypatch.setattr(route, "load_h1_scan_lead", lambda **_passed: SimpleNamespace(
+        shape_ref="h1_operation_shape:" + "0" * 64,
+        lead_manifest_digest="f" * 64,
+    ))
+    monkeypatch.setattr(route, "bind_guided_completion", lambda **passed: bind_calls.append(passed))
+    request = route.StartH1GuidedCaptureRequest.model_validate({
+        **_start(harness).model_dump(),
+        "original_scan_lead": original.model_dump(),
+    })
+
+    async def exercise():
+        started = await route.start_h1_derived_guided_capture(request, Response(), None)
+        ref = started["session_ref"]
+        for index in range(3):
+            await route.observe_h1_derived_guided_phase(
+                route.ObserveH1GuidedCaptureRequest(
+                    session_ref=ref, phase_index=index, dwell_seconds=0.1,
+                ), Response(), None,
+            )
+        with pytest.raises(HTTPException, match="h1_guided_scan_lead_shape_changed") as error:
+            await route.finish_h1_derived_guided_capture(
+                route.FinishH1GuidedCaptureRequest(session_ref=ref), Response(), None,
+            )
+        assert error.value.detail["capture_retained"] is False
+        assert error.value.detail["manual_owner_cleanup_required"] is True
+        assert bind_calls == []
+        assert [name for name, _ in harness.cleanup_calls] == ["open"]
 
     asyncio.run(exercise())
 
@@ -599,16 +949,26 @@ def test_mounted_guided_route_requires_local_operator_token(monkeypatch):
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize(("vulnerable", "close_refusal"), [
-    (False, False), (True, False), (False, True), (True, True),
+@pytest.mark.parametrize(("vulnerable", "close_refusal", "scan_bound", "bind_failure"), [
+    (False, False, False, False), (True, False, False, False),
+    (False, True, False, False), (True, True, False, False),
+    (False, False, True, False), (True, False, True, False),
+    (False, False, True, True), (True, False, True, True),
 ])
 def test_two_source_lead_guided_recapture_exemplar_fresh_and_signed_profile(
-    monkeypatch, tmp_path, vulnerable, close_refusal,
+    monkeypatch, tmp_path, vulnerable, close_refusal, scan_bound, bind_failure,
 ):
     """Real private handoffs reach a bounded experiment and report gate."""
 
     from core.behavior import native_capture_store
     from core.wraith.bola_replay import SNDReplayTransport
+
+    if scan_bound:
+        monkeypatch.setenv("SENTINEL_DATA_DIR", str(tmp_path / "data"))
+        monkeypatch.setenv(
+            "SENTINELFORGE_BEHAVIOR_RECEIPTS",
+            str(tmp_path / "production-receipts"),
+        )
 
     kwargs, old_values, fresh_values = _fixture(navigation=False)
     original = copy.deepcopy(kwargs["exemplar_records"][:3])
@@ -648,6 +1008,10 @@ def test_two_source_lead_guided_recapture_exemplar_fresh_and_signed_profile(
         capture_envelope.envelope_id: capture_envelope,
         execution_envelope.envelope_id: execution_envelope,
     }
+    if scan_bound:
+        monkeypatch.setattr(foundry_authorization, "get_envelope", envelopes.get)
+        monkeypatch.setattr(h1_scan_profile_binding, "get_envelope", envelopes.get)
+        monkeypatch.setattr(h1_scan_effect_pending, "get_envelope", envelopes.get)
     personas = {
         OWNER: ResearchPersona(OWNER, "owner", "owner@research.test"),
         MEMBER: ResearchPersona(MEMBER, "member", "member@example.test"),
@@ -735,8 +1099,79 @@ def test_two_source_lead_guided_recapture_exemplar_fresh_and_signed_profile(
         item["candidate_id"] for item in two_source.summary["candidates"]
         if len(item["required_source_refs"]) == 2
     )
+    original_scan_lead = None
+    manifest = None
+    scan_id = None
+    if scan_bound:
+        scan_id = str(uuid.uuid4())
+        fingerprint = request_fingerprint({
+            "mode": "h1_native_derived_artifact_capture_v1",
+            "target_url": H1_TARGET,
+            "envelope_id": capture_envelope.envelope_id,
+            "source_persona_id": OWNER,
+            "peer_persona_id": MEMBER,
+            "h1_program_handle": H1_HANDLE,
+            "h1_review_digest": snapshot.review_digest,
+            "scan_attempt_id": hashlib.sha256(
+                f"h1_native_capture_scan:{scan_id}".encode("utf-8")
+            ).hexdigest()[:32],
+        })
+        witness_receipts = BehavioralReceiptStore()
+        reservation = witness_receipts.reserve(
+            fingerprint,
+            context=redacted_receipt_context(
+                target_origin=H1_ORIGIN,
+                envelope_id=capture_envelope.envelope_id,
+                source_persona_id=OWNER, peer_persona_id=MEMBER,
+            ),
+        )
+        assert reservation.created and reservation.reservation_token
+        witness_receipts.complete(
+            fingerprint, reservation_token=reservation.reservation_token,
+            outcome={
+                "kind": "cross_principal_witness_only", "schema_version": 1,
+                "status": "captured_no_proposal",
+                "witness_run_id": "behavioral_shadow_run:" + "1" * 64,
+                "proposal_count": 0, "proposal_refs": [],
+                "capture_pair": {
+                    "source": {"records": 1, "bytes": 1024, "limit_reached": False},
+                    "peer": {"records": 1, "bytes": 1024, "limit_reached": False},
+                },
+                "finding": None, "finding_confirmed": False,
+                "finding_authority": False, "promotion_authority": False,
+                "owned_target_origin_bound": False, "live_observed": False,
+                "real_concurrency_effect_observed": False,
+                "native_artifact_lineage": two_source.summary,
+            },
+        )
+        manifest = persist_h1_scan_lead_manifest(
+            scan_id=scan_id, scan_target_url=H1_TARGET,
+            program_handle=H1_HANDLE, review_digest=snapshot.review_digest,
+            envelope_id=capture_envelope.envelope_id,
+            envelope_signature=capture_envelope.attestation_signature,
+            target_origin=H1_ORIGIN,
+            source_persona_id=OWNER, peer_persona_id=MEMBER,
+            source_session_id=SESSION_OWNER, peer_session_id=SESSION_MEMBER,
+            witness_receipt_id="behavioral-" + fingerprint,
+            capture=load_native_ordered_capture(
+                two_source.summary["capture_ref"],
+                expected_target_origin=H1_ORIGIN,
+                expected_source_persona_id=OWNER,
+                expected_peer_persona_id=MEMBER,
+                expected_envelope_id=capture_envelope.envelope_id,
+                expected_envelope_signature=capture_envelope.attestation_signature,
+                expected_source_session_id=SESSION_OWNER,
+                expected_peer_session_id=SESSION_MEMBER,
+            ),
+        )
+        assert len(manifest.leads) == 1
+        assert manifest.leads[0].candidate_id == two_source_candidate
+        original_scan_lead = route.H1GuidedOriginalScanLead(
+            scan_id=scan_id, capture_ref=two_source.summary["capture_ref"],
+            candidate_id=two_source_candidate,
+        )
 
-    def exemplar_start(capture_ref, candidate_id):
+    def exemplar_start(capture_ref, candidate_id, *, linked=True):
         return exemplar.StartH1DerivedExemplarRequest(
             envelope_id=execution_envelope.envelope_id,
             exemplar_capture_envelope_id=capture_envelope.envelope_id,
@@ -744,6 +1179,9 @@ def test_two_source_lead_guided_recapture_exemplar_fresh_and_signed_profile(
             exemplar_capture_ref=capture_ref,
             exemplar_candidate_id=candidate_id,
             owner_persona_id=OWNER, member_persona_id=MEMBER,
+            original_scan_lead=(
+                original_scan_lead.model_dump() if scan_bound and linked else None
+            ),
         )
 
     async def guided(role, envelope, records):
@@ -754,6 +1192,9 @@ def test_two_source_lead_guided_recapture_exemplar_fresh_and_signed_profile(
                 capture_role=role, h1_program_handle=H1_HANDLE,
                 identity_url=H1_TARGET, owner_persona_id=OWNER,
                 member_persona_id=MEMBER,
+                original_scan_lead=(
+                    original_scan_lead.model_dump() if scan_bound else None
+                ),
             ), Response(), None,
         )
         ref = started["session_ref"]
@@ -770,9 +1211,38 @@ def test_two_source_lead_guided_recapture_exemplar_fresh_and_signed_profile(
         return finished
 
     async def exercise():
+        if scan_bound:
+            await database.init()
+            await database._save_session_impl({
+                "id": scan_id, "target": H1_TARGET, "status": "completed",
+                "start_time": "2026-01-01T00:00:00Z",
+                "end_time": "2026-01-01T00:00:01Z", "logs": [],
+                "behavioral_one_click": {
+                    "native_artifact_lineage": {
+                        "status": "analyzed",
+                        "capture_ref": manifest.capture_ref,
+                        "lead_manifest_digest": manifest.lead_manifest_digest,
+                        "candidate_count": len(manifest.leads),
+                        "candidates": [{
+                            "candidate_id": lead.candidate_id,
+                            "shape_ref": lead.shape_ref,
+                        } for lead in manifest.leads],
+                    },
+                },
+                "h1_report_review": {
+                    "schema_version": 1, "source": "h1_active_scope",
+                    "review_digest": snapshot.review_digest,
+                    "report_prohibitions_count": 0, "report_hold": False,
+                    "automatic_report_eligible": False,
+                    "automatic_submission_eligible": False,
+                },
+            })
         with pytest.raises(HTTPException) as missing:
             await exemplar.start_h1_derived_exemplar(
-                exemplar_start(two_source.summary["capture_ref"], two_source_candidate),
+                exemplar_start(
+                    two_source.summary["capture_ref"], two_source_candidate,
+                    linked=False,
+                ),
                 Response(), None,
             )
         assert missing.value.detail["guided_route"] == "/v1/foundry/h1-derived-guided-capture-start"
@@ -781,6 +1251,11 @@ def test_two_source_lead_guided_recapture_exemplar_fresh_and_signed_profile(
 
         original_result = await guided("secure_exemplar", capture_envelope, original)
         assert original_result["capture_ref"] != two_source.summary["capture_ref"]
+        if scan_bound:
+            assert original_result["lead_manifest_digest"] == manifest.lead_manifest_digest
+            assert original_result["guided_completion_ref"].startswith(
+                "h1_guided_completion:"
+            )
         started = await exemplar.start_h1_derived_exemplar(
             exemplar_start(original_result["capture_ref"], original_result["candidate_id"]),
             Response(), None,
@@ -801,6 +1276,8 @@ def test_two_source_lead_guided_recapture_exemplar_fresh_and_signed_profile(
         fresh_result = await guided("fresh_for_experiment", execution_envelope, fresh_records)
         assert fresh_result["capture_ref"] != original_result["capture_ref"]
         assert fresh_result["capture_role"] == "fresh_for_experiment"
+        if scan_bound:
+            assert fresh_result["lead_manifest_digest"] == manifest.lead_manifest_digest
         selection = _selection(SimpleNamespace(kwargs=kwargs))
         proposed = await exemplar.finish_h1_derived_exemplar(
             exemplar.FinishH1DerivedExemplarRequest(
@@ -813,6 +1290,9 @@ def test_two_source_lead_guided_recapture_exemplar_fresh_and_signed_profile(
         assert proposed["status"] == "proposed"
         assert proposed["capture_ref"] == fresh_result["capture_ref"]
         assert proposed["executable"] is False
+        if scan_bound:
+            assert proposed["lead_manifest_digest"] == manifest.lead_manifest_digest
+            assert proposed["fresh_completion_ref"] == fresh_result["guided_completion_ref"]
 
         reviewed = AuthorizationEnvelope(
             envelope_id="3" * 32,
@@ -834,6 +1314,9 @@ def test_two_source_lead_guided_recapture_exemplar_fresh_and_signed_profile(
         assert released["reviewed_profile_envelope_id"] == reviewed.envelope_id
         assert released["fresh_cleanup_required_if_abandoned"] is True
         assert released["executable"] is False
+        if scan_bound:
+            assert released["lead_manifest_digest"] == manifest.lead_manifest_digest
+            assert released["profile_binding_digest"]
         assert len(native_observations) == 12
         assert len(identity_reads) == 6
         for result in (original_result, fresh_result, proposed):
@@ -861,6 +1344,9 @@ def test_two_source_lead_guided_recapture_exemplar_fresh_and_signed_profile(
             reviewed_profile_envelope_id=reviewed.envelope_id,
             h1_program_handle=H1_HANDLE,
             promote_confirmed_effect=True,
+            original_scan_lead=(
+                original_scan_lead.model_dump() if scan_bound else None
+            ),
         )
         monkeypatch.setattr(derived_artifact, "_controlled_origin", lambda _origin: False)
         monkeypatch.setattr(derived_artifact, "get_envelope", envelopes.get)
@@ -945,12 +1431,30 @@ def test_two_source_lead_guided_recapture_exemplar_fresh_and_signed_profile(
                 raise H1OwnedCleanupObligationDenied("h1_owned_cleanup_persist_failed")
 
             monkeypatch.setattr(obligation_store, "close_verified", unavailable)
+        if bind_failure:
+            original_bind = derived_artifact.bind_h1_scan_effect_outcome
+            bind_calls = {"count": 0}
+
+            def transient_bind(**passed):
+                bind_calls["count"] += 1
+                if bind_calls["count"] == 1:
+                    raise OSError("synthetic local outcome write failure")
+                return original_bind(**passed)
+
+            monkeypatch.setattr(
+                derived_artifact, "bind_h1_scan_effect_outcome", transient_bind,
+            )
         try:
             result = await derived_artifact.run_derived_artifact_experiment_endpoint(
                 experiment, _=True,
             )
             assert result["capture_ref"] == fresh_result["capture_ref"]
             assert result["profile_ref"] == released["profile_ref"]
+            if scan_bound:
+                assert result["lead_manifest_digest"] == manifest.lead_manifest_digest
+                assert result["scan_outcome_binding"]["state"] == (
+                    "blocked" if bind_failure else "bound"
+                )
             assert result["cleanup_verified"] is True
             assert result["durable_cleanup_obligation_verified"] is not close_refusal
             assert result["cleanup_obligation_reconciliation_required"] is close_refusal
@@ -970,10 +1474,40 @@ def test_two_source_lead_guided_recapture_exemplar_fresh_and_signed_profile(
             assert original_pending["capture_ref"] == original_result["capture_ref"]
             assert state == {"revoked": True, "cleaned": True}
             assert len(experiment_calls) == 13
+            recovered_promotion = None
+            if bind_failure:
+                assert result["scan_outcome_reconciliation_route"] == (
+                    "/v1/foundry/behavioral-derived-artifact-scan-outcome-reconcile"
+                )
+                recovered_outcome = await (
+                    derived_artifact.reconcile_derived_artifact_scan_outcome_endpoint(
+                        derived_artifact.ReconcileDerivedArtifactPromotionRequest(
+                            receipt_id=result["receipt_id"],
+                        ), Response(), None,
+                    )
+                )
+                assert recovered_outcome["verdict"] == result["verdict"]
+                assert recovered_outcome["target_traffic_sent"] is False
+                if vulnerable:
+                    recovered = await (
+                        derived_artifact.reconcile_derived_artifact_promotion_endpoint(
+                            derived_artifact.ReconcileDerivedArtifactPromotionRequest(
+                                receipt_id=result["receipt_id"],
+                            ), Response(), None,
+                        )
+                    )
+                    recovered_promotion = recovered["canonical_promotion"]
+                    assert recovered_promotion["state"] == "promoted"
+                    assert recovered["target_traffic_sent"] is False
+                assert len(experiment_calls) == 13
             if vulnerable:
                 assert result["verdict"] == "vulnerable_stale_artifact_effect"
-                promotion = result["canonical_promotion"]
+                promotion = recovered_promotion or result["canonical_promotion"]
                 assert promotion["state"] == "promoted"
+                if scan_bound:
+                    assert promotion["scan_link_ref"].startswith(
+                        "h1_scan_assessment_link:"
+                    )
                 receipts = BehavioralReceiptStore(root=tmp_path / "production-receipts")
                 read_model = EvidenceLedger(config, receipt_store=receipts).session_read_model(
                     promotion["assessment_session_id"]
@@ -1007,7 +1541,69 @@ def test_two_source_lead_guided_recapture_exemplar_fresh_and_signed_profile(
                     session_count = conn.execute(
                         "SELECT COUNT(*) FROM sessions",
                     ).fetchone()[0]
-                assert session_count == 0
+                assert session_count == (1 if scan_bound else 0)
+            if scan_bound:
+                reconciled_outcome = await (
+                    derived_artifact.reconcile_derived_artifact_scan_outcome_endpoint(
+                        derived_artifact.ReconcileDerivedArtifactPromotionRequest(
+                            receipt_id=result["receipt_id"],
+                        ), Response(), None,
+                    )
+                )
+                assert reconciled_outcome["outcome_ref"] == (
+                    result["scan_outcome_binding"].get("outcome_ref")
+                    or recovered_outcome["outcome_ref"]
+                )
+                assert reconciled_outcome["target_traffic_sent"] is False
+                assert len(experiment_calls) == 13
+                if vulnerable:
+                    derived_artifact._H1_RECOVERY.clear()
+                    reconciled_link = await (
+                        derived_artifact.reconcile_derived_artifact_promotion_endpoint(
+                            derived_artifact.ReconcileDerivedArtifactPromotionRequest(
+                                receipt_id=result["receipt_id"],
+                            ), Response(), None,
+                        )
+                    )
+                    assert reconciled_link["canonical_promotion"]["scan_link_ref"] == (
+                        promotion["scan_link_ref"]
+                    )
+                    assert reconciled_link["target_traffic_sent"] is False
+                    assert len(experiment_calls) == 13
+                report = await scans.get_session_bounty_report(scan_id)
+                assert report["session_id"] == scan_id
+                assert report["count"] == (1 if vulnerable else 0)
+                assert len(report["linked_assessments"]) == (
+                    1 if vulnerable else 0
+                )
+                if vulnerable:
+                    assert report["linked_assessments"][0]["finding_id"] == (
+                        promotion["canonical_finding_id"]
+                    )
+                    assert report["reports"][0]["finding_id"] == (
+                        promotion["canonical_finding_id"]
+                    )
+                    # A child hold must also hold the parent report. This
+                    # simulates a stricter stored review without changing
+                    # the child's canonical finding or the scan link.
+                    with sqlite3.connect(config.storage.db_path) as conn:
+                        conn.execute(
+                            "UPDATE sessions SET h1_report_review = ? WHERE id = ?",
+                            (json.dumps({
+                                "schema_version": 1,
+                                "source": "h1_active_scope",
+                                "review_digest": snapshot.review_digest,
+                                "report_prohibitions_count": 1,
+                                "report_hold": True,
+                                "automatic_report_eligible": False,
+                                "automatic_submission_eligible": False,
+                            }), promotion["assessment_session_id"]),
+                        )
+                    held = await scans.get_session_bounty_report(scan_id)
+                    assert held["count"] == 0
+                    assert held["linked_assessments"][0]["report_state"] == (
+                        "held_for_review"
+                    )
         finally:
             await database.close()
 

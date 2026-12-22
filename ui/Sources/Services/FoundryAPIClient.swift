@@ -337,6 +337,9 @@ public struct DerivedArtifactExperimentResult: Decodable {
     public let cleanupObligationReconciliationReason: String?
     public let cleanupObligationReconciliationRoute: String?
     public let canonicalPromotion: DerivedArtifactCanonicalPromotion
+    public let originalScanLead: H1OriginalScanLead?
+    public let leadManifestDigest: String?
+    public let scanOutcomeBinding: H1ScanOutcomeBinding?
 
     enum CodingKeys: String, CodingKey {
         case verdict
@@ -349,6 +352,28 @@ public struct DerivedArtifactExperimentResult: Decodable {
         case cleanupObligationReconciliationReason = "cleanup_obligation_reconciliation_reason"
         case cleanupObligationReconciliationRoute = "cleanup_obligation_reconciliation_route"
         case canonicalPromotion = "canonical_promotion"
+        case originalScanLead = "original_scan_lead"
+        case leadManifestDigest = "lead_manifest_digest"
+        case scanOutcomeBinding = "scan_outcome_binding"
+    }
+}
+
+public struct H1ScanOutcomeBinding: Decodable {
+    public let state: String
+    public let outcomeRef: String?
+    public let reason: String?
+
+    enum CodingKeys: String, CodingKey {
+        case state, reason
+        case outcomeRef = "outcome_ref"
+    }
+
+    public var isValidForScanLead: Bool {
+        switch state {
+        case "bound": return outcomeRef?.isEmpty == false
+        case "ineligible", "blocked": return reason?.isEmpty == false
+        default: return false
+        }
     }
 }
 
@@ -364,8 +389,32 @@ public struct DerivedArtifactCanonicalPromotion: Decodable {
 }
 
 public enum H1GuidedCaptureRole: String {
+    case initialScanLead = "initial_scan_lead"
     case secureExemplar = "secure_exemplar"
+    case vulnerableExemplar = "vulnerable_exemplar"
     case freshForExperiment = "fresh_for_experiment"
+}
+
+public struct H1OriginalScanLead: Codable, Equatable {
+    public let scanId: String
+    public let captureRef: String
+    public let candidateId: String
+
+    public init(scanId: String, captureRef: String, candidateId: String) {
+        self.scanId = scanId
+        self.captureRef = captureRef
+        self.candidateId = candidateId
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case scanId = "scan_id"
+        case captureRef = "capture_ref"
+        case candidateId = "candidate_id"
+    }
+
+    public var requestBody: [String: String] {
+        ["scan_id": scanId, "capture_ref": captureRef, "candidate_id": candidateId]
+    }
 }
 
 public struct H1GuidedCaptureProgress: Decodable {
@@ -378,6 +427,11 @@ public struct H1GuidedCaptureProgress: Decodable {
     public let captureLive: Bool
     public let expiresInSeconds: Int
     public let ownedCleanupRequiredIfAbandoned: Bool
+    public let sourceScanId: String?
+    public let sourceScanEnvelopeId: String?
+    public let cleanupObligationRef: String?
+    public let originalScanLead: H1OriginalScanLead?
+    public let leadManifestDigest: String?
 
     enum CodingKeys: String, CodingKey {
         case status
@@ -389,6 +443,11 @@ public struct H1GuidedCaptureProgress: Decodable {
         case captureLive = "capture_live"
         case expiresInSeconds = "expires_in_seconds"
         case ownedCleanupRequiredIfAbandoned = "owned_cleanup_required_if_abandoned"
+        case sourceScanId = "source_scan_id"
+        case sourceScanEnvelopeId = "source_scan_envelope_id"
+        case cleanupObligationRef = "cleanup_obligation_ref"
+        case originalScanLead = "original_scan_lead"
+        case leadManifestDigest = "lead_manifest_digest"
     }
 }
 
@@ -398,6 +457,15 @@ public struct H1GuidedCaptureResult: Decodable {
     public let captureRef: String
     public let candidateId: String
     public let ownedCleanupRequiredIfAbandoned: Bool
+    public let sourceScanId: String?
+    public let sourceScanEnvelopeId: String?
+    public let cleanupObligationRef: String?
+    public let originalScanLead: H1OriginalScanLead?
+    public let leadManifestDigest: String?
+    public let guidedCompletionRef: String?
+    public let witnessReceiptId: String?
+    public let findingAuthority: Bool?
+    public let promotionAuthority: Bool?
 
     enum CodingKeys: String, CodingKey {
         case status
@@ -405,6 +473,133 @@ public struct H1GuidedCaptureResult: Decodable {
         case captureRef = "capture_ref"
         case candidateId = "candidate_id"
         case ownedCleanupRequiredIfAbandoned = "owned_cleanup_required_if_abandoned"
+        case sourceScanId = "source_scan_id"
+        case sourceScanEnvelopeId = "source_scan_envelope_id"
+        case cleanupObligationRef = "cleanup_obligation_ref"
+        case originalScanLead = "original_scan_lead"
+        case leadManifestDigest = "lead_manifest_digest"
+        case guidedCompletionRef = "guided_completion_ref"
+        case witnessReceiptId = "witness_receipt_id"
+        case findingAuthority = "finding_authority"
+        case promotionAuthority = "promotion_authority"
+    }
+}
+
+public struct H1GuidedScanLead: Decodable {
+    public let scanId: String
+    public let captureRef: String
+    public let candidateId: String
+    public let leadManifestDigest: String
+    public let witnessReceiptId: String
+    public let cleanupObligationRef: String?
+
+    enum CodingKeys: String, CodingKey {
+        case scanId = "scan_id"
+        case captureRef = "capture_ref"
+        case candidateId = "candidate_id"
+        case leadManifestDigest = "lead_manifest_digest"
+        case witnessReceiptId = "witness_receipt_id"
+        case cleanupObligationRef = "cleanup_obligation_ref"
+    }
+}
+
+public struct H1InitialCleanupObligation: Decodable {
+    public let obligationRef: String
+    public let state: String
+    public let sourceScanId: String
+    public let retirementReceiptId: String?
+    public let verifiedReceiptId: String?
+
+    enum CodingKeys: String, CodingKey {
+        case state
+        case obligationRef = "obligation_ref"
+        case sourceScanId = "source_scan_id"
+        case retirementReceiptId = "retirement_receipt_id"
+        case verifiedReceiptId = "verified_receipt_id"
+    }
+}
+
+public struct H1InitialCleanupVerification: Decodable {
+    public let obligationRef: String
+    public let sourceScanId: String
+    public let state: String
+    public let captureRef: String
+    public let candidateId: String
+    public let verifiedReceiptId: String
+    public let manifestDigest: String
+    public let captureDigest: String
+    public let phaseRefs: [String]
+    public let cleanupVerified: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case state
+        case obligationRef = "obligation_ref"
+        case sourceScanId = "source_scan_id"
+        case captureRef = "capture_ref"
+        case candidateId = "candidate_id"
+        case verifiedReceiptId = "verified_receipt_id"
+        case manifestDigest = "manifest_digest"
+        case captureDigest = "capture_digest"
+        case phaseRefs = "phase_refs"
+        case cleanupVerified = "cleanup_verified"
+    }
+}
+
+public struct H1InitialRetirementProgress: Decodable {
+    public let sessionRef: String?
+    public let status: String
+    public let originalScanLead: H1OriginalScanLead
+    public let cleanupObligationRef: String
+    public let receiptId: String
+    public let phaseIndex: Int
+    public let phaseLabel: String?
+    public let phaseLive: Bool
+    public let completedPhases: Int
+    public let attemptedPhases: Int
+    public let complete: Bool
+    public let cleanupVerified: Bool
+    public let reconcileAvailable: Bool
+    public let failedAttempt: Bool
+    public let cleanupProofRef: String?
+    public let findingAuthority: Bool
+    public let promotionAuthority: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case status, complete
+        case sessionRef = "session_ref"
+        case originalScanLead = "original_scan_lead"
+        case cleanupObligationRef = "cleanup_obligation_ref"
+        case receiptId = "receipt_id"
+        case phaseIndex = "phase_index"
+        case phaseLabel = "phase_label"
+        case phaseLive = "phase_live"
+        case completedPhases = "completed_phases"
+        case attemptedPhases = "attempted_phases"
+        case cleanupVerified = "cleanup_verified"
+        case reconcileAvailable = "reconcile_available"
+        case failedAttempt = "failed_attempt"
+        case cleanupProofRef = "cleanup_proof_ref"
+        case findingAuthority = "finding_authority"
+        case promotionAuthority = "promotion_authority"
+    }
+}
+
+public struct H1GuidedScanLeads: Decodable {
+    public let sessionId: String
+    public let status: String
+    public let findingAuthority: Bool
+    public let promotionAuthority: Bool
+    public let leads: [H1GuidedScanLead]
+    public let cleanupObligation: H1InitialCleanupObligation?
+    public let cleanupVerification: H1InitialCleanupVerification?
+
+    enum CodingKeys: String, CodingKey {
+        case status, leads
+        case sessionId = "session_id"
+        case findingAuthority = "finding_authority"
+        case promotionAuthority = "promotion_authority"
+        case cleanupObligation = "cleanup_obligation"
+        case cleanupVerification = "cleanup_verification"
     }
 }
 
@@ -458,6 +653,10 @@ public struct H1DerivedExemplarProgress: Decodable {
     public let captureLive: Bool
     public let expiresInSeconds: Int
     public let ownedCleanupRequiredIfAbandoned: Bool
+    public let originalScanLead: H1OriginalScanLead?
+    public let leadManifestDigest: String?
+    public let secureCompletionRef: String?
+    public let vulnerableCompletionRef: String?
 
     enum CodingKeys: String, CodingKey {
         case status
@@ -468,6 +667,10 @@ public struct H1DerivedExemplarProgress: Decodable {
         case captureLive = "capture_live"
         case expiresInSeconds = "expires_in_seconds"
         case ownedCleanupRequiredIfAbandoned = "owned_cleanup_required_if_abandoned"
+        case originalScanLead = "original_scan_lead"
+        case leadManifestDigest = "lead_manifest_digest"
+        case secureCompletionRef = "secure_completion_ref"
+        case vulnerableCompletionRef = "vulnerable_completion_ref"
     }
 }
 
@@ -536,6 +739,13 @@ public struct H1DerivedExemplarProposal: Decodable {
     public let reviewExpiresAt: String
     public let freshCleanupRequiredIfAbandoned: Bool
     public let durableCleanupObligationBound: Bool?
+    public let originalScanLead: H1OriginalScanLead?
+    public let leadManifestDigest: String?
+    public let secureCompletionRef: String?
+    public let vulnerableCompletionRef: String?
+    public let exemplarKind: String?
+    public let exemplarCleanupProofRef: String?
+    public let freshCompletionRef: String?
 
     enum CodingKeys: String, CodingKey {
         case status, proposal
@@ -545,6 +755,13 @@ public struct H1DerivedExemplarProposal: Decodable {
         case reviewExpiresAt = "review_expires_at"
         case freshCleanupRequiredIfAbandoned = "fresh_cleanup_required_if_abandoned"
         case durableCleanupObligationBound = "durable_cleanup_obligation_bound"
+        case originalScanLead = "original_scan_lead"
+        case leadManifestDigest = "lead_manifest_digest"
+        case secureCompletionRef = "secure_completion_ref"
+        case vulnerableCompletionRef = "vulnerable_completion_ref"
+        case exemplarKind = "exemplar_kind"
+        case exemplarCleanupProofRef = "exemplar_cleanup_proof_ref"
+        case freshCompletionRef = "fresh_completion_ref"
     }
 }
 
@@ -557,6 +774,14 @@ public struct H1DerivedReviewedProfile: Decodable {
     public let profile: AnyCodable
     public let reviewedProfileEnvelopeId: String
     public let freshCleanupRequiredIfAbandoned: Bool
+    public let originalScanLead: H1OriginalScanLead?
+    public let leadManifestDigest: String?
+    public let secureCompletionRef: String?
+    public let vulnerableCompletionRef: String?
+    public let exemplarKind: String?
+    public let exemplarCleanupProofRef: String?
+    public let freshCompletionRef: String?
+    public let profileBindingDigest: String?
 
     enum CodingKeys: String, CodingKey {
         case status, profile
@@ -566,6 +791,14 @@ public struct H1DerivedReviewedProfile: Decodable {
         case candidateId = "candidate_id"
         case reviewedProfileEnvelopeId = "reviewed_profile_envelope_id"
         case freshCleanupRequiredIfAbandoned = "fresh_cleanup_required_if_abandoned"
+        case originalScanLead = "original_scan_lead"
+        case leadManifestDigest = "lead_manifest_digest"
+        case secureCompletionRef = "secure_completion_ref"
+        case vulnerableCompletionRef = "vulnerable_completion_ref"
+        case exemplarKind = "exemplar_kind"
+        case exemplarCleanupProofRef = "exemplar_cleanup_proof_ref"
+        case freshCompletionRef = "fresh_completion_ref"
+        case profileBindingDigest = "profile_binding_digest"
     }
 
     public var privateProfile: [String: Any]? { profile.value as? [String: Any] }
@@ -1295,24 +1528,98 @@ public final class FoundryAPIClient {
         return try await send(request, as: DerivedArtifactExperimentResult.self)
     }
 
+    public func h1GuidedScanLeads(scanId: String) async throws -> H1GuidedScanLeads {
+        guard UUID(uuidString: scanId) != nil else {
+            throw FoundryAPIError.decodingFailed("Invalid original scan ID")
+        }
+        return try await send(
+            authed("/v1/scans/sessions/\(scanId)/h1-guided-leads"),
+            as: H1GuidedScanLeads.self
+        )
+    }
+
+    public func startH1InitialRetirement(
+        envelopeId: String, programHandle: String, identityURL: String,
+        ownerPersonaId: String, memberPersonaId: String,
+        originalScanLead: H1OriginalScanLead, selection: [String: Any]
+    ) async throws -> H1InitialRetirementProgress {
+        try await postJSON(
+            "/v1/foundry/h1-initial-retirement-start",
+            body: [
+                "envelope_id": envelopeId, "h1_program_handle": programHandle,
+                "identity_url": identityURL, "owner_persona_id": ownerPersonaId,
+                "member_persona_id": memberPersonaId,
+                "original_scan_lead": originalScanLead.requestBody, "selection": selection,
+            ], as: H1InitialRetirementProgress.self
+        )
+    }
+
+    public func h1InitialRetirementStatus(sessionRef: String) async throws -> H1InitialRetirementProgress {
+        guard sessionRef.range(of: "^h1_initial_retirement_session:[0-9a-f]{64}$", options: .regularExpression) != nil else {
+            throw FoundryAPIError.decodingFailed("Invalid retirement session reference")
+        }
+        return try await send(
+            authed("/v1/foundry/h1-initial-retirement/\(sessionRef)/status"),
+            as: H1InitialRetirementProgress.self
+        )
+    }
+
+    public func observeH1InitialRetirementPhase(
+        sessionRef: String, phaseIndex: Int, dwellSeconds: Double
+    ) async throws -> H1InitialRetirementProgress {
+        try await postJSON(
+            "/v1/foundry/h1-initial-retirement-observe-phase",
+            body: ["session_ref": sessionRef, "phase_index": phaseIndex, "dwell_seconds": dwellSeconds],
+            as: H1InitialRetirementProgress.self
+        )
+    }
+
+    public func finishH1InitialRetirement(sessionRef: String) async throws -> H1InitialRetirementProgress {
+        try await postJSON(
+            "/v1/foundry/h1-initial-retirement-finish", body: ["session_ref": sessionRef],
+            as: H1InitialRetirementProgress.self
+        )
+    }
+
+    public func reconcileH1InitialRetirement(
+        sourceScanId: String, receiptId: String
+    ) async throws -> H1InitialRetirementProgress {
+        try await postJSON(
+            "/v1/foundry/h1-initial-retirement-reconcile",
+            body: ["source_scan_id": sourceScanId, "receipt_id": receiptId],
+            as: H1InitialRetirementProgress.self
+        )
+    }
+
     public func startH1GuidedCapture(
         envelopeId: String,
         programHandle: String,
         identityURL: String,
         ownerPersonaId: String,
         memberPersonaId: String,
-        captureRole: H1GuidedCaptureRole = .secureExemplar
+        captureRole: H1GuidedCaptureRole = .secureExemplar,
+        originalScanLead: H1OriginalScanLead? = nil,
+        sourceScanId: String? = nil,
+        sourceScanEnvelopeId: String? = nil,
+        sourcePeerTargetURL: String? = nil
     ) async throws -> H1GuidedCaptureProgress {
-        try await postJSON(
+        var body: [String: Any] = [
+            "envelope_id": envelopeId,
+            "capture_role": captureRole.rawValue,
+            "h1_program_handle": programHandle,
+            "identity_url": identityURL,
+            "owner_persona_id": ownerPersonaId,
+            "member_persona_id": memberPersonaId,
+        ]
+        if let originalScanLead {
+            body["original_scan_lead"] = originalScanLead.requestBody
+        }
+        if let sourceScanId { body["source_scan_id"] = sourceScanId }
+        if let sourceScanEnvelopeId { body["source_scan_envelope_id"] = sourceScanEnvelopeId }
+        if let sourcePeerTargetURL { body["source_peer_target_url"] = sourcePeerTargetURL }
+        return try await postJSON(
             "/v1/foundry/h1-derived-guided-capture-start",
-            body: [
-                "envelope_id": envelopeId,
-                "capture_role": captureRole.rawValue,
-                "h1_program_handle": programHandle,
-                "identity_url": identityURL,
-                "owner_persona_id": ownerPersonaId,
-                "member_persona_id": memberPersonaId,
-            ],
+            body: body,
             as: H1GuidedCaptureProgress.self
         )
     }
@@ -1359,20 +1666,27 @@ public final class FoundryAPIClient {
         captureRef: String,
         candidateId: String,
         ownerPersonaId: String,
-        memberPersonaId: String
+        memberPersonaId: String,
+        exemplarKind: H1GuidedCaptureRole = .secureExemplar,
+        originalScanLead: H1OriginalScanLead? = nil
     ) async throws -> H1DerivedExemplarProgress {
-        try await postJSON(
+        var body: [String: Any] = [
+            "envelope_id": envelopeId,
+            "exemplar_capture_envelope_id": exemplarCaptureEnvelopeId,
+            "h1_program_handle": programHandle,
+            "identity_url": identityURL,
+            "exemplar_capture_ref": captureRef,
+            "exemplar_candidate_id": candidateId,
+            "owner_persona_id": ownerPersonaId,
+            "member_persona_id": memberPersonaId,
+            "exemplar_kind": exemplarKind.rawValue,
+        ]
+        if let originalScanLead {
+            body["original_scan_lead"] = originalScanLead.requestBody
+        }
+        return try await postJSON(
             "/v1/foundry/h1-derived-exemplar-start",
-            body: [
-                "envelope_id": envelopeId,
-                "exemplar_capture_envelope_id": exemplarCaptureEnvelopeId,
-                "h1_program_handle": programHandle,
-                "identity_url": identityURL,
-                "exemplar_capture_ref": captureRef,
-                "exemplar_candidate_id": candidateId,
-                "owner_persona_id": ownerPersonaId,
-                "member_persona_id": memberPersonaId,
-            ],
+            body: body,
             as: H1DerivedExemplarProgress.self
         )
     }

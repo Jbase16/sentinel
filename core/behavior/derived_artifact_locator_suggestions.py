@@ -206,6 +206,7 @@ def suggest_derived_artifact_exemplar_locators(
     fresh_capture: LoadedNativeOrderedCapture,
     fresh_candidate_id: str,
     fresh_creation_source_ref: str,
+    exemplar_kind: str = "secure_exemplar",
 ) -> dict[str, Any]:
     """Suggest paths from exact private records without returning their values.
 
@@ -213,11 +214,16 @@ def suggest_derived_artifact_exemplar_locators(
     human-reviewed choice, even when one candidate is shown.
     """
 
+    if type(exemplar_kind) is not str or exemplar_kind not in {
+        "secure_exemplar", "vulnerable_exemplar",
+    }:
+        _deny("locator_suggestion_kind_invalid")
+    phase_count = 8 if exemplar_kind == "vulnerable_exemplar" else 7
     if (
         not isinstance(exemplar_records, (tuple, list))
-        or not 9 <= len(exemplar_records) <= _MAX_RECORDS
-        or len(phase_source_refs) != 7
-        or len(set(phase_source_refs)) != 7
+        or not 2 + phase_count <= len(exemplar_records) <= _MAX_RECORDS
+        or len(phase_source_refs) != phase_count
+        or len(set(phase_source_refs)) != phase_count
         or not isinstance(fresh_capture, LoadedNativeOrderedCapture)
         or not all(type(item) is str and item for item in (
             exemplar_candidate_id, exemplar_creation_source_ref,
@@ -261,24 +267,32 @@ def suggest_derived_artifact_exemplar_locators(
         < fresh_observations[fresh_candidate.consumer_source_ref].record_index
     ):
         _deny("locator_suggestion_source_order_invalid")
+    exemplar_source_count = 2 + phase_count
     selected_records = {
-        ref: _source_record(exemplar, ref) for ref in source_refs[:9]
+        ref: _source_record(exemplar, ref)
+        for ref in source_refs[:exemplar_source_count]
     }
     selected_records.update({
-        ref: _source_record(fresh, ref) for ref in source_refs[9:]
+        ref: _source_record(fresh, ref)
+        for ref in source_refs[exemplar_source_count:]
     })
     protected = _protected_values(tuple(selected_records.values()))
     located = {ref: _record_values(record, protected) for ref, record in selected_records.items()}
     creation_ref, producer_ref = source_refs[:2]
-    baseline_ref, direct_ref, revoke_ref, stale_ref, denied_ref, cleanup_ref, post_ref = phase_source_refs
-    fresh_creation_ref, fresh_producer_ref, fresh_baseline_ref = source_refs[9:]
+    baseline_ref, direct_ref, revoke_ref, stale_ref, denied_ref, cleanup_ref, post_ref = phase_source_refs[:7]
+    owner_absence_ref = phase_source_refs[7] if exemplar_kind == "vulnerable_exemplar" else None
+    fresh_creation_ref, fresh_producer_ref, fresh_baseline_ref = source_refs[exemplar_source_count:]
     owner_id = selected_records[creation_ref].get("persona_id")
     member_id = selected_records[baseline_ref].get("persona_id")
     if (
         not owner_id or not member_id or owner_id == member_id
         or selected_records[producer_ref].get("persona_id") != owner_id
         or tuple(selected_records[ref].get("persona_id") for ref in phase_source_refs)
-        != (member_id, member_id, owner_id, member_id, member_id, owner_id, member_id)
+        != (
+            (member_id, member_id, owner_id, member_id, member_id, owner_id, member_id, owner_id)
+            if owner_absence_ref is not None else
+            (member_id, member_id, owner_id, member_id, member_id, owner_id, member_id)
+        )
         or any(
             type(selected_records[ref].get("response_status")) is not int
             or not 200 <= selected_records[ref]["response_status"] < 300
@@ -287,10 +301,28 @@ def suggest_derived_artifact_exemplar_locators(
         or any(
             type(selected_records[ref].get("response_status")) is not int
             or selected_records[ref]["response_status"] not in _DENIAL_STATUSES
-            for ref in (stale_ref, denied_ref, post_ref)
+            for ref in (
+                (denied_ref, post_ref) if owner_absence_ref is not None else
+                (stale_ref, denied_ref, post_ref)
+            )
+        )
+        or (
+            owner_absence_ref is not None
+            and (
+                type(selected_records[stale_ref].get("response_status")) is not int
+                or not 200 <= selected_records[stale_ref]["response_status"] < 300
+                or selected_records[owner_absence_ref].get("response_status") != 404
+                or selected_records[owner_absence_ref].get("method") != "GET"
+                or selected_records[owner_absence_ref].get("url")
+                != selected_records[direct_ref].get("url")
+            )
         )
     ):
-        _deny("locator_suggestion_secure_phase_invalid")
+        _deny(
+            "locator_suggestion_vulnerable_phase_invalid"
+            if owner_absence_ref is not None else
+            "locator_suggestion_secure_phase_invalid"
+        )
     request = frozenset({
         LocatorKind.REQUEST_JSON, LocatorKind.REQUEST_FORM,
         LocatorKind.REQUEST_PATH, LocatorKind.REQUEST_QUERY,
@@ -320,10 +352,23 @@ def suggest_derived_artifact_exemplar_locators(
         baseline_effect = _matching(located[baseline_ref], item.value, kinds=response)
         direct_effect = _matching(located[direct_ref], item.value, kinds=response)
         fresh_effect = _matching(located[fresh_baseline_ref], fresh_marker, kinds=response)
-        if baseline_effect and direct_effect and fresh_effect:
+        stale_effect = (
+            _matching(located[stale_ref], item.value, kinds=response)
+            if owner_absence_ref is not None else ()
+        )
+        if baseline_effect and direct_effect and fresh_effect and (
+            owner_absence_ref is None or stale_effect
+        ):
             add("creation_marker_locator", item.locator, creation_ref, baseline_ref, direct_ref, fresh_creation_ref, fresh_baseline_ref)
-            for locator in set(baseline_effect) & set(direct_effect) & set(fresh_effect):
-                add_pointer("effect_pointer", locator, baseline_ref, direct_ref, fresh_baseline_ref)
+            common_effects = set(baseline_effect) & set(direct_effect) & set(fresh_effect)
+            if owner_absence_ref is not None:
+                common_effects &= set(stale_effect)
+            for locator in common_effects:
+                add_pointer(
+                    "effect_pointer", locator, baseline_ref, direct_ref,
+                    *((stale_ref,) if owner_absence_ref is not None else ()),
+                    fresh_baseline_ref,
+                )
 
     for item in located[creation_ref]:
         if item.locator.kind is not LocatorKind.RESPONSE_JSON or type(item.value) is not str:
@@ -390,9 +435,12 @@ def suggest_derived_artifact_exemplar_locators(
         if item.locator.kind is LocatorKind.RESPONSE_JSON and item.value is True:
             add_pointer("cleanup_pointer", item.locator, cleanup_ref)
 
-    denial_refs = (stale_ref, denied_ref, post_ref)
+    denial_refs = (
+        (denied_ref, post_ref) if owner_absence_ref is not None else
+        (stale_ref, denied_ref, post_ref)
+    )
     if all(selected_records[ref].get("response_status") in _DENIAL_STATUSES for ref in denial_refs):
-        for item in located[stale_ref]:
+        for item in located[denial_refs[0]]:
             if item.locator.kind is not LocatorKind.RESPONSE_JSON or type(item.value) not in (str, int, bool):
                 continue
             if type(item.value) is str and _DYNAMIC.fullmatch(item.value):

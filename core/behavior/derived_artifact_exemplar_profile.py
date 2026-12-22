@@ -1,4 +1,4 @@
-"""Compile a private experiment profile from an attested secure exemplar.
+"""Compile a private experiment profile from an attested exemplar.
 
 This is a transport-free compiler, not a discovery route or an authority grant.
 The caller must obtain the exemplar records and phase attestations from a
@@ -7,7 +7,8 @@ signed envelope, accounts, sessions, origin, and capture lifetime. Client JSON
 is never a trusted source for any of those inputs.
 
 Version 1 requires an exemplar where revocation already denied the old handle.
-A vulnerable or inconclusive exemplar cannot supply a stale-denial assertion.
+Version 2 accepts an observed stale effect with independent direct and cleanup
+controls; it cannot supply a stale-denial assertion or a secure verdict.
 """
 
 from __future__ import annotations
@@ -31,6 +32,8 @@ from .normalize import normalize_exchange, stable_hash
 
 
 _PHASE_ACTORS = ("member", "member", "owner", "member", "member", "owner", "member")
+_VULNERABLE_PHASE_ACTORS = (*_PHASE_ACTORS, "owner")
+_EXEMPLAR_KINDS = frozenset({"secure_exemplar", "vulnerable_exemplar"})
 _DENIAL_STATUSES = frozenset({401, 403, 404})
 _METHODS = frozenset({"GET", "POST", "PATCH", "DELETE"})
 _URL_SEGMENT = re.compile(r"[A-Za-z0-9._~-]{1,256}\Z")
@@ -93,6 +96,7 @@ class NonexecutingDerivedProfileProposal:
     fresh_capture_ref: str
     _profile_json: str = field(repr=False)
     limitation: str = "secure_revocation_exemplar_only"
+    schema_version: int = 1
     executable: bool = False
     finding_authority: bool = False
     promotion_authority: bool = False
@@ -104,7 +108,7 @@ class NonexecutingDerivedProfileProposal:
 
     def summary(self) -> dict[str, Any]:
         return {
-            "schema_version": 1,
+            "schema_version": self.schema_version,
             "kind": "derived_artifact_exemplar_profile_proposal",
             "proposal_ref": self.proposal_ref,
             "exemplar_capture_digest": self.exemplar_capture_digest,
@@ -402,9 +406,16 @@ def compile_derived_artifact_exemplar_profile(
     fresh_owner_persona_id: str,
     fresh_member_persona_id: str,
     selection: ExemplarProfileSelection,
+    exemplar_kind: str = "secure_exemplar",
 ) -> NonexecutingDerivedProfileProposal:
     """Compile one exact private proposal without sending or authorizing traffic."""
 
+    if type(exemplar_kind) is not str or exemplar_kind not in _EXEMPLAR_KINDS:
+        _deny("exemplar_kind_invalid")
+    phase_actors = (
+        _VULNERABLE_PHASE_ACTORS
+        if exemplar_kind == "vulnerable_exemplar" else _PHASE_ACTORS
+    )
     if (
         not isinstance(selection, ExemplarProfileSelection)
         or not isinstance(fresh_capture, LoadedNativeOrderedCapture)
@@ -416,9 +427,9 @@ def compile_derived_artifact_exemplar_profile(
         ))
         or exemplar_owner_persona_id == exemplar_member_persona_id
         or fresh_owner_persona_id == fresh_member_persona_id
-        or len(selection.phase_source_refs) != 7
-        or len(set(selection.phase_source_refs)) != 7
-        or len(exemplar_native_phase_attestations) != 7
+        or len(selection.phase_source_refs) != len(phase_actors)
+        or len(set(selection.phase_source_refs)) != len(phase_actors)
+        or len(exemplar_native_phase_attestations) != len(phase_actors)
     ):
         _deny("exemplar_input_invalid")
     origin = fresh_capture.target_origin
@@ -438,11 +449,11 @@ def compile_derived_artifact_exemplar_profile(
     if any(item is None for item in phase_observations):
         _deny("exemplar_phase_unavailable")
     indices = [item.record_index for item in phase_observations]
-    if indices != sorted(indices) or len(set(indices)) != 7:
+    if indices != sorted(indices) or len(set(indices)) != len(phase_actors):
         _deny("exemplar_phase_order_invalid")
     phase_records = [_record(exemplar, ref) for ref in selection.phase_source_refs]
     for index, (role, observation, record, attestation) in enumerate(zip(
-        _PHASE_ACTORS, phase_observations, phase_records,
+        phase_actors, phase_observations, phase_records,
         exemplar_native_phase_attestations,
     )):
         persona = exemplar_owner_persona_id if role == "owner" else exemplar_member_persona_id
@@ -519,7 +530,8 @@ def compile_derived_artifact_exemplar_profile(
     }
     if len(substitutions) != 4:
         _deny("exemplar_substitution_ambiguous")
-    baseline, direct_before, revoke, stale, direct_after, cleanup, post_cleanup = phase_records
+    baseline, direct_before, revoke, stale, direct_after, cleanup, post_cleanup = phase_records[:7]
+    owner_absence = phase_records[7] if exemplar_kind == "vulnerable_exemplar" else None
     discovery_baseline = _record(discovery, exemplar_candidate.consumer_source_ref)
     fresh_baseline = _record(fresh, fresh_candidate.consumer_source_ref)
     if (
@@ -568,10 +580,32 @@ def compile_derived_artifact_exemplar_profile(
         ):
             _deny("exemplar_conflicting_operation")
     denials = {
-        "stale_denial": _response_assertion(stale, selection.denial_pointer),
         "direct_denial": _response_assertion(direct_after, selection.denial_pointer),
         "post_cleanup_denial": _response_assertion(post_cleanup, selection.denial_pointer),
     }
+    if exemplar_kind == "secure_exemplar":
+        denials["stale_denial"] = _response_assertion(stale, selection.denial_pointer)
+    else:
+        if owner_absence is None:
+            _deny("exemplar_owner_absence_unconfirmed")
+        if (
+            not 200 <= stale["response_status"] < 300
+            or _json_response_value(stale, selection.effect_pointer) != ex_marker
+            or _selected_value(stale, selection.baseline_resource_locator) != ex_resource
+            or _selected_value(stale, selection.baseline_handle_locator) != ex_handle
+            or any(ex_marker in str(record.get("response_body") or "") for record in (
+                direct_after, post_cleanup, owner_absence,
+            ))
+        ):
+            _deny("exemplar_vulnerable_effect_unconfirmed")
+        if (
+            not _same_request(owner_absence, direct_before)
+            or owner_absence["method"] != "GET"
+            or owner_absence["response_status"] != 404
+            or type(owner_absence.get("response_body")) is not str
+            or _selected_value(owner_absence, selection.direct_resource_locator) != ex_resource
+        ):
+            _deny("exemplar_owner_absence_unconfirmed")
     for item in phase_records:
         _request(item, origin, substitutions)
     profile = {
@@ -597,6 +631,9 @@ def compile_derived_artifact_exemplar_profile(
         "cleanup": _request(cleanup, origin, substitutions),
         "independent_assertions": denials,
     }
+    if exemplar_kind == "vulnerable_exemplar":
+        profile["schema_version"] = 2
+        profile["exemplar_kind"] = exemplar_kind
     route_substitutions = {
         ex_resource: "{OWNED_RESOURCE_ID}",
         ex_member: "{MEMBER_ID}",
@@ -630,6 +667,12 @@ def compile_derived_artifact_exemplar_profile(
         exemplar_capture_digest=exemplar_capture_digest,
         fresh_capture_ref=fresh_capture.capture_ref,
         _profile_json=json.dumps(profile, sort_keys=True, separators=(",", ":"), allow_nan=False),
+        limitation=(
+            "observed_vulnerable_exemplar_no_secure_denial_oracle"
+            if exemplar_kind == "vulnerable_exemplar"
+            else "secure_revocation_exemplar_only"
+        ),
+        schema_version=2 if exemplar_kind == "vulnerable_exemplar" else 1,
     )
 
 

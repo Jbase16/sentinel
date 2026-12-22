@@ -236,6 +236,12 @@ async def test_h1_lineage_scan_routes_to_witness_and_surfaces_only_refs(
     monkeypatch.setattr(
         scans, "_behavioral_scan_scope_authorizer", lambda _session: scope_filter
     )
+    async def persist_redacted_lead(_req, *, session, result, public_lineage):
+        assert session.id == "behavioral-direct-session"
+        assert result["native_artifact_lineage"] is lineage
+        assert public_lineage["candidate_count"] == 1
+
+    monkeypatch.setattr(scans, "_persist_h1_native_scan_leads", persist_redacted_lead)
     session = _Session()
     observed_attempts = []
     secret = "raw-secret-must-not-escape"
@@ -312,6 +318,68 @@ async def test_h1_lineage_scan_routes_to_witness_and_surfaces_only_refs(
     }
     assert secret not in str(summary)
     assert session.behavioral_one_click_summary == summary
+
+
+@pytest.mark.asyncio
+async def test_h1_manifest_summary_is_saved_before_phase_returns(monkeypatch):
+    from core.server.routers import foundry, scans
+
+    state = ApplicationState()
+    state.scan_state = {"session_id": "behavioral-direct-session"}
+    monkeypatch.setattr(ApplicationState, "_instance", state)
+    session = _Session()
+    session.to_dict = lambda: {
+        "id": session.id,
+        "behavioral_one_click": session.behavioral_one_click_summary,
+    }
+    monkeypatch.setattr(
+        scans, "_behavioral_scan_scope_authorizer", lambda _session: lambda _url: True,
+    )
+    lineage = {
+        "status": "analyzed",
+        "capture_ref": "native_ordered_capture:" + "a" * 64,
+        "candidate_count": 1,
+        "candidates": [{
+            "candidate_id": "artifact_lineage_candidate:" + "b" * 64,
+            "required_source_refs": ["source_ref:" + "c" * 64],
+        }],
+        "executable": False,
+        "finding_authority": False,
+        "promotion_authority": False,
+    }
+
+    async def witness(_request, _):
+        return {
+            "kind": "cross_principal_witness_only",
+            "status": "captured_no_proposal",
+            "finding": None, "finding_confirmed": False,
+            "finding_authority": False, "promotion_authority": False,
+            "native_artifact_lineage": lineage,
+        }
+
+    async def persist(_req, *, session, result, public_lineage):
+        public_lineage["lead_manifest_digest"] = "d" * 64
+        public_lineage["candidates"][0]["shape_ref"] = (
+            "h1_operation_shape:" + "e" * 64
+        )
+
+    save = object()
+    db = SimpleNamespace(
+        init=AsyncMock(), _save_session_impl=save,
+        blackbox=SimpleNamespace(enqueue=AsyncMock(), flush=AsyncMock()),
+    )
+    monkeypatch.setattr(scans.Database, "instance", staticmethod(lambda: db))
+    monkeypatch.setattr(foundry, "run_behavioral_authorization_from_url_endpoint", witness)
+    monkeypatch.setattr(scans, "_persist_h1_native_scan_leads", persist)
+
+    await _run_behavioral_one_click_phase(_h1_lineage_request(), session=session)
+    db.blackbox.enqueue.assert_awaited_once()
+    db.blackbox.flush.assert_awaited_once()
+    assert db.blackbox.enqueue.await_args.args[0] is save
+    stored = db.blackbox.enqueue.await_args.args[1]
+    assert stored["behavioral_one_click"]["native_artifact_lineage"][
+        "lead_manifest_digest"
+    ] == "d" * 64
 
 
 @pytest.mark.asyncio
@@ -400,6 +468,85 @@ async def test_h1_lineage_scan_retains_no_effect_capture_without_candidates(monk
     assert summary["native_artifact_lineage"]["candidate_count"] == 0
     assert summary["native_artifact_lineage"]["candidates"] == []
     assert session.findings.added == []
+
+
+@pytest.mark.asyncio
+async def test_h1_scan_lead_requires_registered_persisted_session_before_handoff(
+    monkeypatch,
+):
+    from core.base.session import ScanSession
+    from core.data.db import Database
+    from core.server.routers import scans
+    from core.behavior import native_capture_store, native_scan_lead_store
+
+    target = "https://example.test/app"
+    session = ScanSession(target)
+    state = ApplicationState()
+    monkeypatch.setattr(ApplicationState, "_instance", state)
+    admission = SimpleNamespace(
+        handle="example-program", target_origin="https://example.test",
+        authorization_envelope_id=ENVELOPE_ID,
+        authorization_signature="4" * 64, review_digest="5" * 64,
+        allows=lambda url: url == target,
+    )
+    session.scope_context = SimpleNamespace(
+        scan_id=session.id, mode="bounty", h1_active_admission=admission,
+    )
+    request = _h1_lineage_request()
+    candidate_id = "artifact_lineage_candidate:" + "b" * 64
+    capture_ref = "native_ordered_capture:" + "a" * 64
+    lineage = {
+        "capture_ref": capture_ref, "candidate_count": 1,
+        "candidates": [{"candidate_id": candidate_id}],
+    }
+    result = {"orchestration_receipt": {
+        "receipt_id": "behavioral-" + "c" * 64,
+        "state": "completed", "reused": False,
+    }}
+    capture = SimpleNamespace(
+        candidate_ids=(candidate_id,), source_session_id="owner-session",
+        peer_session_id="member-session",
+    )
+    monkeypatch.setattr(
+        native_capture_store, "load_native_ordered_capture",
+        lambda *_args, **_kwargs: capture,
+    )
+    calls = []
+    def persist(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(
+            lead_manifest_digest="d" * 64,
+            leads=(SimpleNamespace(shape_ref="h1_operation_shape:" + "e" * 64),),
+        )
+    monkeypatch.setattr(native_scan_lead_store, "persist_h1_scan_lead_manifest", persist)
+    async def get_session(_scan_id):
+        return {"id": session.id, "target": target}
+    monkeypatch.setattr(Database, "instance", lambda: SimpleNamespace(get_session=get_session))
+
+    with pytest.raises(ValueError, match="unregistered"):
+        await scans._persist_h1_native_scan_leads(
+            request, session=session, result=result, public_lineage=lineage,
+        )
+    assert calls == []
+    await state.register_session(session.id, session)
+    await scans._persist_h1_native_scan_leads(
+        request, session=session, result=result, public_lineage=lineage,
+    )
+    assert len(calls) == 1
+    assert calls[0]["scan_id"] == session.id
+    assert calls[0]["review_digest"] == admission.review_digest
+    assert calls[0]["capture"] is capture
+    assert lineage["lead_manifest_digest"] == "d" * 64
+    assert lineage["candidates"][0]["shape_ref"] == "h1_operation_shape:" + "e" * 64
+
+    lineage.pop("lead_manifest_digest")
+    lineage["candidates"][0].pop("shape_ref")
+    result["orchestration_receipt"]["reused"] = True
+    with pytest.raises(ValueError, match="admission_invalid"):
+        await scans._persist_h1_native_scan_leads(
+            request, session=session, result=result, public_lineage=lineage,
+        )
+    assert len(calls) == 1
 
 
 def test_anonymous_passive_profile_forbids_persona_identities():

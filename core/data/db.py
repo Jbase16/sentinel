@@ -940,7 +940,13 @@ class Database:
         Returns:
             Dict with session data or None if not found
         """
-        query = "SELECT id, target, status, start_time, end_time, logs, behavioral_one_click, h1_report_review FROM sessions WHERE id = ?"
+        query = """
+            SELECT s.id, s.target, s.status, s.start_time, s.end_time, s.logs,
+                   s.behavioral_one_click, s.h1_report_review,
+                   (SELECT parent_scan_id FROM h1_scan_assessment_links
+                    WHERE child_assessment_session_id = s.id) AS h1_parent_scan_id
+            FROM sessions AS s WHERE s.id = ?
+        """
         rows = await self.fetch_all(query, (session_id,))
 
         if not rows:
@@ -968,6 +974,7 @@ class Database:
                 behavioral_summary if isinstance(behavioral_summary, dict) else None
             ),
             'h1_report_review': h1_report_review,
+            'h1_parent_scan_id': row[8],
         }
 
     # ----------------------------

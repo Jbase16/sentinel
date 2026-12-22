@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import uuid
 from types import SimpleNamespace
 
 import httpx
@@ -16,6 +17,8 @@ from core.behavior.active import CONTROLLED_WORKFLOW
 from core.behavior.derived_artifact_experiment import DERIVED_ARTIFACT_WORKFLOW
 from core.behavior.lineage import ValueLineageLedger
 from core.behavior.native_capture_store import LoadedNativeOrderedCapture, NativeCaptureStoreError
+from core.behavior.native_scan_lead_store import H1NativeScanLeadDenied
+from core.behavior import h1_scan_profile_binding
 from core.behavior.normalize import stable_hash
 from core.bounty.h1_active_admission import H1ActiveAdmissionError
 from core.bounty.h1_active_admission import fetch_h1_active_snapshot
@@ -47,11 +50,23 @@ def _capture(records, envelope) -> LoadedNativeOrderedCapture:
     )
 
 
-def _harness(monkeypatch, *, altered_phase=None):
+def _harness(monkeypatch, *, altered_phase=None, vulnerable=False):
     kwargs, old_values, fresh_values = _fixture(navigation=False)
     base_records = copy.deepcopy(kwargs["exemplar_records"][:3])
     phases = copy.deepcopy(kwargs["exemplar_records"][3:])
     assert len(phases) == 6
+    if vulnerable:
+        phases[2]["response_status"] = 200
+        phases[2]["response_body"] = json.dumps({
+            "documentId": old_values[0], "body": old_values[3],
+        })
+        owner_absence = copy.deepcopy(phases[0])
+        owner_absence.update({
+            "id": "p7-owner-absence", "persona_id": OWNER,
+            "response_status": 404,
+            "response_body": json.dumps({"error": "not_found"}),
+        })
+        phases.append(owner_absence)
     if altered_phase is not None:
         index, changes = altered_phase
         phases[index].update(changes)
@@ -123,6 +138,10 @@ def _harness(monkeypatch, *, altered_phase=None):
     cleanup_calls = []
 
     class CleanupStore:
+        async def close_exemplar_verified(self, **passed):
+            cleanup_calls.append(("close_exemplar_verified", passed))
+            return "h1_exemplar_cleanup_proof:" + "e" * 64
+
         async def bind_proposal(self, **passed):
             cleanup_calls.append(("bind_proposal", passed))
             return True
@@ -209,8 +228,89 @@ def _selection(harness):
     })
 
 
+def _linked_lead(monkeypatch, harness, *, exemplar_kind="secure_exemplar"):
+    """Supply an already verified scan lead and two durable guided handoffs."""
+
+    ref = route.H1ExemplarOriginalScanLead(
+        scan_id=str(uuid.uuid4()),
+        capture_ref="native_ordered_capture:" + "1" * 64,
+        candidate_id="artifact_lineage_candidate:" + "2" * 64,
+    )
+    lead = SimpleNamespace(
+        scan_id=ref.scan_id, capture_ref=ref.capture_ref,
+        candidate_id=ref.candidate_id,
+        lead_manifest_digest="3" * 64,
+        shape_ref="h1_operation_shape:" + "4" * 64,
+        program_handle="owned_program", review_digest="d" * 64,
+        target_origin=ORIGIN, source_persona_id=OWNER,
+        peer_persona_id=MEMBER, source_session_id=SESSION_OWNER,
+        peer_session_id=SESSION_MEMBER,
+    )
+    exemplar = SimpleNamespace(
+        capture_role=exemplar_kind,
+        completion_ref="h1_guided_completion:" + "5" * 64,
+        parent_manifest_digest=lead.lead_manifest_digest,
+        shape_ref=lead.shape_ref,
+        guided_capture_ref=harness.base.capture_ref,
+        guided_candidate_id=harness.base.candidate_ids[0],
+        guided_envelope_id=harness.capture_envelope.envelope_id,
+        guided_envelope_signature=harness.capture_envelope.attestation_signature,
+    )
+    fresh = SimpleNamespace(
+        capture_role="fresh_for_experiment",
+        completion_ref="h1_guided_completion:" + "6" * 64,
+        parent_manifest_digest=lead.lead_manifest_digest,
+        shape_ref=lead.shape_ref,
+        guided_capture_ref=harness.fresh.capture_ref,
+        guided_candidate_id=harness.fresh.candidate_ids[0],
+        guided_envelope_id=harness.envelope.envelope_id,
+        guided_envelope_signature=harness.envelope.attestation_signature,
+    )
+
+    def load_lead(**passed):
+        assert passed["scan_id"] == ref.scan_id
+        assert passed["capture_ref"] == ref.capture_ref
+        assert passed["candidate_id"] == ref.candidate_id
+        assert passed["expected_program_handle"] == "owned_program"
+        assert passed["expected_review_digest"] == "d" * 64
+        assert passed["expected_target_origin"] == ORIGIN
+        assert passed["expected_source_persona_id"] == OWNER
+        assert passed["expected_peer_persona_id"] == MEMBER
+        assert passed["expected_source_session_id"] == SESSION_OWNER
+        assert passed["expected_peer_session_id"] == SESSION_MEMBER
+        return lead
+
+    def load_completion(*, lead: object, capture_role: str):
+        assert lead is state.lead
+        if capture_role == exemplar_kind:
+            return state.exemplar
+        assert capture_role == "fresh_for_experiment"
+        return state.fresh
+
+    state = SimpleNamespace(
+        ref=ref, lead=lead, exemplar=exemplar, fresh=fresh,
+        secure=exemplar if exemplar_kind == "secure_exemplar" else None,
+        vulnerable=exemplar if exemplar_kind == "vulnerable_exemplar" else None,
+    )
+    monkeypatch.setattr(route, "load_h1_scan_lead", load_lead)
+    monkeypatch.setattr(route, "load_guided_completion", load_completion)
+    return state
+
+
+def _reviewed_envelope(harness, profile_ref):
+    reviewed = copy.deepcopy(harness.envelope)
+    reviewed.envelope_id = "c" * 32
+    reviewed.allowed_workflows += [
+        f"{DERIVED_ARTIFACT_WORKFLOW}:{profile_ref}",
+        f"{DERIVED_ARTIFACT_WORKFLOW}:{harness.fresh.capture_ref}:{profile_ref}",
+    ]
+    reviewed.sign()
+    return reviewed
+
+
 async def _observe_all(harness, session_ref):
-    for index, actor in enumerate(route._PHASE_ROLES):
+    roles = route._phase_roles(route._SESSIONS[session_ref].exemplar_kind)
+    for index, actor in enumerate(roles):
         status = await route.observe_h1_derived_phase(
             route.ObserveH1DerivedPhaseRequest(
                 session_ref=session_ref, phase_index=index, dwell_seconds=0.1,
@@ -414,6 +514,321 @@ def test_secure_exemplar_compiles_inert_refs_and_separate_signed_review(monkeypa
 
     finished = asyncio.run(exercise())
     assert finished["proposal"]["limitation"] == "secure_revocation_exemplar_only"
+
+
+def test_vulnerable_exemplar_requires_scan_lead_before_context(monkeypatch):
+    harness = _harness(monkeypatch, vulnerable=True)
+    request = _start(harness).model_copy(update={
+        "exemplar_kind": "vulnerable_exemplar",
+    })
+    with pytest.raises(HTTPException, match="vulnerable_scan_lead_required"):
+        asyncio.run(route.start_h1_derived_exemplar(request, Response(), None))
+    assert harness.identity_calls == []
+    assert harness.lease_calls == []
+
+
+def test_vulnerable_exemplar_refuses_secure_guided_role_before_identity(monkeypatch):
+    harness = _harness(monkeypatch, vulnerable=True)
+    linked = _linked_lead(monkeypatch, harness, exemplar_kind="vulnerable_exemplar")
+    linked.vulnerable.capture_role = "secure_exemplar"
+    request = _start(harness).model_copy(update={
+        "original_scan_lead": linked.ref,
+        "exemplar_kind": "vulnerable_exemplar",
+    })
+    with pytest.raises(HTTPException, match="vulnerable_scan_lead_binding_changed"):
+        asyncio.run(route.start_h1_derived_exemplar(request, Response(), None))
+    assert harness.identity_calls == []
+    assert harness.lease_calls == []
+
+
+def test_vulnerable_exemplar_requires_owner_absence_and_binds_cleanup_proof(monkeypatch):
+    harness = _harness(monkeypatch, vulnerable=True)
+    linked = _linked_lead(monkeypatch, harness, exemplar_kind="vulnerable_exemplar")
+    binding_calls = []
+    monkeypatch.setattr(
+        route, "bind_h1_scan_profile",
+        lambda **passed: (
+            binding_calls.append(passed)
+            or SimpleNamespace(binding_digest="d" * 64)
+        ),
+    )
+
+    async def exercise():
+        request = _start(harness).model_copy(update={
+            "original_scan_lead": linked.ref,
+            "exemplar_kind": "vulnerable_exemplar",
+        })
+        started = await route.start_h1_derived_exemplar(request, Response(), None)
+        assert started["status"] == "observing_vulnerable_exemplar"
+        assert started["vulnerable_completion_ref"] == linked.vulnerable.completion_ref
+        assert "secure_completion_ref" not in started
+        session_ref = started["session_ref"]
+        await _observe_all(harness, session_ref)
+        session = route._SESSIONS[session_ref]
+        assert session.phase_refs[-1].startswith("source_ref:")
+        assert session.attestations[-1].actor_persona_id == OWNER
+        assert len(session.phase_refs) == 8
+        assert (await route.h1_derived_exemplar_status(session_ref, None))[
+            "status"
+        ] == "ready_for_fresh_capture"
+        finished = await route.finish_h1_derived_exemplar(
+            route.FinishH1DerivedExemplarRequest(
+                session_ref=session_ref,
+                fresh_capture_ref=harness.fresh.capture_ref,
+                fresh_candidate_id=harness.fresh.candidate_ids[0],
+                selection=_selection(harness),
+            ), Response(), None,
+        )
+        assert finished["status"] == "proposed"
+        assert finished["exemplar_kind"] == "vulnerable_exemplar"
+        assert finished["vulnerable_completion_ref"] == linked.vulnerable.completion_ref
+        assert finished["exemplar_cleanup_proof_ref"] == (
+            "h1_exemplar_cleanup_proof:" + "e" * 64
+        )
+        assert "secure_completion_ref" not in finished
+        assert finished["executable"] is False
+        assert len(harness.cleanup_calls) == 2
+        close_call = harness.cleanup_calls[0]
+        assert close_call[0] == "close_exemplar_verified"
+        assert close_call[1] == {
+            "capture_ref": harness.base.capture_ref,
+            "candidate_id": harness.base.candidate_ids[0],
+            "owner_absence_source_ref": session.phase_refs[-1],
+            "exemplar_digest": ValueLineageLedger(session.records).capture_digest,
+        }
+        assert harness.cleanup_calls[1][0] == "bind_proposal"
+
+        reviewed = _reviewed_envelope(harness, finished["profile_ref"])
+        monkeypatch.setattr(
+            route, "get_envelope",
+            lambda envelope_id: reviewed if envelope_id == reviewed.envelope_id else None,
+        )
+        released = await route.reviewed_h1_derived_profile(
+            route.ReviewedH1DerivedProfileRequest(
+                proposal_ref=finished["proposal"]["proposal_ref"],
+                reviewed_profile_envelope_id=reviewed.envelope_id,
+            ), Response(), None,
+        )
+        assert released["exemplar_kind"] == "vulnerable_exemplar"
+        assert released["profile_binding_digest"] == "d" * 64
+        assert binding_calls[0]["exemplar_kind"] == "vulnerable_exemplar"
+        assert binding_calls[0]["exemplar_completion"] == linked.vulnerable
+        assert binding_calls[0]["exemplar_cleanup_proof_ref"] == (
+            "h1_exemplar_cleanup_proof:" + "e" * 64
+        )
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("phase_index,change,reason", [
+    (2, {"response_body": '{"body":"owned-canary-000000000000000000000000"}'},
+     "stale_marker_changed"),
+    (2, {"response_status": 403}, "phase_operation_invalid"),
+    (3, {"response_body": "__LEAK_OWNED_MARKER__"},
+     "denial_leaked_owned_marker"),
+    (6, {"response_status": 200}, "phase_operation_invalid"),
+    (6, {"url": ORIGIN + "/api/documents/other"},
+     "owner_absence_route_changed"),
+])
+def test_vulnerable_phase_refusals(monkeypatch, phase_index, change, reason):
+    harness = _harness(monkeypatch, vulnerable=True,
+                       altered_phase=(phase_index, change))
+    if change.get("response_body") == "__LEAK_OWNED_MARKER__":
+        harness.phases[phase_index]["response_body"] = json.dumps({
+            "error": harness.old[3],
+        })
+    linked = _linked_lead(monkeypatch, harness, exemplar_kind="vulnerable_exemplar")
+
+    async def exercise():
+        started = await route.start_h1_derived_exemplar(
+            _start(harness).model_copy(update={
+                "original_scan_lead": linked.ref,
+                "exemplar_kind": "vulnerable_exemplar",
+            }), Response(), None,
+        )
+        for index in range(phase_index):
+            await route.observe_h1_derived_phase(
+                route.ObserveH1DerivedPhaseRequest(
+                    session_ref=started["session_ref"], phase_index=index,
+                    dwell_seconds=0.1,
+                ), Response(), None,
+            )
+        with pytest.raises(HTTPException, match=reason):
+            await route.observe_h1_derived_phase(
+                route.ObserveH1DerivedPhaseRequest(
+                    session_ref=started["session_ref"],
+                    phase_index=phase_index, dwell_seconds=0.1,
+                ), Response(), None,
+            )
+        assert harness.cleanup_calls == []
+        assert route._PROPOSALS == {}
+
+    asyncio.run(exercise())
+
+
+def test_scan_lead_continues_through_secure_fresh_and_review(tmp_path, monkeypatch):
+    harness = _harness(monkeypatch)
+    linked = _linked_lead(monkeypatch, harness)
+    monkeypatch.setenv("SENTINEL_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        h1_scan_profile_binding, "load_h1_scan_lead",
+        lambda **_passed: linked.lead,
+    )
+    monkeypatch.setattr(
+        h1_scan_profile_binding, "load_guided_completion",
+        lambda *, lead, capture_role: (
+            linked.secure if capture_role == "secure_exemplar" else linked.fresh
+        ),
+    )
+
+    async def exercise():
+        request = _start(harness).model_copy(update={
+            "original_scan_lead": linked.ref,
+        })
+        started = await route.start_h1_derived_exemplar(request, Response(), None)
+        assert started["original_scan_lead"] == linked.ref.model_dump()
+        assert started["lead_manifest_digest"] == linked.lead.lead_manifest_digest
+        assert started["secure_completion_ref"] == linked.secure.completion_ref
+        assert len(harness.identity_calls) == 1
+        await _observe_all(harness, started["session_ref"])
+        proposed = await route.finish_h1_derived_exemplar(
+            route.FinishH1DerivedExemplarRequest(
+                session_ref=started["session_ref"],
+                fresh_capture_ref=harness.fresh.capture_ref,
+                fresh_candidate_id=harness.fresh.candidate_ids[0],
+                selection=_selection(harness),
+            ), Response(), None,
+        )
+        assert proposed["lead_manifest_digest"] == linked.lead.lead_manifest_digest
+        assert proposed["fresh_completion_ref"] == linked.fresh.completion_ref
+        proposed_public = json.dumps(proposed)
+        for raw in (*harness.old, *harness.fresh_values):
+            assert raw not in proposed_public
+        reviewed = _reviewed_envelope(harness, proposed["profile_ref"])
+        monkeypatch.setattr(
+            route, "get_envelope",
+            lambda envelope_id: reviewed if envelope_id == reviewed.envelope_id else None,
+        )
+        monkeypatch.setattr(
+            h1_scan_profile_binding, "get_envelope",
+            lambda envelope_id: reviewed if envelope_id == reviewed.envelope_id else None,
+        )
+        released = await route.reviewed_h1_derived_profile(
+            route.ReviewedH1DerivedProfileRequest(
+                proposal_ref=proposed["proposal"]["proposal_ref"],
+                reviewed_profile_envelope_id=reviewed.envelope_id,
+            ), Response(), None,
+        )
+        assert released["original_scan_lead"] == linked.ref.model_dump()
+        assert released["lead_manifest_digest"] == linked.lead.lead_manifest_digest
+        assert released["fresh_completion_ref"] == linked.fresh.completion_ref
+        stored = h1_scan_profile_binding.load_h1_scan_profile(
+            lead=linked.lead, profile_ref=proposed["profile_ref"],
+            reviewed_envelope_id=reviewed.envelope_id,
+            reviewed_envelope_signature=reviewed.attestation_signature,
+        )
+        assert released["profile_binding_digest"] == stored.binding_digest
+        assert stored.secure_completion_ref == linked.secure.completion_ref
+        assert stored.fresh_completion_ref == linked.fresh.completion_ref
+        assert stored.fresh_capture_ref == harness.fresh.capture_ref
+
+    asyncio.run(exercise())
+
+
+def test_scan_lead_mismatch_refuses_start_before_identity_request(monkeypatch):
+    harness = _harness(monkeypatch)
+    linked = _linked_lead(monkeypatch, harness)
+    linked.secure.guided_candidate_id = "artifact_lineage_candidate:" + "9" * 64
+    request = _start(harness).model_copy(update={"original_scan_lead": linked.ref})
+    with pytest.raises(HTTPException, match="secure_scan_lead_binding_changed"):
+        asyncio.run(route.start_h1_derived_exemplar(request, Response(), None))
+    assert harness.identity_calls == []
+    assert harness.lease_calls == []
+    assert route._SESSIONS == {}
+
+
+def test_scan_lead_review_drift_refuses_start_before_identity_request(monkeypatch):
+    harness = _harness(monkeypatch)
+    linked = _linked_lead(monkeypatch, harness)
+    monkeypatch.setattr(
+        route, "load_h1_scan_lead",
+        lambda **_passed: (_ for _ in ()).throw(
+            H1NativeScanLeadDenied("h1_scan_lead_review_changed")
+        ),
+    )
+    request = _start(harness).model_copy(update={"original_scan_lead": linked.ref})
+    with pytest.raises(HTTPException, match="h1_scan_lead_review_changed"):
+        asyncio.run(route.start_h1_derived_exemplar(request, Response(), None))
+    assert harness.identity_calls == []
+
+
+def test_scan_lead_fresh_completion_mismatch_refuses_profile_proposal(monkeypatch):
+    harness = _harness(monkeypatch)
+    linked = _linked_lead(monkeypatch, harness)
+
+    async def exercise():
+        started = await route.start_h1_derived_exemplar(
+            _start(harness).model_copy(update={"original_scan_lead": linked.ref}),
+            Response(), None,
+        )
+        await _observe_all(harness, started["session_ref"])
+        linked.fresh.guided_candidate_id = "artifact_lineage_candidate:" + "9" * 64
+        with pytest.raises(HTTPException, match="fresh_scan_lead_binding_changed"):
+            await route.finish_h1_derived_exemplar(
+                route.FinishH1DerivedExemplarRequest(
+                    session_ref=started["session_ref"],
+                    fresh_capture_ref=harness.fresh.capture_ref,
+                    fresh_candidate_id=harness.fresh.candidate_ids[0],
+                    selection=_selection(harness),
+                ), Response(), None,
+            )
+        assert route._SESSIONS[started["session_ref"]].finish_attempted is False
+        assert route._PROPOSALS == {}
+        assert len(harness.identity_calls) == 1
+
+    asyncio.run(exercise())
+
+
+def test_scan_lead_completion_drift_refuses_review_release(monkeypatch):
+    harness = _harness(monkeypatch)
+    linked = _linked_lead(monkeypatch, harness)
+    bound = []
+    monkeypatch.setattr(
+        route, "bind_h1_scan_profile", lambda **passed: bound.append(passed),
+    )
+
+    async def exercise():
+        started = await route.start_h1_derived_exemplar(
+            _start(harness).model_copy(update={"original_scan_lead": linked.ref}),
+            Response(), None,
+        )
+        await _observe_all(harness, started["session_ref"])
+        proposed = await route.finish_h1_derived_exemplar(
+            route.FinishH1DerivedExemplarRequest(
+                session_ref=started["session_ref"],
+                fresh_capture_ref=harness.fresh.capture_ref,
+                fresh_candidate_id=harness.fresh.candidate_ids[0],
+                selection=_selection(harness),
+            ), Response(), None,
+        )
+        reviewed = _reviewed_envelope(harness, proposed["profile_ref"])
+        monkeypatch.setattr(
+            route, "get_envelope",
+            lambda envelope_id: reviewed if envelope_id == reviewed.envelope_id else None,
+        )
+        linked.fresh.completion_ref = "h1_guided_completion:" + "9" * 64
+        proposal_ref = proposed["proposal"]["proposal_ref"]
+        with pytest.raises(HTTPException, match="fresh_scan_lead_binding_changed"):
+            await route.reviewed_h1_derived_profile(
+                route.ReviewedH1DerivedProfileRequest(
+                    proposal_ref=proposal_ref,
+                    reviewed_profile_envelope_id=reviewed.envelope_id,
+                ), Response(), None,
+            )
+        assert route._PROPOSALS[proposal_ref].profile_released is False
+        assert bound == []
+
+    asyncio.run(exercise())
 
 
 def test_suggestions_use_bound_private_records_without_target_request(monkeypatch):

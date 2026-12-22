@@ -23,7 +23,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from core.base.scope import canonical_origin
 from core.behavior.derived_artifact_experiment import (
@@ -60,6 +60,27 @@ from core.behavior.native_capture_store import (
     load_native_ordered_capture,
     release_native_ordered_capture_operation,
 )
+from core.behavior.native_scan_lead_store import (
+    H1NativeScanLead,
+    H1NativeScanLeadDenied,
+    load_h1_scan_lead,
+)
+from core.behavior.h1_scan_profile_binding import (
+    H1ScanProfileBinding,
+    H1ScanProfileBindingDenied,
+    load_h1_scan_profile,
+)
+from core.behavior.h1_scan_effect_outcome_store import (
+    H1ScanEffectOutcome,
+    H1ScanEffectOutcomeDenied,
+    bind_h1_scan_effect_outcome,
+    load_h1_scan_effect_outcome,
+)
+from core.behavior.h1_scan_effect_pending import (
+    H1ScanEffectPendingDenied,
+    reconcile_pending as reconcile_h1_scan_effect_pending,
+    reserve_h1_scan_effect_pending,
+)
 from core.behavior.normalize import stable_hash
 from core.behavior.receipts import (
     COMPLETED, BehavioralReceiptStore, ReceiptStoreError,
@@ -75,6 +96,13 @@ from core.bounty.h1_derived_assessment_session import (
     create_h1_derived_assessment_session,
 )
 from core.bounty.h1_request_pacing import H1RequestPacer
+from core.bounty.h1_scan_link_intent import (
+    H1ScanLinkIntentBlocked,
+    H1ScanLinkIntentDenied,
+    bind_intent as bind_h1_scan_link_intent,
+    load_intent as load_h1_scan_link_intent,
+    reconcile_intent as reconcile_h1_scan_link_intent,
+)
 from core.cortex.execution_policy import CandidateAction, ExecutionPolicy, PolicyExecutor
 from core.data.h1_owned_cleanup_obligations import (
     H1OwnedCleanupObligationDenied,
@@ -123,6 +151,8 @@ class _H1PromotionRecovery:
     reviewed_profile_ref: str
     reproduction_template: DerivedArtifactReproductionTemplate | None = field(repr=False)
     assessment_session_id: str
+    scan_lead: H1NativeScanLead | None
+    scan_outcome: H1ScanEffectOutcome | None
     expires_at: float
     lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     promotion: dict[str, str] | None = None
@@ -198,6 +228,8 @@ def _promotion_blocked(exc: Exception) -> dict[str, str]:
             H1DerivedAssessmentSessionDenied, DerivedArtifactPromotionDenied,
             H1ActiveAdmissionError, AuthorizationDenied, ReceiptStoreError,
             DerivedArtifactExperimentDenied, DerivedIndependentEvidenceDenied,
+            H1ScanLinkIntentDenied,
+            H1ScanEffectOutcomeDenied,
         )) else "canonical_promotion_unavailable"
     )
     safe_reason = (
@@ -246,7 +278,7 @@ class IndependentAssertionsInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     direct_denial: DenialAssertionInput
-    stale_denial: DenialAssertionInput
+    stale_denial: DenialAssertionInput | None = None
     post_cleanup_denial: DenialAssertionInput
 
 
@@ -276,6 +308,8 @@ class ReproductionTemplateInput(BaseModel):
 class DerivedArtifactProfileInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    schema_version: Literal[1, 2] = 1
+    exemplar_kind: Literal["secure_exemplar", "vulnerable_exemplar"] = "secure_exemplar"
     creation_source_ref: str
     creation_marker_locator: LocatorInput
     creation_resource_locator: LocatorInput
@@ -306,8 +340,29 @@ class DerivedArtifactProfileInput(BaseModel):
         default=None, strict=True, ge=0.25, le=10.0,
     )
 
+    @model_validator(mode="after")
+    def _exemplar_contract(self) -> "DerivedArtifactProfileInput":
+        if (
+            (self.schema_version, self.exemplar_kind) not in {
+                (1, "secure_exemplar"), (2, "vulnerable_exemplar"),
+            }
+            or (self.exemplar_kind == "vulnerable_exemplar"
+                and (self.independent_assertions is None
+                     or self.independent_assertions.stale_denial is not None))
+            or (self.exemplar_kind == "secure_exemplar"
+                and self.independent_assertions is not None
+                and self.independent_assertions.stale_denial is None)
+        ):
+            raise ValueError("profile exemplar kind and denial oracle disagree")
+        return self
+
     def reference(self) -> str:
         material = self.model_dump(mode="json")
+        if self.exemplar_kind == "secure_exemplar":
+            del material["schema_version"]
+            del material["exemplar_kind"]
+        else:
+            material["independent_assertions"].pop("stale_denial", None)
         if self.independent_assertions is None:
             del material["independent_assertions"]
         if self.reproduction_template is None:
@@ -319,6 +374,16 @@ class DerivedArtifactProfileInput(BaseModel):
             if self.identity_email_pointer is None:
                 del material["identity_email_pointer"]
         return stable_hash("derived_experiment_profile", material)
+
+
+class H1OriginalScanLeadInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scan_id: str = Field(
+        pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    )
+    capture_ref: str = Field(pattern=r"^native_ordered_capture:[0-9a-f]{64}$")
+    candidate_id: str = Field(pattern=r"^artifact_lineage_candidate:[0-9a-f]{64}$")
 
 
 class RunDerivedArtifactExperimentRequest(BaseModel):
@@ -342,6 +407,7 @@ class RunDerivedArtifactExperimentRequest(BaseModel):
         default=None, pattern=r"^[0-9a-f]{32}$"
     )
     promote_confirmed_effect: bool = False
+    original_scan_lead: H1OriginalScanLeadInput | None = None
 
 
 class ReconcileDerivedArtifactPromotionRequest(BaseModel):
@@ -650,35 +716,62 @@ async def _promote_h1_recovery(
                 "h1_promotion_independent_evidence_changed"
             )
         try:
+            if context.scan_lead is not None:
+                if context.scan_outcome is None:
+                    context.scan_outcome = load_h1_scan_effect_outcome(
+                        lead=context.scan_lead,
+                    )
+                if (
+                    context.scan_outcome is None
+                    or context.scan_outcome.effect_receipt_id != context.receipt_id
+                ):
+                    raise DerivedArtifactExperimentDenied("h1_scan_effect_outcome_unavailable")
+                bind_h1_scan_link_intent(
+                    lead=context.scan_lead,
+                    outcome=context.scan_outcome,
+                    planned_child_assessment_session_id=context.assessment_session_id,
+                    h1_review_digest=context.snapshot.review_digest,
+                    target_origin=context.plan.target_origin,
+                )
             assessment = await create_h1_derived_assessment_session(
                 session_id=context.assessment_session_id,
                 target_origin=context.plan.target_origin,
                 snapshot=context.snapshot,
                 reviewed_envelope=reviewed_envelope,
             )
-            if context.promotion is not None:
-                return dict(context.promotion)
-            observation, finding = DerivedArtifactPromotionService(
-                EvidenceLedger(receipt_store=receipt_store), receipt_store,
-            ).promote(
-                plan=context.plan,
-                recorder=context.recorder,
-                receipt_id=context.receipt_id,
-                completed_receipt=receipt,
-                assessment_session_id=context.assessment_session_id,
-                reviewed_envelope=reviewed_envelope,
-                reviewed_profile_ref=context.reviewed_profile_ref,
-                reproduction_template=context.reproduction_template,
-                h1_admission=assessment.admission,
-            )
+            if context.promotion is None:
+                observation, finding = DerivedArtifactPromotionService(
+                    EvidenceLedger(receipt_store=receipt_store), receipt_store,
+                ).promote(
+                    plan=context.plan,
+                    recorder=context.recorder,
+                    receipt_id=context.receipt_id,
+                    completed_receipt=receipt,
+                    assessment_session_id=context.assessment_session_id,
+                    reviewed_envelope=reviewed_envelope,
+                    reviewed_profile_ref=context.reviewed_profile_ref,
+                    reproduction_template=context.reproduction_template,
+                    h1_admission=assessment.admission,
+                )
+                context.promotion = {
+                    "state": "promoted",
+                    "assessment_session_id": context.assessment_session_id,
+                    "canonical_observation_id": observation.id,
+                    "canonical_finding_id": finding.id,
+                }
+            if context.scan_lead is not None and "scan_link_ref" not in context.promotion:
+                link = await reconcile_h1_scan_link_intent(context.receipt_id)
+                if isinstance(link, H1ScanLinkIntentBlocked):
+                    raise DerivedArtifactExperimentDenied(link.reason)
+                if (
+                    link.child_assessment_session_id != context.assessment_session_id
+                    or link.canonical_finding_id
+                    != context.promotion["canonical_finding_id"]
+                ):
+                    raise DerivedArtifactExperimentDenied("h1_scan_assessment_link_changed")
+                context.promotion["scan_link_ref"] = link.link_ref
         except Exception as exc:
             raise _H1PromotionDeferred(exc) from exc
-        context.promotion = {
-            "state": "promoted",
-            "assessment_session_id": context.assessment_session_id,
-            "canonical_observation_id": observation.id,
-            "canonical_finding_id": finding.id,
-        }
         return dict(context.promotion)
 
 
@@ -697,6 +790,9 @@ async def run_derived_artifact_experiment_endpoint(
         or _REF.fullmatch(req.candidate_id) is None
         or req.owner_persona_id == req.member_persona_id
         or local_origin == (req.h1_program_handle is not None)
+        or (req.original_scan_lead is not None and (
+            req.h1_program_handle is None or not req.promote_confirmed_effect
+        ))
         or not _exact_url(req.identity_url, req.target_origin)
         or (
             req.profile.identity_response_format == "val_settings_html"
@@ -741,6 +837,10 @@ async def run_derived_artifact_experiment_endpoint(
     if envelope is None or reviewed_envelope is None or owner is None or member is None:
         raise HTTPException(status_code=404, detail="derived_experiment_context_unavailable")
     operation_token: str | None = None
+    scan_lead: H1NativeScanLead | None = None
+    profile_binding: H1ScanProfileBinding | None = None
+    scan_outcome: H1ScanEffectOutcome | None = None
+    scan_outcome_binding: dict[str, str] = {"state": "not_scan_bound"}
     recovery_key: tuple[str, str] | None = None
     recovery_context: _H1PromotionRecovery | None = None
     try:
@@ -837,6 +937,37 @@ async def run_derived_artifact_experiment_endpoint(
             or not _exact_url(member_binding.current_url, req.target_origin)
         ):
             raise DerivedArtifactExperimentDenied("native_persona_sessions_invalid")
+        if req.original_scan_lead is not None:
+            if h1_snapshot is None:
+                raise DerivedArtifactExperimentDenied("h1_scan_lead_requires_h1_review")
+            scan_lead = load_h1_scan_lead(
+                scan_id=req.original_scan_lead.scan_id,
+                capture_ref=req.original_scan_lead.capture_ref,
+                candidate_id=req.original_scan_lead.candidate_id,
+                expected_program_handle=h1_snapshot.handle,
+                expected_review_digest=h1_snapshot.review_digest,
+                expected_target_origin=req.target_origin,
+                expected_source_persona_id=owner.persona_id,
+                expected_peer_persona_id=member.persona_id,
+                expected_source_session_id=owner_binding.session_id,
+                expected_peer_session_id=member_binding.session_id,
+            )
+            from core.server.h1_initial_cleanup import require_initial_cleanup
+
+            await require_initial_cleanup(scan_lead)
+            profile_binding = load_h1_scan_profile(
+                lead=scan_lead, profile_ref=req.reviewed_profile_ref,
+                reviewed_envelope_id=reviewed_envelope.envelope_id,
+                reviewed_envelope_signature=reviewed_envelope.attestation_signature,
+            )
+            if (
+                profile_binding.fresh_capture_ref != req.capture_ref
+                or profile_binding.fresh_candidate_id != req.candidate_id
+                or profile_binding.exemplar_kind != req.profile.exemplar_kind
+            ):
+                raise DerivedArtifactExperimentDenied(
+                    "h1_scan_profile_fresh_capture_changed"
+                )
         operation_token = claim_native_ordered_capture_operation(req.capture_ref)
         captured = load_native_ordered_capture(
             req.capture_ref,
@@ -1034,6 +1165,14 @@ async def run_derived_artifact_experiment_endpoint(
                 "behavioral-" + derived_artifact_receipt_fingerprint(plan),
             )
             _reserve_h1_recovery(recovery_key)
+        if scan_lead is not None and profile_binding is not None:
+            reserve_h1_scan_effect_pending(
+                lead=scan_lead,
+                profile_binding=profile_binding,
+                effect_receipt_id=(
+                    "behavioral-" + derived_artifact_receipt_fingerprint(plan)
+                ),
+            )
         # Both identity pairs and owner before/after reads share the thirteen-request budget.
         account_binding = await verify_native_persona_accounts(
             target_origin=req.target_origin,
@@ -1095,13 +1234,17 @@ async def run_derived_artifact_experiment_endpoint(
                     plan.member_handle,
                 ),
                 direct_denial=denial(reviewed.direct_denial),
-                stale_denial=denial(reviewed.stale_denial),
+                stale_denial=(
+                    denial(reviewed.stale_denial)
+                    if reviewed.stale_denial is not None else None
+                ),
                 cleanup_ack=ResponseAssertion(
                     200,
                     ValueLocator(LocatorKind.RESPONSE_JSON, plan.cleanup_pointer),
                     True,
                 ),
                 post_cleanup_denial=denial(reviewed.post_cleanup_denial),
+                exemplar_kind=profile.exemplar_kind,
             ))
         native_binding = {
             "schema_version": 1,
@@ -1126,7 +1269,59 @@ async def run_derived_artifact_experiment_endpoint(
             native_binding=native_binding, identity_url=req.identity_url,
             native_identity_recheck=native_identity_recheck,
             phase_recorder=phase_recorder,
+            exemplar_kind=profile.exemplar_kind,
         )
+        durable_cleanup_obligation_verified = False
+        cleanup_obligation_reconciliation_reason: str | None = None
+        if h1_snapshot is not None and result.cleanup_verified:
+            try:
+                durable_cleanup_obligation_verified = await H1_OWNED_CLEANUP_OBLIGATIONS.close_verified(
+                    capture_ref=req.capture_ref,
+                    candidate_id=req.candidate_id,
+                    receipt_id=result.receipt.receipt_id,
+                )
+            except Exception as exc:
+                # The independently verified receipt decides finding authority.
+                # A journal write failure must not require replaying spent
+                # target traffic or strand an otherwise reportable finding.
+                cleanup_obligation_reconciliation_reason = (
+                    str(exc) if isinstance(exc, H1OwnedCleanupObligationDenied)
+                    else "h1_cleanup_obligation_journal_unavailable"
+                )
+        if scan_lead is not None and profile_binding is not None:
+            if (
+                result.cleanup_verified
+                and result.verdict in {
+                    "secure_revocation_honored", "vulnerable_stale_artifact_effect",
+                }
+            ):
+                try:
+                    scan_outcome = bind_h1_scan_effect_outcome(
+                        lead=scan_lead, profile_binding=profile_binding,
+                        effect_receipt_id=result.receipt.receipt_id,
+                        verdict=result.verdict,
+                        cleanup_verified=result.cleanup_verified,
+                    )
+                except Exception as exc:
+                    # The receipt has spent its target traffic. Preserve that
+                    # result and make this local evidence-bind failure explicit.
+                    reason = (
+                        str(exc) if isinstance(exc, (
+                            H1ScanEffectOutcomeDenied, H1NativeScanLeadDenied,
+                            ReceiptStoreError,
+                        )) else "h1_scan_effect_outcome_bind_unavailable"
+                    )
+                    scan_outcome_binding = {
+                        "state": "blocked", "reason": reason,
+                    }
+                else:
+                    scan_outcome_binding = {
+                        "state": "bound", "outcome_ref": scan_outcome.outcome_ref,
+                    }
+            else:
+                scan_outcome_binding = {
+                    "state": "ineligible", "reason": "effect_or_cleanup_unverified",
+                }
         if (
             recovery_key is not None
             and result.verdict == "vulnerable_stale_artifact_effect"
@@ -1150,26 +1345,11 @@ async def run_derived_artifact_experiment_endpoint(
                 reviewed_profile_ref=req.reviewed_profile_ref,
                 reproduction_template=reproduction_template,
                 assessment_session_id=str(uuid.uuid4()),
+                scan_lead=scan_lead,
+                scan_outcome=scan_outcome,
                 expires_at=time.monotonic() + _H1_RECOVERY_TTL_SECONDS,
             )
             _retain_h1_recovery(recovery_key, recovery_context)
-        durable_cleanup_obligation_verified = False
-        cleanup_obligation_reconciliation_reason: str | None = None
-        if h1_snapshot is not None and result.cleanup_verified:
-            try:
-                durable_cleanup_obligation_verified = await H1_OWNED_CLEANUP_OBLIGATIONS.close_verified(
-                    capture_ref=req.capture_ref,
-                    candidate_id=req.candidate_id,
-                    receipt_id=result.receipt.receipt_id,
-                )
-            except Exception as exc:
-                # The independently verified receipt decides finding authority.
-                # A journal write failure must not require replaying spent
-                # target traffic or strand an otherwise reportable finding.
-                cleanup_obligation_reconciliation_reason = (
-                    str(exc) if isinstance(exc, H1OwnedCleanupObligationDenied)
-                    else "h1_cleanup_obligation_journal_unavailable"
-                )
         canonical_promotion: dict[str, str] = {"state": "not_requested"}
         if req.promote_confirmed_effect:
             if phase_recorder is None:
@@ -1223,6 +1403,9 @@ async def run_derived_artifact_experiment_endpoint(
     except (
         AuthorizationDenied, DerivedArtifactExperimentDenied,
         H1ActiveAdmissionError, H1DerivedAssessmentSessionDenied,
+        H1NativeScanLeadDenied, H1ScanProfileBindingDenied,
+        H1ScanEffectPendingDenied,
+        H1OwnedCleanupObligationDenied,
         NativeAccountBindingDenied, NativeCaptureStoreError,
         PersonaWindowUnavailable, ReceiptStoreError,
         DerivedIndependentEvidenceDenied, ValueError,
@@ -1269,6 +1452,19 @@ async def run_derived_artifact_experiment_endpoint(
         "native_binding_ref": result.receipt.outcome["native_binding"]["binding_ref"],
         "independent_evidence": result.receipt.outcome.get("independent_evidence"),
         "canonical_promotion": canonical_promotion,
+        "original_scan_lead": (
+            req.original_scan_lead.model_dump()
+            if req.original_scan_lead is not None else None
+        ),
+        "lead_manifest_digest": (
+            scan_lead.lead_manifest_digest if scan_lead is not None else None
+        ),
+        "scan_outcome_binding": scan_outcome_binding,
+        "scan_outcome_reconciliation_route": (
+            "/v1/foundry/behavioral-derived-artifact-scan-outcome-reconcile"
+            if scan_lead is not None and scan_outcome_binding["state"] == "blocked"
+            else None
+        ),
         "provenance_root": (
             result.receipt.outcome.get("provenance_root")
             if result.receipt.outcome else None
@@ -1291,11 +1487,30 @@ async def reconcile_derived_artifact_promotion_endpoint(
     response.headers["Cache-Control"] = "no-store"
     receipt_store = BehavioralReceiptStore()
     try:
-        context = _load_h1_recovery(_recovery_key(receipt_store, req.receipt_id))
-        promotion = await _promote_h1_recovery(context, receipt_store)
+        try:
+            context = _load_h1_recovery(_recovery_key(receipt_store, req.receipt_id))
+        except DerivedArtifactExperimentDenied as exc:
+            if str(exc) != "h1_promotion_private_witness_unavailable":
+                raise
+            intent = load_h1_scan_link_intent(req.receipt_id)
+            if intent is None:
+                raise
+            link = await reconcile_h1_scan_link_intent(req.receipt_id)
+            promotion = (
+                {"state": "blocked", "reason": link.reason}
+                if isinstance(link, H1ScanLinkIntentBlocked) else {
+                    "state": "promoted",
+                    "assessment_session_id": link.child_assessment_session_id,
+                    "canonical_finding_id": link.canonical_finding_id,
+                    "scan_link_ref": link.link_ref,
+                }
+            )
+        else:
+            promotion = await _promote_h1_recovery(context, receipt_store)
     except (
         DerivedArtifactExperimentDenied, DerivedIndependentEvidenceDenied,
         AuthorizationDenied, H1ActiveAdmissionError, ReceiptStoreError,
+        H1ScanLinkIntentDenied,
     ) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except _H1PromotionDeferred as exc:
@@ -1310,6 +1525,34 @@ async def reconcile_derived_artifact_promotion_endpoint(
         "verdict": "vulnerable_stale_artifact_effect",
         "cleanup_verified": True,
         "canonical_promotion": promotion,
+        "target_traffic_sent": False,
+        "executable": False,
+        "finding_authority": False,
+        "promotion_authority": False,
+    }
+
+
+@router.post("/behavioral-derived-artifact-scan-outcome-reconcile")
+async def reconcile_derived_artifact_scan_outcome_endpoint(
+    req: ReconcileDerivedArtifactPromotionRequest,
+    response: Response,
+    _: None = Depends(_h1_local_operator_token),
+) -> dict[str, Any]:
+    """Bind one spent scan effect to its parent without contacting a target."""
+
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        outcome = reconcile_h1_scan_effect_pending(req.receipt_id)
+    except H1ScanEffectPendingDenied as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {
+        "receipt_id": outcome.effect_receipt_id,
+        "receipt_state": "completed",
+        "scan_id": outcome.scan_id,
+        "original_candidate_id": outcome.parent_candidate_id,
+        "verdict": outcome.verdict,
+        "cleanup_verified": outcome.cleanup_verified,
+        "outcome_ref": outcome.outcome_ref,
         "target_traffic_sent": False,
         "executable": False,
         "finding_authority": False,

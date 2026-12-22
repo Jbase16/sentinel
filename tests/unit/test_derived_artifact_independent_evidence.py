@@ -15,6 +15,7 @@ from core.behavior.derived_artifact_independent_evidence import (
     DerivedIndependentEvidenceDenied,
 )
 from core.behavior.lineage import LocatorKind, ValueLocator
+from core.behavior.receipts import BehavioralExecutionReceipt
 from tests.benchmarks.test_derived_artifact_experiment import (
     _bounty_safe_reversible_profile,
     _prepared_experiment,
@@ -73,6 +74,55 @@ def test_independent_replay_matches_both_owned_twins_without_extra_requests(
             assert all(account.bearer not in public for account in twin.accounts.values())
             assert len(calls) == 9
             assert twin.requests_sent == len(discovery) + 9
+        finally:
+            await client.aclose()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("vulnerable,expected", [
+    (True, "vulnerable_stale_artifact_effect"),
+    (False, "inconclusive"),
+])
+def test_vulnerable_exemplar_replay_never_borrows_stale_denial(
+    tmp_path, vulnerable, expected,
+):
+    async def exercise():
+        twin, client, setup, original, envelope, ledger, calls, marker, handle = (
+            await _prepared_experiment(tmp_path, vulnerable=vulnerable)
+        )
+        try:
+            runner, plan = _bounty_safe_reversible_profile(
+                original, runner=setup, envelope=envelope, ledger=ledger
+            )
+            discovery = tuple(ledger._records[item.source_ref] for item in ledger.observations)
+            recorder = DerivedArtifactPhaseRecorder(discovery)
+            for persona, route in runner.executors.items():
+                route.executor.raw_send = recorder.wrap(
+                    route.executor.raw_send, persona_id=persona
+                )
+            secure = _assertions(plan)
+            recorder.start(plan, DerivedArtifactResponseAssertions(
+                revocation_ack=secure.revocation_ack,
+                direct_denial=secure.direct_denial,
+                stale_denial=None,
+                cleanup_ack=secure.cleanup_ack,
+                post_cleanup_denial=secure.post_cleanup_denial,
+                exemplar_kind="vulnerable_exemplar",
+            ))
+            result = await runner.run(
+                plan, envelope=envelope, ledger=ledger,
+                exemplar_kind="vulnerable_exemplar",
+            )
+            restored = BehavioralExecutionReceipt.from_dict(result.receipt.to_dict())
+            evidence = recorder.evaluate(restored)
+            assert result.verdict == evidence.verdict == expected
+            assert evidence.to_dict()["schema_version"] == 2
+            assert evidence.to_dict()["exemplar_kind"] == "vulnerable_exemplar"
+            assert len(calls) == 9
+            assert twin.requests_sent == len(discovery) + 9
+            public = json.dumps(evidence.to_dict())
+            assert marker not in public and handle not in public
         finally:
             await client.aclose()
 

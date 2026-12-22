@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from core.behavior.active import CONTROLLED_WORKFLOW
 from core.behavior.derived_artifact_experiment import DERIVED_ARTIFACT_WORKFLOW
@@ -26,8 +26,25 @@ from core.behavior.native_capture_store import (
     LoadedNativeOrderedCapture,
     NativeCaptureStoreError,
     remember_native_ordered_capture,
+    claim_native_ordered_capture_operation,
+    discard_native_ordered_capture,
+    release_native_ordered_capture_operation,
+)
+from core.behavior.native_scan_lead_store import (
+    H1NativeScanLead,
+    H1NativeScanLeadDenied,
+    bind_guided_completion,
+    h1_operation_shape_ref,
+    load_h1_scan_lead,
+    h1_initial_guided_receipt_input,
+    persist_h1_initial_scan_lead_manifest,
 )
 from core.behavior.normalize import stable_hash
+from core.behavior.receipts import (
+    BehavioralReceiptStore, ReceiptStoreError, redacted_receipt_context, request_fingerprint,
+)
+from core.server.h1_initial_scan_source import validate_h1_initial_scan_source
+from core.server.h1_initial_cleanup import require_initial_cleanup
 from core.bounty.h1_active_admission import H1ActiveAdmissionError, fetch_h1_active_snapshot
 from core.bounty.h1_attribution import required_per_request_header
 from core.bounty.h1_client import HackerOneClient
@@ -56,7 +73,10 @@ router = APIRouter(tags=["foundry"])
 _PHASE_ROLES = ("owner", "owner", "member")
 _PHASE_LABELS = ("create_synthetic_resource", "produce_derived_handle", "member_baseline_read")
 _PHASE_METHODS = (frozenset({"POST"}), frozenset({"GET", "POST"}), frozenset({"GET"}))
-CaptureRole = Literal["secure_exemplar", "fresh_for_experiment"]
+CaptureRole = Literal[
+    "secure_exemplar", "vulnerable_exemplar", "fresh_for_experiment",
+    "initial_scan_lead",
+]
 _SESSION_TTL_SECONDS = 14 * 60
 _START_TTL_SECONDS = 15 * 60
 _MAX_SESSIONS = 4
@@ -70,6 +90,16 @@ class H1GuidedCaptureDenied(ValueError):
     """The reviewed scope, native account, or exact capture is unavailable."""
 
 
+class H1GuidedOriginalScanLead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scan_id: str = Field(
+        pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    )
+    capture_ref: str = Field(pattern=r"^native_ordered_capture:[0-9a-f]{64}$")
+    candidate_id: str = Field(pattern=r"^artifact_lineage_candidate:[0-9a-f]{64}$")
+
+
 class StartH1GuidedCaptureRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -79,6 +109,23 @@ class StartH1GuidedCaptureRequest(BaseModel):
     identity_url: str = Field(min_length=8, max_length=4096)
     owner_persona_id: str = Field(min_length=1, max_length=512)
     member_persona_id: str = Field(min_length=1, max_length=512)
+    original_scan_lead: H1GuidedOriginalScanLead | None = None
+    source_scan_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+    source_scan_envelope_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    source_peer_target_url: str | None = Field(default=None, min_length=8, max_length=4096)
+
+    @model_validator(mode="after")
+    def validate_initial_source(self):
+        if self.capture_role == "initial_scan_lead":
+            if (self.source_scan_id is None or self.source_scan_envelope_id is None
+                    or self.original_scan_lead is not None
+                    or self.source_scan_envelope_id == self.envelope_id):
+                raise ValueError("initial_scan_lead requires original scan and fresh guided authority")
+        elif any(value is not None for value in (
+            self.source_scan_id, self.source_scan_envelope_id, self.source_peer_target_url,
+        )):
+            raise ValueError("source scan fields require initial_scan_lead role")
+        return self
 
 
 class ObserveH1GuidedCaptureRequest(BaseModel):
@@ -114,6 +161,13 @@ class _GuidedCaptureSession:
     member_persona_id: str
     owner_session_id: str
     member_session_id: str
+    original_scan_lead: H1GuidedOriginalScanLead | None = None
+    lead_manifest_digest: str | None = None
+    lead_shape_ref: str | None = None
+    source_scan_id: str | None = None
+    source_scan_envelope_id: str | None = None
+    source_peer_target_url: str | None = None
+    initial_source: dict[str, Any] | None = None
     records: list[dict[str, Any]] = field(default_factory=list, repr=False)
     attempted_phases: set[int] = field(default_factory=set)
     started_at: float = 0.0
@@ -140,6 +194,59 @@ def _purge() -> None:
     for key, expires_at in tuple(_STARTED.items()):
         if expires_at <= now:
             del _STARTED[key]
+
+
+def _load_scan_lead(
+    *, ref: H1GuidedOriginalScanLead | None, snapshot: Any,
+    owner: Any, member: Any, sessions: dict[str, str],
+) -> H1NativeScanLead | None:
+    if ref is None:
+        return None
+    return load_h1_scan_lead(
+        scan_id=ref.scan_id,
+        capture_ref=ref.capture_ref,
+        candidate_id=ref.candidate_id,
+        expected_program_handle=snapshot.handle,
+        expected_review_digest=snapshot.review_digest,
+        expected_target_origin=snapshot.target_origin,
+        expected_source_persona_id=owner.persona_id,
+        expected_peer_persona_id=member.persona_id,
+        expected_source_session_id=sessions[owner.persona_id],
+        expected_peer_session_id=sessions[member.persona_id],
+    )
+
+
+async def _session_scan_lead(
+    session: _GuidedCaptureSession, *, snapshot: Any, owner: Any,
+    member: Any, sessions: dict[str, str],
+) -> H1NativeScanLead | None:
+    lead = _load_scan_lead(
+        ref=session.original_scan_lead, snapshot=snapshot,
+        owner=owner, member=member, sessions=sessions,
+    )
+    if lead is not None and (
+        lead.lead_manifest_digest != session.lead_manifest_digest
+        or lead.shape_ref != session.lead_shape_ref
+    ):
+        _deny("h1_guided_scan_lead_changed")
+    await require_initial_cleanup(lead)
+    return lead
+
+
+async def _recheck_initial_source(
+    session: _GuidedCaptureSession, *, snapshot: Any, sessions: dict[str, str],
+) -> None:
+    if session.capture_role != "initial_scan_lead":
+        return
+    current = await validate_h1_initial_scan_source(
+        scan_id=session.source_scan_id,
+        scan_envelope_id=session.source_scan_envelope_id,
+        peer_target_url=session.source_peer_target_url, snapshot=snapshot,
+        owner_persona_id=session.owner_persona_id,
+        member_persona_id=session.member_persona_id, sessions=sessions,
+    )
+    if current != session.initial_source:
+        _deny("h1_guided_initial_scan_changed")
 
 
 async def _context(
@@ -170,7 +277,7 @@ async def _context(
     admission = snapshot.admit(envelope, expected_review_digest=expected_review_digest)
     origin = snapshot.target_origin
     required_workflows = (
-        {CONTROLLED_WORKFLOW} if capture_role == "secure_exemplar"
+        {CONTROLLED_WORKFLOW} if capture_role != "fresh_for_experiment"
         else {CONTROLLED_WORKFLOW, DERIVED_ARTIFACT_WORKFLOW}
     )
     if (
@@ -233,6 +340,12 @@ def _summary(session: _GuidedCaptureSession) -> dict[str, Any]:
         "finding_authority": False,
         "promotion_authority": False,
     }
+    if session.source_scan_id is not None:
+        summary["source_scan_id"] = session.source_scan_id
+        summary["source_scan_envelope_id"] = session.source_scan_envelope_id
+    if session.original_scan_lead is not None:
+        summary["original_scan_lead"] = session.original_scan_lead.model_dump()
+        summary["lead_manifest_digest"] = session.lead_manifest_digest
     if session.finish_attempted:
         summary.update({
             "attempted_capture_ref": session.attempted_capture_ref,
@@ -260,6 +373,22 @@ async def start_h1_derived_guided_capture(
             owner_persona_id=req.owner_persona_id,
             member_persona_id=req.member_persona_id,
         )
+        initial_source = None
+        if req.capture_role == "initial_scan_lead":
+            initial_source = await validate_h1_initial_scan_source(
+                scan_id=req.source_scan_id,
+                scan_envelope_id=req.source_scan_envelope_id,
+                peer_target_url=req.source_peer_target_url, snapshot=snapshot,
+                owner_persona_id=owner.persona_id, member_persona_id=member.persona_id,
+                sessions=sessions,
+            )
+            if await H1_OWNED_CLEANUP_OBLIGATIONS.get_for_source_scan(req.source_scan_id) is not None:
+                _deny("h1_guided_initial_scan_already_attempted")
+        lead = _load_scan_lead(
+            ref=req.original_scan_lead, snapshot=snapshot,
+            owner=owner, member=member, sessions=sessions,
+        )
+        await require_initial_cleanup(lead)
         async with _LOCK:
             _purge()
             if len(_SESSIONS) >= _MAX_SESSIONS or len(_STARTED) >= _MAX_STARTS:
@@ -301,6 +430,13 @@ async def start_h1_derived_guided_capture(
                 member_persona_id=member.persona_id,
                 owner_session_id=sessions[owner.persona_id],
                 member_session_id=sessions[member.persona_id],
+                original_scan_lead=req.original_scan_lead,
+                lead_manifest_digest=(lead.lead_manifest_digest if lead is not None else None),
+                lead_shape_ref=(lead.shape_ref if lead is not None else None),
+                source_scan_id=req.source_scan_id,
+                source_scan_envelope_id=req.source_scan_envelope_id,
+                source_peer_target_url=req.source_peer_target_url,
+                initial_source=initial_source,
                 started_at=time.monotonic(),
             )
             _SESSIONS[session_ref] = session
@@ -308,7 +444,8 @@ async def start_h1_derived_guided_capture(
     except Exception as exc:
         reason = str(exc) if isinstance(exc, (
             H1GuidedCaptureDenied, H1OneUseExemplarDenied,
-            H1ActiveAdmissionError, AuthorizationDenied,
+            H1ActiveAdmissionError, AuthorizationDenied, H1NativeScanLeadDenied,
+            NativeCaptureStoreError, ReceiptStoreError, H1OwnedCleanupObligationDenied,
         )) else "h1_guided_start_denied"
         raise HTTPException(status_code=409, detail=reason) from exc
 
@@ -340,7 +477,7 @@ async def observe_h1_derived_guided_phase(
             index = len(session.records)
             if index != req.phase_index or index >= 3 or index in session.attempted_phases:
                 _deny("h1_guided_phase_order_invalid")
-            envelope, snapshot, admission, _, _, sessions = await _context(
+            envelope, snapshot, admission, owner, member, sessions = await _context(
                 envelope_id=session.envelope_id,
                 capture_role=session.capture_role,
                 h1_program_handle=session.h1_program_handle,
@@ -356,6 +493,11 @@ async def observe_h1_derived_guided_phase(
                 or sessions[session.member_persona_id] != session.member_session_id
             ):
                 _deny("h1_guided_phase_binding_changed")
+            await _recheck_initial_source(session, snapshot=snapshot, sessions=sessions)
+            await _session_scan_lead(
+                session, snapshot=snapshot,
+                owner=owner, member=member, sessions=sessions,
+            )
             role = _PHASE_ROLES[index]
             persona_id = session.owner_persona_id if role == "owner" else session.member_persona_id
             binding = await driver.persona_session_binding(persona_id)
@@ -371,6 +513,8 @@ async def observe_h1_derived_guided_phase(
                     member_persona_id=session.member_persona_id,
                     h1_review_digest=session.h1_review_digest,
                     envelope_id=session.envelope_id,
+                    **({"source_scan_id": session.source_scan_id}
+                       if session.capture_role == "initial_scan_lead" else {}),
                 )
             session.attempted_phases.add(index)
             try:
@@ -413,7 +557,8 @@ async def observe_h1_derived_guided_phase(
             reason = str(exc) if isinstance(exc, (
                 H1GuidedCaptureDenied, H1OneUseExemplarDenied,
                 H1ActiveAdmissionError, AuthorizationDenied,
-                H1OwnedCleanupObligationDenied,
+                H1OwnedCleanupObligationDenied, H1NativeScanLeadDenied,
+                NativeCaptureStoreError, ReceiptStoreError,
             )) else "h1_guided_phase_capture_denied"
             raise HTTPException(status_code=409, detail=reason) from exc
 
@@ -426,6 +571,7 @@ async def finish_h1_derived_guided_capture(
     response.headers["Cache-Control"] = "no-store"
     async with _LOCK:
         session: _GuidedCaptureSession | None = None
+        initial_capture_operation: str | None = None
         try:
             _purge()
             session = _SESSIONS.get(req.session_ref)
@@ -450,6 +596,11 @@ async def finish_h1_derived_guided_capture(
                 or sessions[member.persona_id] != session.member_session_id
             ):
                 _deny("h1_guided_finish_binding_changed")
+            await _recheck_initial_source(session, snapshot=snapshot, sessions=sessions)
+            lead = await _session_scan_lead(
+                session, snapshot=snapshot,
+                owner=owner, member=member, sessions=sessions,
+            )
             _scope_records(session.records, admission)
 
             def allowed(url: str) -> bool:
@@ -486,11 +637,21 @@ async def finish_h1_derived_guided_capture(
                 except H1DerivedExemplarDenied:
                     continue
                 complete.append(candidate.candidate_id)
-            if len(complete) != 1:
+            if (len(complete) != 1 or (
+                session.capture_role == "initial_scan_lead"
+                and len(ledger.artifact_candidates) != 1
+            )):
                 _deny("h1_guided_complete_candidate_not_unique")
             session.finish_attempted = True
             session.attempted_capture_ref = loaded.capture_ref
             session.attempted_candidate_id = complete[0]
+            if lead is not None:
+                candidate = next(
+                    item for item in ledger.artifact_candidates
+                    if item.candidate_id == complete[0]
+                )
+                if h1_operation_shape_ref(candidate) != lead.shape_ref:
+                    _deny("h1_guided_scan_lead_shape_changed")
             pointer = await _identity_pointer(
                 identity_url=session.identity_url, origin=session.target_origin,
                 admission=admission, owner=owner, member=member, sessions=sessions,
@@ -517,8 +678,66 @@ async def finish_h1_derived_guided_capture(
             ):
                 _deny("h1_guided_private_capture_unavailable")
             session.capture_retained_at_finish_attempt = True
+            if session.capture_role == "initial_scan_lead":
+                initial_capture_operation = claim_native_ordered_capture_operation(loaded.capture_ref)
+            initial_manifest = None
+            if session.capture_role == "initial_scan_lead":
+                candidate = loaded.select_candidate(complete[0])
+                manifest_input = {
+                    **session.initial_source,
+                    "program_handle": session.h1_program_handle,
+                    "review_digest": session.h1_review_digest,
+                    "envelope_id": session.envelope_id,
+                    "envelope_signature": session.envelope_signature,
+                    "target_origin": session.target_origin,
+                    "source_persona_id": session.owner_persona_id,
+                    "peer_persona_id": session.member_persona_id,
+                    "source_session_id": session.owner_session_id,
+                    "peer_session_id": session.member_session_id,
+                    "cleanup_obligation_ref": session.cleanup_obligation_ref,
+                }
+                receipt_input = dict(manifest_input)
+                receipt_input.pop("scan_peer_target_url", None)
+                receipt_input["scan_target_ref"] = stable_hash(
+                    "h1_scan_target", receipt_input.pop("scan_target_url"),
+                )
+                receipt_input.update({
+                    "capture_ref": loaded.capture_ref,
+                    "candidate_id": complete[0],
+                    "shape_ref": h1_operation_shape_ref(candidate),
+                })
+                fingerprint_input = h1_initial_guided_receipt_input(**receipt_input)
+                fingerprint = request_fingerprint(fingerprint_input)
+                receipt_store = BehavioralReceiptStore()
+                reservation = receipt_store.reserve(
+                    fingerprint, context=redacted_receipt_context(
+                        target_origin=session.target_origin, envelope_id=session.envelope_id,
+                        source_persona_id=session.owner_persona_id,
+                        peer_persona_id=session.member_persona_id,
+                    ),
+                )
+                if not reservation.created or reservation.reservation_token is None:
+                    _deny("h1_guided_initial_receipt_replay")
+                receipt = receipt_store.complete(
+                    fingerprint, reservation_token=reservation.reservation_token,
+                    outcome={
+                        "kind": "h1_scan_guided_initial_witness",
+                        "finding": None, "finding_confirmed": False,
+                        "finding_authority": False, "promotion_authority": False,
+                        **{key: value for key, value in fingerprint_input.items() if key != "mode"},
+                    },
+                )
+                initial_manifest = persist_h1_initial_scan_lead_manifest(
+                    **manifest_input, witness_receipt_id=receipt.receipt_id, capture=loaded,
+                )
+            completion = None
+            if lead is not None:
+                completion = bind_guided_completion(
+                    lead=lead, capture_role=session.capture_role,
+                    guided_capture=loaded, guided_candidate_id=complete[0],
+                )
             del _SESSIONS[session.session_ref]
-            return {
+            result = {
                 "status": "retained_complete_discovery",
                 "capture_role": session.capture_role,
                 "capture_ref": loaded.capture_ref,
@@ -529,11 +748,53 @@ async def finish_h1_derived_guided_capture(
                 "finding_authority": False,
                 "promotion_authority": False,
             }
+            if initial_manifest is not None:
+                initial_lead = initial_manifest.leads[0]
+                result.update({
+                    "source_scan_id": session.source_scan_id,
+                    "source_scan_envelope_id": session.source_scan_envelope_id,
+                    "original_scan_lead": {
+                        "scan_id": initial_lead.scan_id,
+                        "capture_ref": initial_lead.capture_ref,
+                        "candidate_id": initial_lead.candidate_id,
+                    },
+                    "lead_manifest_digest": initial_lead.lead_manifest_digest,
+                    "witness_receipt_id": initial_lead.witness_receipt_id,
+                })
+            if session.original_scan_lead is not None:
+                if completion is None:
+                    _deny("h1_guided_completion_unavailable")
+                result["original_scan_lead"] = session.original_scan_lead.model_dump()
+                result["lead_manifest_digest"] = session.lead_manifest_digest
+                result["guided_completion_ref"] = completion.completion_ref
+            return result
         except Exception as exc:
+            if (
+                session is not None and session.capture_role == "initial_scan_lead"
+                and session.capture_retained_at_finish_attempt
+                and initial_capture_operation is not None
+            ):
+                # A failed publication must not leave a raw capture available
+                # through an older exemplar entry that does not require a lead.
+                # The owned resource still needs cleanup; only local evidence is
+                # invalidated here and its durable reminder remains open.
+                discard_native_ordered_capture(
+                    session.attempted_capture_ref,
+                    operation_token=initial_capture_operation,
+                    expected_target_origin=session.target_origin,
+                    expected_source_persona_id=session.owner_persona_id,
+                    expected_peer_persona_id=session.member_persona_id,
+                    expected_envelope_id=session.envelope_id,
+                    expected_envelope_signature=session.envelope_signature,
+                    expected_source_session_id=session.owner_session_id,
+                    expected_peer_session_id=session.member_session_id,
+                )
+                session.capture_retained_at_finish_attempt = False
             reason = str(exc) if isinstance(exc, (
                 H1GuidedCaptureDenied, H1OneUseExemplarDenied,
                 H1ActiveAdmissionError, NativeCaptureStoreError,
                 AuthorizationDenied, H1OwnedCleanupObligationDenied,
+                H1NativeScanLeadDenied, ReceiptStoreError,
             )) else "h1_guided_finish_denied"
             detail: str | dict[str, Any] = reason
             if session is not None and session.finish_attempted:
@@ -555,6 +816,11 @@ async def finish_h1_derived_guided_capture(
                     "capture_retained": session.capture_retained_at_finish_attempt,
                 }
             raise HTTPException(status_code=409, detail=detail) from exc
+        finally:
+            if initial_capture_operation is not None and session is not None:
+                release_native_ordered_capture_operation(
+                    session.attempted_capture_ref, initial_capture_operation,
+                )
 
 
 @router.post("/h1-derived-guided-capture-cancel")

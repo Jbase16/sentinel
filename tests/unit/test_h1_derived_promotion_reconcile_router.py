@@ -6,13 +6,24 @@ import asyncio
 from types import SimpleNamespace
 
 import httpx
+import pytest
 
 from core.server.api import app
 from core.server.routers import val_derived_exemplar
 
 
-def test_h1_promotion_reconcile_is_mounted_and_requires_local_operator_token(
-    monkeypatch,
+@pytest.mark.parametrize(("path", "expected_detail"), [
+    (
+        "/v1/foundry/behavioral-derived-artifact-promotion-reconcile",
+        "h1_promotion_private_witness_unavailable",
+    ),
+    (
+        "/v1/foundry/behavioral-derived-artifact-scan-outcome-reconcile",
+        "h1_scan_effect_pending_unavailable",
+    ),
+])
+def test_h1_reconcile_is_mounted_and_requires_local_operator_token(
+    monkeypatch, path, expected_detail,
 ):
     monkeypatch.setattr(
         val_derived_exemplar, "get_config",
@@ -21,7 +32,6 @@ def test_h1_promotion_reconcile_is_mounted_and_requires_local_operator_token(
             security=SimpleNamespace(api_token="synthetic-operator-token"),
         ),
     )
-    path = "/v1/foundry/behavioral-derived-artifact-promotion-reconcile"
     assert path in app.openapi()["paths"]
     body = {"receipt_id": "behavioral-" + "0" * 64}
 
@@ -37,7 +47,7 @@ def test_h1_promotion_reconcile_is_mounted_and_requires_local_operator_token(
             )
         assert missing.status_code == 401
         assert authorized.status_code == 409
-        assert authorized.json()["detail"] == "h1_promotion_private_witness_unavailable"
+        assert authorized.json()["detail"] == expected_detail
 
         remote = httpx.ASGITransport(app=app, client=("203.0.113.7", 1234))
         async with httpx.AsyncClient(

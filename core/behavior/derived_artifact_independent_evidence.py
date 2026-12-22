@@ -75,14 +75,20 @@ class DerivedArtifactResponseAssertions:
 
     revocation_ack: ResponseAssertion
     direct_denial: ResponseAssertion
-    stale_denial: ResponseAssertion
+    stale_denial: ResponseAssertion | None
     cleanup_ack: ResponseAssertion
     post_cleanup_denial: ResponseAssertion
+    exemplar_kind: str = "secure_exemplar"
 
     def validate(self, plan: DerivedArtifactExperimentPlan) -> None:
         if (
-            not all(isinstance(item, ResponseAssertion) for item in (
-                self.revocation_ack, self.direct_denial, self.stale_denial,
+            self.exemplar_kind not in {"secure_exemplar", "vulnerable_exemplar"}
+            or (self.exemplar_kind == "secure_exemplar"
+                and not isinstance(self.stale_denial, ResponseAssertion))
+            or (self.exemplar_kind == "vulnerable_exemplar"
+                and self.stale_denial is not None)
+            or not all(isinstance(item, ResponseAssertion) for item in (
+                self.revocation_ack, self.direct_denial,
                 self.cleanup_ack, self.post_cleanup_denial,
             ))
             or self.revocation_ack.locator.pointer != plan.revoke_pointer
@@ -92,7 +98,8 @@ class DerivedArtifactResponseAssertions:
             or not 200 <= self.revocation_ack.status < 300
             or not 200 <= self.cleanup_ack.status < 300
             or any(item.status not in {401, 403, 404} for item in (
-                self.direct_denial, self.stale_denial, self.post_cleanup_denial
+                self.direct_denial, self.post_cleanup_denial,
+                *([self.stale_denial] if self.stale_denial is not None else []),
             ))
         ):
             raise DerivedIndependentEvidenceDenied("reviewed_assertions_invalid")
@@ -110,11 +117,12 @@ class DerivedIndependentEvidence:
     verdict: str
     cleanup_verified: bool
     evidence_ref: str
+    exemplar_kind: str = "secure_exemplar"
     finding_authority: bool = field(default=False, init=False)
     promotion_authority: bool = field(default=False, init=False)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        value = {
             "schema_version": 1,
             "kind": "derived_artifact_independent_evidence",
             "receipt_id": self.receipt_id,
@@ -130,6 +138,10 @@ class DerivedIndependentEvidence:
             "finding_authority": False,
             "promotion_authority": False,
         }
+        if self.exemplar_kind == "vulnerable_exemplar":
+            value["schema_version"] = 2
+            value["exemplar_kind"] = self.exemplar_kind
+        return value
 
 
 class DerivedArtifactPhaseRecorder:
@@ -151,6 +163,13 @@ class DerivedArtifactPhaseRecorder:
 
     def __repr__(self) -> str:
         return "DerivedArtifactPhaseRecorder(private_exchanges=REDACTED)"
+
+    @property
+    def exemplar_kind(self) -> str:
+        return (
+            self._assertions.exemplar_kind
+            if self._assertions is not None else "secure_exemplar"
+        )
 
     def wrap(
         self,
@@ -336,6 +355,7 @@ class DerivedArtifactPhaseRecorder:
             stale_denial=assertions.stale_denial,
             cleanup_ack=assertions.cleanup_ack,
             post_cleanup_denial=assertions.post_cleanup_denial,
+            exemplar_kind=assertions.exemplar_kind,
         )
         evaluation = evaluate_derived_artifact_revocation(
             annotated_candidates[0], records, owned_marker=plan.marker, profile=profile
@@ -355,6 +375,28 @@ class DerivedArtifactPhaseRecorder:
                 evaluation.reason_codes,
             )
             raise DerivedIndependentEvidenceDenied("independent_evaluation_mismatch")
+        assertion_items = (
+            ("revocation_ack", assertions.revocation_ack),
+            ("direct_denial", assertions.direct_denial),
+            ("cleanup_ack", assertions.cleanup_ack),
+            ("post_cleanup_denial", assertions.post_cleanup_denial),
+        )
+        if assertions.stale_denial is not None:
+            assertion_items = (*assertion_items, ("stale_denial", assertions.stale_denial))
+        assertion_material = {
+            name: {
+                "status": item.status,
+                "locator": item.locator.to_dict(),
+                "expected_value": item.expected_value,
+            }
+            for name, item in assertion_items
+        }
+        if assertions.exemplar_kind == "vulnerable_exemplar":
+            assertion_material = {
+                "schema_version": 2,
+                "exemplar_kind": assertions.exemplar_kind,
+                "assertions": assertion_material,
+            }
         material = {
             "receipt_id": receipt_id,
             "plan_ref": plan.plan_ref,
@@ -362,23 +404,12 @@ class DerivedArtifactPhaseRecorder:
             "candidate_id": plan.candidate.candidate_id,
             "artifact_ref": plan.candidate.artifact_ref,
             "phase_evidence_ref": phase_evidence["evidence_ref"],
-            "assertions_ref": stable_hash("derived_response_assertions", {
-                name: {
-                    "status": item.status,
-                    "locator": item.locator.to_dict(),
-                    "expected_value": item.expected_value,
-                }
-                for name, item in (
-                    ("revocation_ack", assertions.revocation_ack),
-                    ("direct_denial", assertions.direct_denial),
-                    ("stale_denial", assertions.stale_denial),
-                    ("cleanup_ack", assertions.cleanup_ack),
-                    ("post_cleanup_denial", assertions.post_cleanup_denial),
-                )
-            }),
+            "assertions_ref": stable_hash("derived_response_assertions", assertion_material),
             "verdict": evaluation.verdict,
             "cleanup_verified": evaluation.cleanup_verified,
         }
+        if assertions.exemplar_kind == "vulnerable_exemplar":
+            material["exemplar_kind"] = assertions.exemplar_kind
         return DerivedIndependentEvidence(
             **material,
             evidence_ref=stable_hash("derived_independent_evidence", material),

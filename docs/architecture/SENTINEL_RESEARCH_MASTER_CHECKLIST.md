@@ -80,8 +80,29 @@ certify the effect.
       and separate signed profile review. The
       [guided handoff](H1_DERIVED_GUIDED_EXEMPLAR_HANDOFF_2026-12-04.md)
       is focused-tested through both secure/no-finding and simulated
-      vulnerable/report outcomes. It has no live H1 or native UI proof and
-      does not establish automatic continuity from a scan lead.
+      vulnerable/report outcomes. The current scan-lead continuity code retains
+      the originating scan through both captures, reviewed profile, one-shot
+      effect, and parent report in hermetic tests. It has no live H1 or native
+      UI walkthrough proof.
+- [x] Continue the original URL scan through bounded, reviewed owner and peer actions
+      when a page load alone produces no artifact. Bind each action and its
+      captured request to the original scan, current program scope, native
+      account sessions, per-request conduct rules, and a cleanup plan before
+      compiling a producer-to-consumer lead. The initial zero-candidate scan
+      remains unchanged; a separate guided receipt and v2 manifest retain the
+      interactive lead and its open cleanup obligation. The
+      [interactive discovery work order](H1_SCAN_BOUND_INTERACTIVE_DISCOVERY_WORK_ORDER_2026-12-20.md)
+      is implemented through its nonexecuting lead stop; the
+      [owned VAL acceptance](H1_SCAN_BOUND_INTERACTIVE_DISCOVERY_ACCEPTANCE_2026-12-22.md)
+      proves zero page-load leads followed by one guided lead, without a finding.
+- [x] Verify retirement of the guided initial resource, close its durable cleanup
+      obligation from an independent owner read, and continue the retained lead
+      through the existing proof workflow. The
+      [initial retirement acceptance](H1_SCAN_BOUND_INITIAL_RETIREMENT_ACCEPTANCE_2026-12-22.md)
+      records both complete background native paths: the vulnerable twin yields
+      one original-scan report draft and the secure twin yields none. Both close
+      initial cleanup, retain the original zero-candidate scan history, and end
+      with a clean lab. This is owned-VAL evidence with a synthetic H1 snapshot.
 - [x] Prove the same export-handle revocation experiment distinguishes a
       vulnerable twin from a secure twin through the owned VAL native path.
 - [x] Refuse wrong actor, wrong artifact, expired or replayed authority, and
@@ -156,18 +177,33 @@ yield under this evaluation.
 The [H1 URL artifact lineage scan](H1_URL_ARTIFACT_LINEAGE_SCAN_2026-12-04.md)
 exposes a focused-tested **H1 leads** choice in Bug Bounty mode. The entered
 URL routes through a signed, current-H1, two-account native witness and
-returns only private capture and hashed backward-source references. It stops
-before ordinary tools, active proof, or report promotion. The
+returns a private, scan-bound lead manifest and hashed backward-source
+references. The initial scan stops before active proof. A selected lead can
+now enter the
 [guided exemplar handoff](H1_DERIVED_GUIDED_EXEMPLAR_HANDOFF_2026-12-04.md)
-can recapture a complete candidate and release a separately reviewed profile,
-and a hermetic test carries that profile through active proof and report
-rendering. The macOS scan view now offers the full operator-guided sequence:
+to recapture a complete candidate and release a separately reviewed profile.
+A hermetic integration test carries that exact lead through a bounded effect,
+cleanup-verified secure/no-finding or vulnerable outcome, canonical child
+finding, and the originating scan's report. A one-use local intent permits
+receipt-only outcome reconciliation and linking an already promoted child
+after restart without new target traffic. The
+[current-source continuity record](H1_SCAN_BOUND_REPORT_CONTINUITY_2026-12-20.md)
+sets out the proof and restart limit. The macOS scan view offers this
+operator-guided sequence:
 three-source recapture, six secure phases, distinct fresh capture, explicit
 locator selection, separate profile review, one-shot experiment, and
-session-bound report lookup. That UI source builds for testing; the H1 guided
-sheet has not yet been observed end to end with a scoped live target.
+originating-scan report lookup. That UI source builds for testing; its new
+tests have not executed in native XCTest, and the H1 guided sheet has not yet
+been observed end to end with a scoped live target.
 The active experiment has only hermetic secure/vulnerable proof on current H1
-bytes. Live-target execution and native-UI proof are still open.
+bytes. The owned VAL S26 URL-scan acceptance passed on this current source
+with secure and vulnerable twins, independently clean state, and no-finding
+reports; that accountless path does not exercise the H1-only guided lineage.
+A current-build Doppler URL scan with two freshly verified owned accounts
+completed as a bounded live no-finding observation. Its two native records
+per principal produced zero artifact candidates, so it did not enter the
+scan-bound guided handoff. A native-UI walkthrough of that handoff and a live
+H1 derived-artifact effect remain open.
 
 The earlier [locked native attempt](VAL_S24_CURRENT_BUILD_LOCKED_RERUN_2026-12-04.md)
 was superseded by a [current-build renewal](VAL_S24_CURRENT_BUILD_NATIVE_RENEWAL_2026-12-04.md)
@@ -178,9 +214,10 @@ vulnerable twin, and ended with independently clean owned state. These are
 lab-attested native bridge and backend paths, not a walkthrough of the H1
 guided sheet or live H1 proof.
 
-A current local vault audit found no external H1 service with two distinct,
-independently verified accounts and live native sessions for the S24
-experiment. Krisp's two approved alias submissions remain counted and
+A December 20 Doppler recovery established two distinct, independently
+verified accounts in current live native sessions and positioned both at their
+exact owned workspace pages. The page-load witness exposed no S24 producer-to-
+consumer operation. Krisp's two approved alias submissions remain counted and
 unverified; its [pilot record](KRISP_STAGING_SIGNUP_PILOT_2026-12-04.md)
 tracks the challenge probe and later read-only account-state check. The
 [Mender staging pilot](MENDER_STAGING_PILOT_2026-12-04.md) is historical:

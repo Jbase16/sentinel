@@ -1,4 +1,4 @@
-"""Operator-observed H1 secure exemplar for a retained derived-artifact lead.
+"""Operator-observed H1 exemplar for a retained derived-artifact lead.
 
 The server never submits the lifecycle actions. Each phase attaches to an
 existing native persona window while the operator performs one ordinary
@@ -10,11 +10,12 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import re
 import secrets
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field
@@ -37,6 +38,17 @@ from core.behavior.native_capture_store import (
     NativeCaptureStoreError,
     lease_native_ordered_capture,
     load_native_ordered_capture,
+)
+from core.behavior.native_scan_lead_store import (
+    H1NativeScanLead,
+    H1NativeScanLeadDenied,
+    H1GuidedCompletion,
+    load_guided_completion,
+    load_h1_scan_lead,
+)
+from core.behavior.h1_scan_profile_binding import (
+    H1ScanProfileBindingDenied,
+    bind_h1_scan_profile,
 )
 from core.behavior.normalize import stable_hash
 from core.bounty.h1_active_admission import H1ActiveAdmissionError, fetch_h1_active_snapshot
@@ -78,6 +90,16 @@ _PHASE_STATUSES = (
     frozenset({401, 403, 404}), frozenset({401, 403, 404}),
     frozenset(range(200, 300)), frozenset({401, 403, 404}),
 )
+_VULNERABLE_PHASE_ROLES = (*_PHASE_ROLES, "owner")
+_VULNERABLE_PHASE_LABELS = (*_PHASE_LABELS, "owner_absence")
+_VULNERABLE_PHASE_METHODS = (*_PHASE_METHODS, frozenset({"GET"}))
+_VULNERABLE_PHASE_STATUSES = (
+    *_PHASE_STATUSES[:2], frozenset(range(200, 300)),
+    *_PHASE_STATUSES[3:], frozenset({404}),
+)
+_OWNED_MARKER = re.compile(r"owned-canary-[0-9a-f]{24,64}\Z")
+_MAX_PHASE_BODY_CHARS = 16_384
+ExemplarKind = Literal["secure_exemplar", "vulnerable_exemplar"]
 _TTL_SECONDS = 14 * 60
 _MAX_SESSIONS = 4
 _MAX_PROPOSALS = 4
@@ -92,6 +114,16 @@ class H1DerivedExemplarDenied(ValueError):
     """The selected capture and observed lifecycle cannot support a profile."""
 
 
+class H1ExemplarOriginalScanLead(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scan_id: str = Field(
+        pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    )
+    capture_ref: str = Field(pattern=r"^native_ordered_capture:[0-9a-f]{64}$")
+    candidate_id: str = Field(pattern=r"^artifact_lineage_candidate:[0-9a-f]{64}$")
+
+
 class StartH1DerivedExemplarRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -103,13 +135,15 @@ class StartH1DerivedExemplarRequest(BaseModel):
     exemplar_candidate_id: str = Field(pattern=r"^artifact_lineage_candidate:[0-9a-f]{64}$")
     owner_persona_id: str = Field(min_length=1, max_length=512)
     member_persona_id: str = Field(min_length=1, max_length=512)
+    original_scan_lead: H1ExemplarOriginalScanLead | None = None
+    exemplar_kind: ExemplarKind = "secure_exemplar"
 
 
 class ObserveH1DerivedPhaseRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     session_ref: str = Field(pattern=r"^h1_derived_exemplar_session:[0-9a-f]{64}$")
-    phase_index: int = Field(strict=True, ge=0, le=5)
+    phase_index: int = Field(strict=True, ge=0, le=6)
     dwell_seconds: float = Field(default=10.0, strict=True, ge=0.1, le=30.0)
 
 
@@ -222,6 +256,11 @@ class _ExemplarSession:
     owner_session_id: str
     member_session_id: str
     records: list[dict[str, Any]] = field(repr=False)
+    exemplar_kind: ExemplarKind = "secure_exemplar"
+    original_scan_lead: H1ExemplarOriginalScanLead | None = None
+    lead_manifest_digest: str | None = None
+    secure_completion_ref: str | None = None
+    vulnerable_completion_ref: str | None = None
     phase_refs: list[str] = field(default_factory=list)
     attestations: list[NativePhaseAttestation] = field(default_factory=list)
     attempted_phases: set[int] = field(default_factory=set)
@@ -240,6 +279,7 @@ class _PrivateProposal:
     profile_ref: str
     profile_json: str = field(repr=False)
     exemplar_capture_ref: str
+    exemplar_candidate_id: str
     capture_ref: str
     candidate_id: str
     exemplar_capture_envelope_id: str
@@ -255,6 +295,13 @@ class _PrivateProposal:
     owner_session_id: str
     member_session_id: str
     expires_at: float
+    exemplar_kind: ExemplarKind = "secure_exemplar"
+    original_scan_lead: H1ExemplarOriginalScanLead | None = None
+    lead_manifest_digest: str | None = None
+    secure_completion_ref: str | None = None
+    vulnerable_completion_ref: str | None = None
+    fresh_completion_ref: str | None = None
+    exemplar_cleanup_proof_ref: str | None = None
     durable_cleanup_obligation_bound: bool = False
     profile_released: bool = False
 
@@ -264,6 +311,93 @@ class _PrivateProposal:
 
 def _deny(reason: str) -> None:
     raise H1DerivedExemplarDenied(reason)
+
+
+def _phase_roles(kind: ExemplarKind) -> tuple[str, ...]:
+    return _VULNERABLE_PHASE_ROLES if kind == "vulnerable_exemplar" else _PHASE_ROLES
+
+
+def _phase_labels(kind: ExemplarKind) -> tuple[str, ...]:
+    return _VULNERABLE_PHASE_LABELS if kind == "vulnerable_exemplar" else _PHASE_LABELS
+
+
+def _phase_body(record: dict[str, Any]) -> str:
+    body = record.get("response_body")
+    if (
+        record.get("transport_state", "target_response") != "target_response"
+        or record.get("response_truncated")
+        or record.get("response_body_truncated")
+        or type(body) is not str
+        or len(body) > _MAX_PHASE_BODY_CHARS
+    ):
+        _deny("h1_derived_phase_response_incomplete")
+    try:
+        json.loads(body)
+    except (TypeError, ValueError) as exc:
+        raise H1DerivedExemplarDenied(
+            "h1_derived_phase_response_not_json"
+        ) from exc
+    return body
+
+
+def _owned_marker(record: dict[str, Any]) -> str:
+    """Find exactly one synthetic marker in an observed JSON response."""
+
+    value = json.loads(_phase_body(record))
+    pending = [value]
+    markers: set[str] = set()
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, str) and _OWNED_MARKER.fullmatch(item):
+            markers.add(item)
+    if len(markers) != 1:
+        _deny("h1_derived_owned_marker_unconfirmed")
+    return next(iter(markers))
+
+
+def _contains_marker(record: dict[str, Any], marker: str) -> bool:
+    pending = [json.loads(_phase_body(record))]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, str) and marker in item:
+            return True
+    return False
+
+
+def _vulnerable_phase_response(
+    session: _ExemplarSession, index: int, record: dict[str, Any],
+) -> None:
+    """Refuse a stale-read outcome lacking the same owned baseline marker."""
+
+    if index < 2:
+        return
+    baseline = session.records[session.attestations[0].record_index]
+    marker = _owned_marker(baseline)
+    if index == 2:
+        direct_before = session.records[session.attestations[1].record_index]
+        if (
+            _owned_marker(direct_before) != marker
+            or _owned_marker(record) != marker
+        ):
+            _deny("h1_derived_stale_marker_changed")
+    elif index in {3, 5, 6} and _contains_marker(record, marker):
+        _deny("h1_derived_denial_leaked_owned_marker")
+    if index == 6:
+        direct_before = session.records[session.attestations[1].record_index]
+        if (
+            record.get("url") != direct_before.get("url")
+            or record.get("method") != "GET"
+        ):
+            _deny("h1_derived_owner_absence_route_changed")
 
 
 def _purge() -> None:
@@ -420,16 +554,18 @@ def _discovery(
 
 def _session_summary(session: _ExemplarSession) -> dict[str, Any]:
     index = len(session.phase_refs) - 1
+    roles = _phase_roles(session.exemplar_kind)
+    labels = _phase_labels(session.exemplar_kind)
     summary = {
         "session_ref": session.session_ref,
         "status": (
             "terminal_finish_refused" if session.finish_attempted else
-            "observing_secure_exemplar" if index < 6 else
+            f"observing_{session.exemplar_kind}" if index < len(roles) else
             "ready_for_fresh_capture"
         ),
         "phase_index": index,
-        "next_phase": _PHASE_LABELS[index] if index < 6 and not session.finish_attempted else None,
-        "next_actor": _PHASE_ROLES[index] if index < 6 and not session.finish_attempted else None,
+        "next_phase": labels[index] if index < len(roles) and not session.finish_attempted else None,
+        "next_actor": roles[index] if index < len(roles) and not session.finish_attempted else None,
         "capture_live": session.phase_live,
         "expires_in_seconds": max(0, int(session.started_at + _TTL_SECONDS - time.monotonic())),
         "owned_cleanup_required_if_abandoned": True,
@@ -437,6 +573,13 @@ def _session_summary(session: _ExemplarSession) -> dict[str, Any]:
         "finding_authority": False,
         "promotion_authority": False,
     }
+    if session.original_scan_lead is not None:
+        summary["original_scan_lead"] = session.original_scan_lead.model_dump()
+        summary["lead_manifest_digest"] = session.lead_manifest_digest
+        if session.exemplar_kind == "secure_exemplar":
+            summary["secure_completion_ref"] = session.secure_completion_ref
+        else:
+            summary["vulnerable_completion_ref"] = session.vulnerable_completion_ref
     if session.finish_attempted:
         summary.update({
             "attempted_fresh_capture_ref": session.attempted_fresh_capture_ref,
@@ -480,6 +623,85 @@ def _reload_exemplar(
     return loaded
 
 
+def _scan_lead_completions(
+    *, ref: H1ExemplarOriginalScanLead | None,
+    exemplar_kind: ExemplarKind,
+    expected_manifest_digest: str | None,
+    expected_exemplar_completion_ref: str | None,
+    expected_fresh_completion_ref: str | None,
+    snapshot: Any, owner: Any, member: Any, sessions: dict[str, str],
+    capture_envelope: Any, execution_envelope: Any,
+    exemplar_capture_ref: str, exemplar_candidate_id: str,
+    fresh_capture_ref: str | None = None,
+    fresh_candidate_id: str | None = None,
+) -> tuple[H1NativeScanLead | None, H1GuidedCompletion | None, H1GuidedCompletion | None]:
+    """Recheck the original lead and each immutable guided handoff."""
+
+    if ref is None:
+        if any(value is not None for value in (
+            expected_manifest_digest, expected_exemplar_completion_ref,
+            expected_fresh_completion_ref,
+        )):
+            _deny("h1_derived_scan_lead_binding_changed")
+        return None, None, None
+    lead = load_h1_scan_lead(
+        scan_id=ref.scan_id,
+        capture_ref=ref.capture_ref,
+        candidate_id=ref.candidate_id,
+        expected_program_handle=snapshot.handle,
+        expected_review_digest=snapshot.review_digest,
+        expected_target_origin=snapshot.target_origin,
+        expected_source_persona_id=owner.persona_id,
+        expected_peer_persona_id=member.persona_id,
+        expected_source_session_id=sessions[owner.persona_id],
+        expected_peer_session_id=sessions[member.persona_id],
+    )
+    exemplar = load_guided_completion(
+        lead=lead, capture_role=exemplar_kind,
+    )
+    if (
+        (expected_manifest_digest is not None
+         and lead.lead_manifest_digest != expected_manifest_digest)
+        or (expected_exemplar_completion_ref is not None
+            and exemplar.completion_ref != expected_exemplar_completion_ref)
+        or exemplar.capture_role != exemplar_kind
+        or exemplar.parent_manifest_digest != lead.lead_manifest_digest
+        or exemplar.shape_ref != lead.shape_ref
+        or exemplar.guided_capture_ref != exemplar_capture_ref
+        or exemplar.guided_candidate_id != exemplar_candidate_id
+        or exemplar.guided_envelope_id != capture_envelope.envelope_id
+        or exemplar.guided_envelope_signature
+        != capture_envelope.attestation_signature
+    ):
+        _deny(
+            "h1_derived_secure_scan_lead_binding_changed"
+            if exemplar_kind == "secure_exemplar" else
+            "h1_derived_vulnerable_scan_lead_binding_changed"
+        )
+    fresh: H1GuidedCompletion | None = None
+    if (fresh_capture_ref is None) != (fresh_candidate_id is None):
+        _deny("h1_derived_fresh_scan_lead_binding_changed")
+    if fresh_capture_ref is not None:
+        fresh = load_guided_completion(
+            lead=lead, capture_role="fresh_for_experiment",
+        )
+        if (
+            (expected_fresh_completion_ref is not None
+             and fresh.completion_ref != expected_fresh_completion_ref)
+            or fresh.parent_manifest_digest != lead.lead_manifest_digest
+            or fresh.shape_ref != lead.shape_ref
+            or fresh.guided_capture_ref != fresh_capture_ref
+            or fresh.guided_candidate_id != fresh_candidate_id
+            or fresh.guided_envelope_id != execution_envelope.envelope_id
+            or fresh.guided_envelope_signature
+            != execution_envelope.attestation_signature
+        ):
+            _deny("h1_derived_fresh_scan_lead_binding_changed")
+    elif expected_fresh_completion_ref is not None:
+        _deny("h1_derived_fresh_scan_lead_binding_changed")
+    return lead, exemplar, fresh
+
+
 def _lease_bound_capture(
     capture_ref: str, *, target_origin: str, owner_persona_id: str,
     member_persona_id: str, envelope: Any, owner_session_id: str,
@@ -509,6 +731,8 @@ async def start_h1_derived_exemplar(
 ) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
     try:
+        if req.exemplar_kind == "vulnerable_exemplar" and req.original_scan_lead is None:
+            _deny("h1_derived_vulnerable_scan_lead_required")
         envelope, capture_envelope, snapshot, admission, owner, member, sessions = await _context(
             envelope_id=req.envelope_id,
             exemplar_capture_envelope_id=req.exemplar_capture_envelope_id,
@@ -516,6 +740,17 @@ async def start_h1_derived_exemplar(
             identity_url=req.identity_url,
             owner_persona_id=req.owner_persona_id,
             member_persona_id=req.member_persona_id,
+        )
+        lead, exemplar_completion, _ = _scan_lead_completions(
+            ref=req.original_scan_lead,
+            exemplar_kind=req.exemplar_kind,
+            expected_manifest_digest=None,
+            expected_exemplar_completion_ref=None,
+            expected_fresh_completion_ref=None,
+            snapshot=snapshot, owner=owner, member=member, sessions=sessions,
+            capture_envelope=capture_envelope, execution_envelope=envelope,
+            exemplar_capture_ref=req.exemplar_capture_ref,
+            exemplar_candidate_id=req.exemplar_candidate_id,
         )
         loaded = load_native_ordered_capture(
             req.exemplar_capture_ref,
@@ -541,6 +776,9 @@ async def start_h1_derived_exemplar(
             start_key = stable_hash("h1_derived_exemplar_start", {
                 "capture_ref": loaded.capture_ref,
                 "exemplar_capture_envelope_signature": capture_envelope.attestation_signature,
+                "lead_manifest_digest": (
+                    lead.lead_manifest_digest if lead is not None else None
+                ),
             })
             if start_key in _STARTED:
                 _deny("h1_derived_exemplar_already_started")
@@ -566,6 +804,10 @@ async def start_h1_derived_exemplar(
                 "envelope_signature": envelope.attestation_signature,
                 "exemplar_capture_envelope_signature": capture_envelope.attestation_signature,
                 "h1_review_digest": snapshot.review_digest,
+                "exemplar_kind": req.exemplar_kind,
+                "lead_manifest_digest": (
+                    lead.lead_manifest_digest if lead is not None else None
+                ),
             })
             session = _ExemplarSession(
                 session_ref=session_ref,
@@ -585,6 +827,21 @@ async def start_h1_derived_exemplar(
                 member_persona_id=member.persona_id,
                 owner_session_id=sessions[owner.persona_id],
                 member_session_id=sessions[member.persona_id],
+                exemplar_kind=req.exemplar_kind,
+                original_scan_lead=req.original_scan_lead,
+                lead_manifest_digest=(
+                    lead.lead_manifest_digest if lead is not None else None
+                ),
+                secure_completion_ref=(
+                    exemplar_completion.completion_ref
+                    if req.exemplar_kind == "secure_exemplar"
+                    and exemplar_completion is not None else None
+                ),
+                vulnerable_completion_ref=(
+                    exemplar_completion.completion_ref
+                    if req.exemplar_kind == "vulnerable_exemplar"
+                    and exemplar_completion is not None else None
+                ),
                 records=[copy.deepcopy(item) for item in loaded.ordered_records],
                 phase_refs=[baseline_ref],
                 attestations=[NativePhaseAttestation(
@@ -601,13 +858,14 @@ async def start_h1_derived_exemplar(
         reason = str(exc) if isinstance(exc, (
             H1DerivedExemplarDenied, H1OneUseExemplarDenied,
             H1ActiveAdmissionError, NativeCaptureStoreError, AuthorizationDenied,
+            H1NativeScanLeadDenied,
         )) else "h1_derived_exemplar_start_denied"
         detail: str | dict[str, str] = reason
         if reason == "secure_exemplar_creation_record_required":
             detail = {
                 "reason": reason,
                 "guided_route": "/v1/foundry/h1-derived-guided-capture-start",
-                "capture_role": "secure_exemplar",
+                "capture_role": req.exemplar_kind,
                 "required_envelope_workflows": CONTROLLED_WORKFLOW,
                 "required_phases": (
                     "create_synthetic_resource, produce_derived_handle, "
@@ -650,7 +908,7 @@ async def suggest_h1_derived_exemplar_locators(
             session = _SESSIONS.get(req.session_ref)
             if (
                 session is None or session.phase_live or session.finish_attempted
-                or len(session.phase_refs) != 7
+                or len(session.phase_refs) != len(_phase_roles(session.exemplar_kind)) + 1
                 or req.fresh_capture_ref == session.exemplar_capture_ref
             ):
                 _deny("h1_derived_suggestion_capture_unavailable")
@@ -672,6 +930,24 @@ async def suggest_h1_derived_exemplar_locators(
                 or sessions[member.persona_id] != session.member_session_id
             ):
                 _deny("h1_derived_suggestion_binding_changed")
+            _scan_lead_completions(
+                ref=session.original_scan_lead,
+                exemplar_kind=session.exemplar_kind,
+                expected_manifest_digest=session.lead_manifest_digest,
+                expected_exemplar_completion_ref=(
+                    session.secure_completion_ref
+                    if session.exemplar_kind == "secure_exemplar" else
+                    session.vulnerable_completion_ref
+                ),
+                expected_fresh_completion_ref=None,
+                snapshot=snapshot, owner=owner, member=member, sessions=sessions,
+                capture_envelope=capture_envelope,
+                execution_envelope=envelope,
+                exemplar_capture_ref=session.exemplar_capture_ref,
+                exemplar_candidate_id=session.exemplar_candidate_id,
+                fresh_capture_ref=req.fresh_capture_ref,
+                fresh_candidate_id=req.fresh_candidate_id,
+            )
             _reload_exemplar(session, capture_envelope)
             _scope_records(session.records, admission)
             fresh = load_native_ordered_capture(
@@ -690,6 +966,7 @@ async def suggest_h1_derived_exemplar_locators(
                 member.persona_id,
             )
             suggested = suggest_derived_artifact_exemplar_locators(
+                exemplar_kind=session.exemplar_kind,
                 exemplar_records=session.records,
                 exemplar_candidate_id=session.exemplar_candidate_id,
                 exemplar_creation_source_ref=session.exemplar_creation_ref,
@@ -710,6 +987,7 @@ async def suggest_h1_derived_exemplar_locators(
                 H1DerivedExemplarDenied, H1OneUseExemplarDenied,
                 H1ActiveAdmissionError, NativeCaptureStoreError,
                 DerivedLocatorSuggestionDenied, AuthorizationDenied,
+                H1NativeScanLeadDenied,
             )) else "h1_derived_suggestion_denied"
             raise HTTPException(status_code=409, detail=reason) from exc
 
@@ -727,9 +1005,13 @@ async def observe_h1_derived_phase(
             if session is None or session.phase_live:
                 _deny("h1_derived_session_unavailable")
             index = len(session.phase_refs) - 1
-            if index != req.phase_index or index >= 6 or index in session.attempted_phases:
+            roles = _phase_roles(session.exemplar_kind)
+            if (
+                index != req.phase_index or index >= len(roles)
+                or index in session.attempted_phases
+            ):
                 _deny("h1_derived_phase_order_invalid")
-            envelope, capture_envelope, snapshot, admission, _, _, sessions = await _context(
+            envelope, capture_envelope, snapshot, admission, owner, member, sessions = await _context(
                 envelope_id=session.envelope_id,
                 exemplar_capture_envelope_id=session.exemplar_capture_envelope_id,
                 h1_program_handle=session.h1_program_handle,
@@ -747,8 +1029,24 @@ async def observe_h1_derived_phase(
                 or sessions[session.member_persona_id] != session.member_session_id
             ):
                 _deny("h1_derived_phase_binding_changed")
+            _scan_lead_completions(
+                ref=session.original_scan_lead,
+                exemplar_kind=session.exemplar_kind,
+                expected_manifest_digest=session.lead_manifest_digest,
+                expected_exemplar_completion_ref=(
+                    session.secure_completion_ref
+                    if session.exemplar_kind == "secure_exemplar" else
+                    session.vulnerable_completion_ref
+                ),
+                expected_fresh_completion_ref=None,
+                snapshot=snapshot, owner=owner, member=member, sessions=sessions,
+                capture_envelope=capture_envelope,
+                execution_envelope=envelope,
+                exemplar_capture_ref=session.exemplar_capture_ref,
+                exemplar_candidate_id=session.exemplar_candidate_id,
+            )
             _reload_exemplar(session, capture_envelope)
-            role = _PHASE_ROLES[index]
+            role = roles[index]
             persona_id = session.owner_persona_id if role == "owner" else session.member_persona_id
             binding = await driver.persona_session_binding(persona_id)
             if not _exact_url(binding.current_url, session.target_origin) or not admission.allows(binding.current_url):
@@ -771,13 +1069,25 @@ async def observe_h1_derived_phase(
                 _deny("h1_derived_phase_capture_ambiguous")
             _scope_records(artifact.records, admission)
             record = artifact.records[0]
+            methods = (
+                _VULNERABLE_PHASE_METHODS
+                if session.exemplar_kind == "vulnerable_exemplar" else
+                _PHASE_METHODS
+            )
+            statuses = (
+                _VULNERABLE_PHASE_STATUSES
+                if session.exemplar_kind == "vulnerable_exemplar" else
+                _PHASE_STATUSES
+            )
             if (
                 record.get("action") != "network_capture"
                 or record.get("type") != "fetch"
-                or record.get("method") not in _PHASE_METHODS[index]
-                or record.get("response_status") not in _PHASE_STATUSES[index]
+                or record.get("method") not in methods[index]
+                or record.get("response_status") not in statuses[index]
             ):
                 _deny("h1_derived_phase_operation_invalid")
+            if session.exemplar_kind == "vulnerable_exemplar":
+                _vulnerable_phase_response(session, index, record)
             copied = dict(record)
             copied["id"] = stable_hash("h1_derived_phase_record", {
                 "session_ref": session.session_ref,
@@ -802,7 +1112,7 @@ async def observe_h1_derived_phase(
             reason = str(exc) if isinstance(exc, (
                 H1DerivedExemplarDenied, H1OneUseExemplarDenied,
                 H1ActiveAdmissionError, NativeCaptureStoreError,
-                AuthorizationDenied,
+                AuthorizationDenied, H1NativeScanLeadDenied,
             )) else "h1_derived_phase_capture_denied"
             raise HTTPException(status_code=409, detail=reason) from exc
 
@@ -820,7 +1130,7 @@ async def finish_h1_derived_exemplar(
             session = _SESSIONS.get(req.session_ref)
             if (
                 session is None or session.phase_live or session.finish_attempted
-                or len(session.phase_refs) != 7
+                or len(session.phase_refs) != len(_phase_roles(session.exemplar_kind)) + 1
             ):
                 _deny("h1_derived_phase_set_incomplete")
             envelope, capture_envelope, snapshot, admission, owner, member, sessions = await _context(
@@ -842,6 +1152,24 @@ async def finish_h1_derived_exemplar(
                 or req.fresh_capture_ref == session.exemplar_capture_ref
             ):
                 _deny("h1_derived_exemplar_binding_changed")
+            lead, exemplar_completion, fresh_completion = _scan_lead_completions(
+                ref=session.original_scan_lead,
+                exemplar_kind=session.exemplar_kind,
+                expected_manifest_digest=session.lead_manifest_digest,
+                expected_exemplar_completion_ref=(
+                    session.secure_completion_ref
+                    if session.exemplar_kind == "secure_exemplar" else
+                    session.vulnerable_completion_ref
+                ),
+                expected_fresh_completion_ref=None,
+                snapshot=snapshot, owner=owner, member=member, sessions=sessions,
+                capture_envelope=capture_envelope,
+                execution_envelope=envelope,
+                exemplar_capture_ref=session.exemplar_capture_ref,
+                exemplar_candidate_id=session.exemplar_candidate_id,
+                fresh_capture_ref=req.fresh_capture_ref,
+                fresh_candidate_id=req.fresh_candidate_id,
+            )
             _reload_exemplar(session, capture_envelope)
             _scope_records(session.records, admission)
             fresh = load_native_ordered_capture(
@@ -873,6 +1201,7 @@ async def finish_h1_derived_exemplar(
                     "h1_derived_exemplar_candidate_changed"
                 ) from exc
             proposal = compile_derived_artifact_exemplar_profile(
+                exemplar_kind=session.exemplar_kind,
                 exemplar_records=session.records,
                 exemplar_capture_digest=ledger.capture_digest,
                 exemplar_owner_persona_id=session.owner_persona_id,
@@ -934,6 +1263,14 @@ async def finish_h1_derived_exemplar(
                 exemplar_deadline,
                 fresh_deadline,
             )
+            exemplar_cleanup_proof_ref = (
+                await H1_OWNED_CLEANUP_OBLIGATIONS.close_exemplar_verified(
+                    capture_ref=session.exemplar_capture_ref,
+                    candidate_id=session.exemplar_candidate_id,
+                    owner_absence_source_ref=session.phase_refs[-1],
+                    exemplar_digest=ledger.capture_digest,
+                ) if session.exemplar_kind == "vulnerable_exemplar" else None
+            )
             durable_cleanup_obligation_bound = await H1_OWNED_CLEANUP_OBLIGATIONS.bind_proposal(
                 capture_ref=fresh.capture_ref,
                 candidate_id=req.fresh_candidate_id,
@@ -945,6 +1282,7 @@ async def finish_h1_derived_exemplar(
                 profile_ref=profile_ref,
                 profile_json=json.dumps(profile, sort_keys=True, separators=(",", ":"), allow_nan=False),
                 exemplar_capture_ref=session.exemplar_capture_ref,
+                exemplar_candidate_id=session.exemplar_candidate_id,
                 capture_ref=fresh.capture_ref,
                 candidate_id=req.fresh_candidate_id,
                 exemplar_capture_envelope_id=capture_envelope.envelope_id,
@@ -960,6 +1298,26 @@ async def finish_h1_derived_exemplar(
                 owner_session_id=session.owner_session_id,
                 member_session_id=session.member_session_id,
                 expires_at=review_deadline,
+                exemplar_kind=session.exemplar_kind,
+                original_scan_lead=session.original_scan_lead,
+                lead_manifest_digest=(
+                    lead.lead_manifest_digest if lead is not None else None
+                ),
+                secure_completion_ref=(
+                    exemplar_completion.completion_ref
+                    if session.exemplar_kind == "secure_exemplar"
+                    and exemplar_completion is not None else None
+                ),
+                vulnerable_completion_ref=(
+                    exemplar_completion.completion_ref
+                    if session.exemplar_kind == "vulnerable_exemplar"
+                    and exemplar_completion is not None else None
+                ),
+                fresh_completion_ref=(
+                    fresh_completion.completion_ref
+                    if fresh_completion is not None else None
+                ),
+                exemplar_cleanup_proof_ref=exemplar_cleanup_proof_ref,
                 durable_cleanup_obligation_bound=durable_cleanup_obligation_bound,
             )
             del _SESSIONS[session.session_ref]
@@ -976,6 +1334,19 @@ async def finish_h1_derived_exemplar(
                 "fresh_owned_state_retained": True,
                 "fresh_cleanup_required_if_abandoned": True,
                 "durable_cleanup_obligation_bound": durable_cleanup_obligation_bound,
+                **({
+                    "exemplar_kind": "vulnerable_exemplar",
+                    "vulnerable_completion_ref": session.vulnerable_completion_ref,
+                    "exemplar_cleanup_proof_ref": exemplar_cleanup_proof_ref,
+                } if session.exemplar_kind == "vulnerable_exemplar" else {}),
+                **({
+                    "original_scan_lead": session.original_scan_lead.model_dump(),
+                    "lead_manifest_digest": session.lead_manifest_digest,
+                    **({
+                        "secure_completion_ref": session.secure_completion_ref,
+                    } if session.exemplar_kind == "secure_exemplar" else {}),
+                    "fresh_completion_ref": fresh_completion.completion_ref,
+                } if session.original_scan_lead is not None else {}),
                 "executable": False,
                 "finding_authority": False,
                 "promotion_authority": False,
@@ -985,7 +1356,7 @@ async def finish_h1_derived_exemplar(
                 H1DerivedExemplarDenied, H1OneUseExemplarDenied,
                 H1ActiveAdmissionError, NativeCaptureStoreError,
                 ExemplarProfileDenied, AuthorizationDenied,
-                H1OwnedCleanupObligationDenied,
+                H1OwnedCleanupObligationDenied, H1NativeScanLeadDenied,
             )) else "h1_derived_exemplar_finish_denied"
             detail: str | dict[str, Any] = reason
             if session is not None and session.finish_attempted:
@@ -1066,6 +1437,24 @@ async def reviewed_h1_derived_profile(
                 or not admission.allows(proposal.identity_url)
             ):
                 _deny("h1_derived_review_binding_changed")
+            lead, exemplar_completion, fresh_completion = _scan_lead_completions(
+                ref=proposal.original_scan_lead,
+                exemplar_kind=proposal.exemplar_kind,
+                expected_manifest_digest=proposal.lead_manifest_digest,
+                expected_exemplar_completion_ref=(
+                    proposal.secure_completion_ref
+                    if proposal.exemplar_kind == "secure_exemplar" else
+                    proposal.vulnerable_completion_ref
+                ),
+                expected_fresh_completion_ref=proposal.fresh_completion_ref,
+                snapshot=snapshot, owner=owner, member=member, sessions=sessions,
+                capture_envelope=capture_envelope,
+                execution_envelope=envelope,
+                exemplar_capture_ref=proposal.exemplar_capture_ref,
+                exemplar_candidate_id=proposal.exemplar_candidate_id,
+                fresh_capture_ref=proposal.capture_ref,
+                fresh_candidate_id=proposal.candidate_id,
+            )
             exemplar = load_native_ordered_capture(
                 proposal.exemplar_capture_ref,
                 expected_target_origin=proposal.target_origin,
@@ -1093,6 +1482,27 @@ async def reviewed_h1_derived_profile(
             profile = json.loads(proposal.profile_json)
             if DerivedArtifactProfileInput.model_validate(profile).reference() != proposal.profile_ref:
                 _deny("h1_derived_review_profile_changed")
+            profile_binding = None
+            if lead is not None:
+                binding_context = {
+                    "lead": lead,
+                    "fresh_completion": fresh_completion,
+                    "profile_ref": proposal.profile_ref,
+                    "reviewed_envelope_id": reviewed.envelope_id,
+                    "reviewed_envelope_signature": reviewed.attestation_signature,
+                }
+                if proposal.exemplar_kind == "vulnerable_exemplar":
+                    profile_binding = bind_h1_scan_profile(
+                        **binding_context,
+                        exemplar_kind="vulnerable_exemplar",
+                        exemplar_completion=exemplar_completion,
+                        exemplar_cleanup_proof_ref=proposal.exemplar_cleanup_proof_ref,
+                    )
+                else:
+                    profile_binding = bind_h1_scan_profile(
+                        **binding_context,
+                        secure_completion=exemplar_completion,
+                    )
             # Once the response is built, treat its private profile as released even
             # if the client disconnects. A later abandonment cannot revoke a copy.
             proposal.profile_released = True
@@ -1106,6 +1516,20 @@ async def reviewed_h1_derived_profile(
                 "reviewed_profile_envelope_id": reviewed.envelope_id,
                 "fresh_cleanup_required_if_abandoned": True,
                 "durable_cleanup_obligation_bound": proposal.durable_cleanup_obligation_bound,
+                **({
+                    "exemplar_kind": "vulnerable_exemplar",
+                    "vulnerable_completion_ref": proposal.vulnerable_completion_ref,
+                    "exemplar_cleanup_proof_ref": proposal.exemplar_cleanup_proof_ref,
+                } if proposal.exemplar_kind == "vulnerable_exemplar" else {}),
+                **({
+                    "original_scan_lead": proposal.original_scan_lead.model_dump(),
+                    "lead_manifest_digest": proposal.lead_manifest_digest,
+                    **({
+                        "secure_completion_ref": proposal.secure_completion_ref,
+                    } if proposal.exemplar_kind == "secure_exemplar" else {}),
+                    "fresh_completion_ref": proposal.fresh_completion_ref,
+                    "profile_binding_digest": profile_binding.binding_digest,
+                } if proposal.original_scan_lead is not None else {}),
                 "executable": False,
                 "finding_authority": False,
                 "promotion_authority": False,
@@ -1114,7 +1538,8 @@ async def reviewed_h1_derived_profile(
             reason = str(exc) if isinstance(exc, (
                 H1DerivedExemplarDenied, H1OneUseExemplarDenied,
                 H1ActiveAdmissionError, NativeCaptureStoreError,
-                AuthorizationDenied,
+                AuthorizationDenied, H1NativeScanLeadDenied,
+                H1ScanProfileBindingDenied,
             )) else "h1_derived_review_denied"
             raise HTTPException(status_code=409, detail=reason) from exc
 

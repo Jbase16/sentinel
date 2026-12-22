@@ -764,6 +764,7 @@ final class CriticalPathTests: XCTestCase {
         {
           "status": "analyzed",
           "capture_ref": "native_ordered_capture:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "lead_manifest_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
           "candidate_count": 1,
           "candidates": [{
             "candidate_id": "artifact_lineage_candidate:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -777,10 +778,16 @@ final class CriticalPathTests: XCTestCase {
         let lineage = try JSONDecoder().decode(NativeArtifactLineageSummary.self, from: data)
         let lead = try XCTUnwrap(H1ArtifactLeadHandoff(
             lineage: lineage, lead: lineage.candidates[0],
-            sourceScanTarget: "https://research.example.test/discovery"
+            sourceScanTarget: "https://research.example.test/discovery",
+            sourceScanId: "00000000-0000-4000-8000-000000000001"
         ))
+        XCTAssertEqual(lead.sourceScanId, "00000000-0000-4000-8000-000000000001")
+        XCTAssertEqual(lead.leadManifestDigest, lineage.leadManifestDigest)
         XCTAssertEqual(lead.sourceCaptureRef, lineage.captureRef)
         XCTAssertEqual(lead.sourceCandidateId, lineage.candidates[0].candidateId)
+        XCTAssertEqual(lead.originalScanLead.requestBody["scan_id"], lead.sourceScanId)
+        XCTAssertEqual(lead.originalScanLead.requestBody["capture_ref"], lead.sourceCaptureRef)
+        XCTAssertEqual(lead.originalScanLead.requestBody["candidate_id"], lead.sourceCandidateId)
         XCTAssertEqual(lead.requiredSourceRefs, lineage.candidates[0].requiredSourceRefs)
         XCTAssertEqual(lead.sourceOrigin, "https://research.example.test")
         XCTAssertTrue(lead.acceptsIdentityURL("https://research.example.test/api/me"))
@@ -792,8 +799,265 @@ final class CriticalPathTests: XCTestCase {
         """.utf8))
         XCTAssertNil(H1ArtifactLeadHandoff(
             lineage: lineage, lead: unrelated,
-            sourceScanTarget: "https://research.example.test/discovery"
+            sourceScanTarget: "https://research.example.test/discovery",
+            sourceScanId: lead.sourceScanId
         ))
+        XCTAssertNil(H1ArtifactLeadHandoff(
+            lineage: lineage, lead: lineage.candidates[0],
+            sourceScanTarget: lead.sourceScanTarget,
+            sourceScanId: "not-a-scan-id"
+        ))
+    }
+
+    private func initialDiscoverySource(overrides: [String: Any] = [:]) throws -> H1InitialDiscoveryHandoff? {
+        var payload: [String: Any] = [
+            "status": "completed_no_finding", "receipt_state": "completed",
+            "receipt_reused": false, "receipt_id": "behavioral-" + String(repeating: "1", count: 64),
+            "native_artifact_lineage": [
+                "status": "analyzed", "capture_ref": "native_ordered_capture:" + String(repeating: "2", count: 64),
+                "candidate_count": 0, "candidates": [], "executable": false,
+                "finding_authority": false, "promotion_authority": false,
+            ],
+        ]
+        payload.merge(overrides) { _, new in new }
+        let summary = try JSONDecoder().decode(BehavioralOneClickPhaseSummary.self,
+            from: JSONSerialization.data(withJSONObject: payload))
+        return H1InitialDiscoveryHandoff(summary: summary,
+            scanId: "00000000-0000-4000-8000-000000000001", target: "https://research.example.test/home")
+    }
+
+    func testH1InitialDiscoveryRequiresCompletedUnusedZeroLeadScan() throws {
+        let source = try XCTUnwrap(initialDiscoverySource())
+        XCTAssertEqual(source.sourceScanTarget, "https://research.example.test/home")
+        XCTAssertNil(try initialDiscoverySource(overrides: ["receipt_reused": true]))
+        XCTAssertNil(try initialDiscoverySource(overrides: ["receipt_state": "started"]))
+        XCTAssertNil(try initialDiscoverySource(overrides: ["status": "confirmed_finding"]))
+        XCTAssertNil(try initialDiscoverySource(overrides: ["native_artifact_lineage": [
+            "status": "analyzed", "candidate_count": 1,
+            "candidates": [["candidate_id": "artifact_lineage_candidate:unexpected"]],
+            "executable": false, "finding_authority": false, "promotion_authority": false,
+        ]]))
+    }
+
+    func testH1InitialDiscoveryRetainsSeparateLeadAndCleanupBinding() throws {
+        let source = try XCTUnwrap(initialDiscoverySource())
+        let envelope = String(repeating: "e", count: 32)
+        let capture = "native_ordered_capture:" + String(repeating: "a", count: 64)
+        let candidate = "artifact_lineage_candidate:" + String(repeating: "b", count: 64)
+        var payload: [String: Any] = [
+            "status": "retained_complete_discovery", "capture_role": "initial_scan_lead",
+            "source_scan_id": source.sourceScanId, "source_scan_envelope_id": envelope,
+            "capture_ref": capture, "candidate_id": candidate,
+            "original_scan_lead": ["scan_id": source.sourceScanId, "capture_ref": capture, "candidate_id": candidate],
+            "lead_manifest_digest": String(repeating: "d", count: 64),
+            "witness_receipt_id": "behavioral-" + String(repeating: "c", count: 64),
+            "cleanup_obligation_ref": "h1_cleanup_obligation:initial",
+            "owned_cleanup_required_if_abandoned": true,
+            "finding_authority": false, "promotion_authority": false,
+        ]
+        func decode() throws -> H1GuidedCaptureResult {
+            try JSONDecoder().decode(H1GuidedCaptureResult.self,
+                from: JSONSerialization.data(withJSONObject: payload))
+        }
+        let lead = try XCTUnwrap(source.retainedLead(decode(), envelopeId: envelope))
+        XCTAssertTrue(lead.isGuidedInitialLead)
+        XCTAssertEqual(lead.sourceScanId, source.sourceScanId)
+        XCTAssertEqual(lead.sourceCaptureRef, capture)
+        XCTAssertNil(try source.retainedLead(decode(), envelopeId: String(repeating: "f", count: 32)))
+        payload["finding_authority"] = true
+        XCTAssertNil(try source.retainedLead(decode(), envelopeId: envelope))
+        payload["finding_authority"] = false
+        payload.removeValue(forKey: "cleanup_obligation_ref")
+        XCTAssertNil(try source.retainedLead(decode(), envelopeId: envelope))
+
+        let saved: [String: Any] = [
+            "session_id": source.sourceScanId, "status": "lead_retained",
+            "finding_authority": false, "promotion_authority": false,
+            "leads": [["scan_id": source.sourceScanId, "capture_ref": capture,
+                "candidate_id": candidate, "lead_manifest_digest": String(repeating: "d", count: 64),
+                "witness_receipt_id": "behavioral-guided", "cleanup_obligation_ref": "cleanup:initial"]],
+            "cleanup_obligation": ["source_scan_id": source.sourceScanId,
+                "obligation_ref": "cleanup:initial", "state": "open"],
+        ]
+        let restored = try JSONDecoder().decode(H1GuidedScanLeads.self,
+            from: JSONSerialization.data(withJSONObject: saved))
+        XCTAssertEqual(source.retainedLead(restored), lead)
+        XCTAssertEqual(restored.cleanupObligation?.state, "open")
+    }
+
+    func testFoundryClientStartsInitialDiscoveryWithOriginalScanAuthority() async throws {
+        H1ContinuityCaptureProtocol.reset()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [H1ContinuityCaptureProtocol.self]
+        let client = FoundryAPIClient(baseURL: try XCTUnwrap(URL(string: "http://localhost:8765")),
+                                     session: URLSession(configuration: configuration))
+        let source = try XCTUnwrap(initialDiscoverySource())
+        let originalEnvelope = String(repeating: "a", count: 32)
+        let progress = try await client.startH1GuidedCapture(
+            envelopeId: String(repeating: "b", count: 32), programHandle: "owned_program",
+            identityURL: "https://research.example.test/api/me", ownerPersonaId: "owner",
+            memberPersonaId: "member", captureRole: .initialScanLead,
+            sourceScanId: source.sourceScanId, sourceScanEnvelopeId: originalEnvelope,
+            sourcePeerTargetURL: "https://research.example.test/member"
+        )
+        XCTAssertTrue(source.accepts(progress, envelopeId: originalEnvelope))
+        let body = try XCTUnwrap(H1ContinuityCaptureProtocol.capturedJSON().first)
+        XCTAssertEqual(body["source_scan_id"] as? String, source.sourceScanId)
+        XCTAssertEqual(body["source_scan_envelope_id"] as? String, originalEnvelope)
+        XCTAssertEqual(body["source_peer_target_url"] as? String, "https://research.example.test/member")
+        XCTAssertNil(body["original_scan_lead"])
+    }
+
+    func testH1InitialRetirementRequiresValidatedReceiptAndIndependentProof() throws {
+        let source = try XCTUnwrap(initialDiscoverySource())
+        let receipt = "behavioral-" + String(repeating: "c", count: 64)
+        let capture = "native_ordered_capture:" + String(repeating: "a", count: 64)
+        let candidate = "artifact_lineage_candidate:" + String(repeating: "b", count: 64)
+        let manifest = String(repeating: "d", count: 64)
+        let obligation: [String: Any] = [
+            "source_scan_id": source.sourceScanId, "obligation_ref": "cleanup:initial",
+            "state": "verified", "retirement_receipt_id": receipt, "verified_receipt_id": receipt,
+        ]
+        var proof: [String: Any] = [
+            "source_scan_id": source.sourceScanId, "obligation_ref": "cleanup:initial",
+            "state": "verified", "cleanup_verified": true, "capture_ref": capture,
+            "candidate_id": candidate, "verified_receipt_id": receipt, "manifest_digest": manifest,
+            "capture_digest": "capture_set:" + String(repeating: "e", count: 64),
+            "phase_refs": (1...3).map { "source_ref:" + String(repeating: String($0), count: 64) },
+        ]
+        var saved: [String: Any] = [
+            "session_id": source.sourceScanId, "status": "lead_retained",
+            "finding_authority": false, "promotion_authority": false,
+            "leads": [["scan_id": source.sourceScanId, "capture_ref": capture,
+                "candidate_id": candidate, "lead_manifest_digest": manifest,
+                "witness_receipt_id": "behavioral-guided", "cleanup_obligation_ref": "cleanup:initial"]],
+            "cleanup_obligation": obligation,
+        ]
+        func decode() throws -> H1GuidedScanLeads {
+            try JSONDecoder().decode(H1GuidedScanLeads.self, from: JSONSerialization.data(withJSONObject: saved))
+        }
+        XCTAssertNil(try source.verifiedRetirement(decode()), "A verified state alone is not proof")
+        saved["cleanup_verification"] = proof
+        XCTAssertEqual(try source.verifiedRetirement(decode())?.verifiedReceiptId, receipt)
+        let original = proof
+        for (key, invalid) in [
+            ("source_scan_id", "00000000-0000-4000-8000-000000000002"),
+            ("capture_ref", "native_ordered_capture:" + String(repeating: "f", count: 64)),
+            ("candidate_id", "artifact_lineage_candidate:" + String(repeating: "f", count: 64)),
+            ("verified_receipt_id", "behavioral-" + String(repeating: "f", count: 64)),
+            ("manifest_digest", String(repeating: "f", count: 64)),
+        ] {
+            proof = original
+            proof[key] = invalid
+            saved["cleanup_verification"] = proof
+            XCTAssertNil(try source.verifiedRetirement(decode()), key)
+        }
+        proof = original
+        proof["phase_refs"] = Array(repeating: "source_ref:" + String(repeating: "1", count: 64), count: 3)
+        saved["cleanup_verification"] = proof
+        XCTAssertNil(try source.verifiedRetirement(decode()), "Independent phase references cannot be duplicates")
+        saved["cleanup_verification"] = original
+        saved["promotion_authority"] = true
+        XCTAssertNil(try source.verifiedRetirement(decode()))
+    }
+
+    func testH1InitialRetirementSelectionRejectsWrongTypesAndUnresolvedPaths() throws {
+        XCTAssertThrowsError(try H1InitialRetirementSelection.validatedObject(from: H1InitialRetirementSelection.template))
+        let resolved = H1InitialRetirementSelection.template.replacingOccurrences(of: "/replace-me", with: "/id")
+        var selection = try H1InitialRetirementSelection.validatedObject(from: resolved)
+        XCTAssertEqual(selection.count, 9)
+        selection["owner_read_resource_locator"] = ["kind": "request_json", "pointer": "/id"]
+        var raw = String(decoding: try JSONSerialization.data(withJSONObject: selection), as: UTF8.self)
+        XCTAssertThrowsError(try H1InitialRetirementSelection.validatedObject(from: raw))
+        selection = try H1InitialRetirementSelection.validatedObject(from: resolved)
+        selection["unexpected_authority"] = true
+        raw = String(decoding: try JSONSerialization.data(withJSONObject: selection), as: UTF8.self)
+        XCTAssertThrowsError(try H1InitialRetirementSelection.validatedObject(from: raw))
+        selection.removeValue(forKey: "unexpected_authority")
+        selection.removeValue(forKey: "creation_marker_locator")
+        raw = String(decoding: try JSONSerialization.data(withJSONObject: selection), as: UTF8.self)
+        XCTAssertThrowsError(try H1InitialRetirementSelection.validatedObject(from: raw))
+    }
+
+    func testH1InitialRetirementBindsPhasesAndRefusesRepeatedUncertainAction() throws {
+        let source = try XCTUnwrap(initialDiscoverySource())
+        let capture = "native_ordered_capture:" + String(repeating: "a", count: 64)
+        let candidate = "artifact_lineage_candidate:" + String(repeating: "b", count: 64)
+        let saved: [String: Any] = [
+            "session_id": source.sourceScanId, "status": "lead_retained",
+            "finding_authority": false, "promotion_authority": false,
+            "leads": [["scan_id": source.sourceScanId, "capture_ref": capture,
+                "candidate_id": candidate, "lead_manifest_digest": String(repeating: "d", count: 64),
+                "witness_receipt_id": "behavioral-guided", "cleanup_obligation_ref": "cleanup:initial"]],
+            "cleanup_obligation": ["source_scan_id": source.sourceScanId, "obligation_ref": "cleanup:initial", "state": "open"],
+        ]
+        let lead = try XCTUnwrap(source.retainedLead(JSONDecoder().decode(H1GuidedScanLeads.self,
+            from: JSONSerialization.data(withJSONObject: saved))))
+        var payload: [String: Any] = [
+            "session_ref": "h1_initial_retirement_session:" + String(repeating: "a", count: 64),
+            "status": "observing", "original_scan_lead": lead.originalScanLead.requestBody,
+            "cleanup_obligation_ref": "cleanup:initial", "receipt_id": "behavioral-" + String(repeating: "c", count: 64),
+            "phase_index": 0, "phase_label": "owner_baseline_read", "phase_live": false,
+            "completed_phases": 0, "attempted_phases": 0, "complete": false,
+            "cleanup_verified": false, "reconcile_available": false, "failed_attempt": false,
+            "finding_authority": false, "promotion_authority": false,
+        ]
+        func decode() throws -> H1InitialRetirementProgress {
+            try JSONDecoder().decode(H1InitialRetirementProgress.self,
+                from: JSONSerialization.data(withJSONObject: payload))
+        }
+        let first = try decode()
+        XCTAssertTrue(H1InitialRetirementBinding.accepts(first, lead: lead, obligationRef: "cleanup:initial"))
+        XCTAssertTrue(H1InitialRetirementBinding.canObserve(first))
+        payload["attempted_phases"] = 1
+        payload["failed_attempt"] = true
+        XCTAssertFalse(try H1InitialRetirementBinding.canObserve(decode()))
+        payload["failed_attempt"] = false
+        XCTAssertFalse(try H1InitialRetirementBinding.canObserve(decode()))
+        payload["phase_index"] = 1
+        payload["completed_phases"] = 1
+        XCTAssertTrue(try H1InitialRetirementBinding.accepts(decode(), lead: lead,
+            obligationRef: "cleanup:initial", previous: first))
+        payload["receipt_id"] = "behavioral-" + String(repeating: "f", count: 64)
+        XCTAssertFalse(try H1InitialRetirementBinding.accepts(decode(), lead: lead,
+            obligationRef: "cleanup:initial", previous: first))
+        payload["receipt_id"] = first.receiptId
+        payload["promotion_authority"] = true
+        XCTAssertFalse(try H1InitialRetirementBinding.accepts(decode(), lead: lead, obligationRef: "cleanup:initial"))
+    }
+
+    func testFoundryClientRetirementUsesBoundLeadAndLocalReconciliation() async throws {
+        H1ContinuityCaptureProtocol.reset()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [H1ContinuityCaptureProtocol.self]
+        let client = FoundryAPIClient(baseURL: try XCTUnwrap(URL(string: "http://localhost:8765")),
+                                     session: URLSession(configuration: configuration))
+        let original = H1OriginalScanLead(scanId: "00000000-0000-4000-8000-000000000001",
+            captureRef: "native_ordered_capture:" + String(repeating: "a", count: 64),
+            candidateId: "artifact_lineage_candidate:" + String(repeating: "b", count: 64))
+        let selection = try H1InitialRetirementSelection.validatedObject(from:
+            H1InitialRetirementSelection.template.replacingOccurrences(of: "/replace-me", with: "/id"))
+        let started = try await client.startH1InitialRetirement(
+            envelopeId: String(repeating: "e", count: 32), programHandle: "owned_program",
+            identityURL: "https://research.example.test/api/me", ownerPersonaId: "owner",
+            memberPersonaId: "member", originalScanLead: original, selection: selection)
+        XCTAssertEqual(started.originalScanLead, original)
+        let sessionRef = try XCTUnwrap(started.sessionRef)
+        _ = try await client.h1InitialRetirementStatus(sessionRef: sessionRef)
+        let observed = try await client.observeH1InitialRetirementPhase(sessionRef: sessionRef, phaseIndex: 0, dwellSeconds: 10)
+        XCTAssertEqual(observed.phaseIndex, 1)
+        let finished = try await client.finishH1InitialRetirement(sessionRef: sessionRef)
+        XCTAssertTrue(finished.cleanupVerified)
+        let reconciled = try await client.reconcileH1InitialRetirement(sourceScanId: original.scanId, receiptId: started.receiptId)
+        XCTAssertNil(reconciled.sessionRef)
+        XCTAssertTrue(reconciled.complete)
+        let bodies = H1ContinuityCaptureProtocol.capturedJSON()
+        XCTAssertEqual(bodies.count, 5)
+        XCTAssertEqual(bodies[0]["original_scan_lead"] as? [String: String], original.requestBody)
+        XCTAssertEqual((bodies[0]["selection"] as? [String: Any])?.count, 9)
+        XCTAssertEqual(bodies[2]["phase_index"] as? Int, 0)
+        XCTAssertEqual(bodies[3]["session_ref"] as? String, sessionRef)
+        XCTAssertEqual(Set(bodies[4].keys), Set(["source_scan_id", "receipt_id"]))
     }
 
     func testH1GuidedCancelDecodesCleanupObligation() throws {
@@ -803,6 +1067,145 @@ final class CriticalPathTests: XCTestCase {
         let canceled = try JSONDecoder().decode(H1GuidedCaptureCancel.self, from: data)
         XCTAssertEqual(canceled.status, "canceled")
         XCTAssertTrue(canceled.ownedCleanupRequiredIfAbandoned)
+    }
+
+    func testH1ScanBoundResponsesDecodeExactLeadAndCompletionRefs() throws {
+        let source = """
+        {"scan_id":"00000000-0000-4000-8000-000000000001",
+         "capture_ref":"native_ordered_capture:source",
+         "candidate_id":"artifact_lineage_candidate:source"}
+        """
+        let manifest = String(repeating: "d", count: 64)
+        let secureRef = "h1_guided_completion:secure"
+        let freshRef = "h1_guided_completion:fresh"
+        let progress = try JSONDecoder().decode(H1GuidedCaptureProgress.self, from: Data("""
+        {"session_ref":"h1_guided_artifact_session:one", "capture_role":"secure_exemplar",
+         "status":"observing", "phase_index":0, "next_phase":"create_synthetic_resource",
+         "next_actor":"owner", "capture_live":false, "expires_in_seconds":600,
+         "owned_cleanup_required_if_abandoned":true,
+         "original_scan_lead":\(source), "lead_manifest_digest":"\(manifest)"}
+        """.utf8))
+        XCTAssertEqual(progress.originalScanLead?.scanId, "00000000-0000-4000-8000-000000000001")
+        XCTAssertEqual(progress.leadManifestDigest, manifest)
+
+        let retained = try JSONDecoder().decode(H1GuidedCaptureResult.self, from: Data("""
+        {"status":"retained_complete_discovery", "capture_role":"secure_exemplar",
+         "capture_ref":"native_ordered_capture:secure", "candidate_id":"artifact_lineage_candidate:secure",
+         "owned_cleanup_required_if_abandoned":true,
+         "original_scan_lead":\(source), "lead_manifest_digest":"\(manifest)",
+         "guided_completion_ref":"\(secureRef)"}
+        """.utf8))
+        XCTAssertEqual(retained.originalScanLead, progress.originalScanLead)
+        XCTAssertEqual(retained.guidedCompletionRef, secureRef)
+
+        let exemplar = try JSONDecoder().decode(H1DerivedExemplarProgress.self, from: Data("""
+        {"session_ref":"h1_derived_exemplar_session:one", "status":"observing_secure_exemplar",
+         "phase_index":0, "next_phase":"direct_before", "next_actor":"member",
+         "capture_live":false, "expires_in_seconds":600,
+         "owned_cleanup_required_if_abandoned":true,
+         "original_scan_lead":\(source), "lead_manifest_digest":"\(manifest)",
+         "secure_completion_ref":"\(secureRef)"}
+        """.utf8))
+        XCTAssertEqual(exemplar.originalScanLead, retained.originalScanLead)
+        XCTAssertEqual(exemplar.secureCompletionRef, secureRef)
+
+        let proposal = try JSONDecoder().decode(H1DerivedExemplarProposal.self, from: Data("""
+        {"status":"proposed", "proposal":{"proposal_ref":"proposal:one", "limitation":"review_only"},
+         "profile_ref":"derived_experiment_profile:one", "capture_ref":"native_ordered_capture:fresh",
+         "candidate_id":"artifact_lineage_candidate:fresh", "review_expires_at":"2026-12-04T00:00:00Z",
+         "fresh_cleanup_required_if_abandoned":true,
+         "original_scan_lead":\(source), "lead_manifest_digest":"\(manifest)",
+         "secure_completion_ref":"\(secureRef)", "fresh_completion_ref":"\(freshRef)"}
+        """.utf8))
+        XCTAssertEqual(proposal.originalScanLead, retained.originalScanLead)
+        XCTAssertEqual(proposal.freshCompletionRef, freshRef)
+
+        let reviewed = try JSONDecoder().decode(H1DerivedReviewedProfile.self, from: Data("""
+        {"status":"reviewed_profile_available", "proposal_ref":"proposal:one",
+         "profile_ref":"derived_experiment_profile:one", "capture_ref":"native_ordered_capture:fresh",
+         "candidate_id":"artifact_lineage_candidate:fresh", "profile":{"identity_response_format":"json_email"},
+         "reviewed_profile_envelope_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+         "fresh_cleanup_required_if_abandoned":true,
+         "original_scan_lead":\(source), "lead_manifest_digest":"\(manifest)",
+         "secure_completion_ref":"\(secureRef)", "fresh_completion_ref":"\(freshRef)",
+         "profile_binding_digest":"\(String(repeating: "e", count: 64))"}
+        """.utf8))
+        XCTAssertEqual(reviewed.originalScanLead, proposal.originalScanLead)
+        XCTAssertEqual(reviewed.profileBindingDigest, String(repeating: "e", count: 64))
+
+        let effect = try JSONDecoder().decode(DerivedArtifactExperimentResult.self, from: Data("""
+        {"receipt_id":"behavioral:spent", "receipt_state":"completed",
+         "verdict":"vulnerable_stale_artifact_effect", "cleanup_verified":true,
+         "canonical_promotion":{"state":"promoted", "assessment_session_id":"assessment:one"},
+         "original_scan_lead":\(source), "lead_manifest_digest":"\(manifest)",
+         "scan_outcome_binding":{"state":"blocked", "reason":"local_evidence_unavailable"}}
+        """.utf8))
+        XCTAssertEqual(effect.originalScanLead, reviewed.originalScanLead)
+        XCTAssertEqual(effect.leadManifestDigest, manifest)
+        XCTAssertEqual(effect.scanOutcomeBinding?.state, "blocked")
+        XCTAssertTrue(effect.scanOutcomeBinding?.isValidForScanLead == true)
+        XCTAssertNil(effect.scanOutcomeBinding?.outcomeRef)
+    }
+
+    func testFoundryClientSendsExactScanLeadToBothGuidedRolesAndExemplar() async throws {
+        H1ContinuityCaptureProtocol.reset()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [H1ContinuityCaptureProtocol.self]
+        let client = FoundryAPIClient(
+            baseURL: try XCTUnwrap(URL(string: "http://localhost:8765")),
+            session: URLSession(configuration: configuration)
+        )
+        let original = H1OriginalScanLead(
+            scanId: "00000000-0000-4000-8000-000000000001",
+            captureRef: "native_ordered_capture:" + String(repeating: "a", count: 64),
+            candidateId: "artifact_lineage_candidate:" + String(repeating: "b", count: 64)
+        )
+        let envelope = String(repeating: "c", count: 32)
+        let owner = String(repeating: "d", count: 32)
+        let member = String(repeating: "e", count: 32)
+        for role in [H1GuidedCaptureRole.secureExemplar, .vulnerableExemplar, .freshForExperiment] {
+            let progress = try await client.startH1GuidedCapture(
+                envelopeId: envelope, programHandle: "owned_program",
+                identityURL: "https://research.example.test/api/me",
+                ownerPersonaId: owner, memberPersonaId: member,
+                captureRole: role, originalScanLead: original
+            )
+            XCTAssertEqual(progress.captureRole, role.rawValue)
+            XCTAssertEqual(progress.originalScanLead, original)
+        }
+        let exemplar = try await client.startH1DerivedExemplar(
+            envelopeId: envelope, exemplarCaptureEnvelopeId: envelope,
+            programHandle: "owned_program",
+            identityURL: "https://research.example.test/api/me",
+            captureRef: "native_ordered_capture:" + String(repeating: "f", count: 64),
+            candidateId: "artifact_lineage_candidate:" + String(repeating: "0", count: 64),
+            ownerPersonaId: owner, memberPersonaId: member,
+            originalScanLead: original
+        )
+        XCTAssertEqual(exemplar.originalScanLead, original)
+        let vulnerable = try await client.startH1DerivedExemplar(
+            envelopeId: envelope, exemplarCaptureEnvelopeId: envelope,
+            programHandle: "owned_program",
+            identityURL: "https://research.example.test/api/me",
+            captureRef: "native_ordered_capture:" + String(repeating: "f", count: 64),
+            candidateId: "artifact_lineage_candidate:" + String(repeating: "0", count: 64),
+            ownerPersonaId: owner, memberPersonaId: member,
+            exemplarKind: .vulnerableExemplar, originalScanLead: original
+        )
+        XCTAssertEqual(vulnerable.vulnerableCompletionRef,
+                       "h1_guided_completion:" + String(repeating: "e", count: 64))
+        XCTAssertNil(vulnerable.secureCompletionRef)
+        let bodies = H1ContinuityCaptureProtocol.capturedJSON()
+        XCTAssertEqual(bodies.count, 5)
+        XCTAssertEqual(bodies.map { $0["original_scan_lead"] as? [String: String] },
+                       Array(repeating: original.requestBody, count: 5))
+        XCTAssertEqual(bodies[0]["capture_role"] as? String, "secure_exemplar")
+        XCTAssertEqual(bodies[1]["capture_role"] as? String, "vulnerable_exemplar")
+        XCTAssertEqual(bodies[2]["capture_role"] as? String, "fresh_for_experiment")
+        XCTAssertEqual(bodies[3]["exemplar_kind"] as? String, "secure_exemplar")
+        XCTAssertEqual(bodies[4]["exemplar_kind"] as? String, "vulnerable_exemplar")
+        XCTAssertEqual(bodies[3]["exemplar_capture_ref"] as? String,
+                       "native_ordered_capture:" + String(repeating: "f", count: 64))
     }
 
     func testH1GuidedTerminalFinishShowsExactCleanupRefsAndNoRetry() {
@@ -888,18 +1291,29 @@ final class CriticalPathTests: XCTestCase {
     }
 
     func testH1ReviewedExperimentRequestUsesFreshBoundProfileAndFrozenOrigin() throws {
+        let scanID = "00000000-0000-4000-8000-000000000001"
+        let manifest = String(repeating: "d", count: 64)
+        let original = """
+        {"scan_id":"\(scanID)","capture_ref":"native_ordered_capture:source","candidate_id":"artifact_lineage_candidate:source"}
+        """
+        let freshCompletion = "h1_guided_completion:fresh"
+        let secureCompletion = "h1_guided_completion:secure"
         let lineage = try JSONDecoder().decode(NativeArtifactLineageSummary.self, from: Data("""
         {"status":"analyzed", "capture_ref":"native_ordered_capture:source", "candidate_count":1,
+         "lead_manifest_digest":"\(manifest)",
          "candidates":[{"candidate_id":"artifact_lineage_candidate:source"}],
          "executable":false, "finding_authority":false, "promotion_authority":false}
         """.utf8))
         let lead = try XCTUnwrap(H1ArtifactLeadHandoff(
             lineage: lineage, lead: lineage.candidates[0],
-            sourceScanTarget: "https://research.example.test/discovery"
+            sourceScanTarget: "https://research.example.test/discovery",
+            sourceScanId: scanID
         ))
         let fresh = try JSONDecoder().decode(H1GuidedCaptureResult.self, from: Data("""
         {"status":"retained_complete_discovery", "capture_role":"fresh_for_experiment",
          "capture_ref":"native_ordered_capture:fresh", "candidate_id":"artifact_lineage_candidate:fresh",
+         "original_scan_lead":\(original), "lead_manifest_digest":"\(manifest)",
+         "guided_completion_ref":"\(freshCompletion)",
          "owned_cleanup_required_if_abandoned":true}
         """.utf8))
         let reviewed = try JSONDecoder().decode(H1DerivedReviewedProfile.self, from: Data("""
@@ -907,6 +1321,9 @@ final class CriticalPathTests: XCTestCase {
          "profile_ref":"derived_experiment_profile:reviewed", "capture_ref":"native_ordered_capture:fresh",
          "candidate_id":"artifact_lineage_candidate:fresh", "profile":{"identity_response_format":"json_email"},
          "reviewed_profile_envelope_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+         "original_scan_lead":\(original), "lead_manifest_digest":"\(manifest)",
+         "secure_completion_ref":"\(secureCompletion)", "fresh_completion_ref":"\(freshCompletion)",
+         "profile_binding_digest":"\(String(repeating: "a", count: 64))",
          "fresh_cleanup_required_if_abandoned":true}
         """.utf8))
         let binding = try XCTUnwrap(H1ReviewedExperimentBinding(
@@ -925,11 +1342,13 @@ final class CriticalPathTests: XCTestCase {
         XCTAssertEqual(body["envelope_id"] as? String, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         XCTAssertEqual(body["reviewed_profile_envelope_id"] as? String, reviewed.reviewedProfileEnvelopeId)
         XCTAssertEqual(body["reviewed_profile_ref"] as? String, reviewed.profileRef)
+        let source = try XCTUnwrap(body["original_scan_lead"] as? [String: String])
+        XCTAssertEqual(source, lead.originalScanLead.requestBody)
         XCTAssertEqual(body["credential_mode"] as? String, "native_cookie")
         XCTAssertEqual(body["promote_confirmed_effect"] as? Bool, true)
         XCTAssertEqual((body["profile"] as? [String: Any])?["identity_response_format"] as? String, "json_email")
         let serialized = try String(data: JSONSerialization.data(withJSONObject: body), encoding: .utf8)
-        XCTAssertFalse(try XCTUnwrap(serialized).contains("native_ordered_capture:source"))
+        XCTAssertTrue(try XCTUnwrap(serialized).contains("native_ordered_capture:source"))
         XCTAssertNil(H1ReviewedExperimentBinding(
             lead: lead, programHandle: "owned_program",
             identityURL: "https://outside.example.test/api/me",
@@ -942,9 +1361,62 @@ final class CriticalPathTests: XCTestCase {
          "profile_ref":"derived_experiment_profile:reviewed", "capture_ref":"native_ordered_capture:other",
          "candidate_id":"artifact_lineage_candidate:fresh", "profile":{"identity_response_format":"json_email"},
          "reviewed_profile_envelope_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+         "original_scan_lead":\(original), "lead_manifest_digest":"\(manifest)",
+         "secure_completion_ref":"\(secureCompletion)", "fresh_completion_ref":"\(freshCompletion)",
+         "profile_binding_digest":"\(String(repeating: "a", count: 64))",
          "fresh_cleanup_required_if_abandoned":true}
         """.utf8))
         XCTAssertNil(binding.requestBody(for: changed))
+
+        let vulnerableReviewed = try JSONDecoder().decode(H1DerivedReviewedProfile.self, from: Data("""
+        {"status":"reviewed_profile_available", "proposal_ref":"derived_exemplar_profile_proposal:one",
+         "profile_ref":"derived_experiment_profile:reviewed", "capture_ref":"native_ordered_capture:fresh",
+         "candidate_id":"artifact_lineage_candidate:fresh", "profile":{"identity_response_format":"json_email"},
+         "reviewed_profile_envelope_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+         "original_scan_lead":\(original), "lead_manifest_digest":"\(manifest)",
+         "exemplar_kind":"vulnerable_exemplar",
+         "vulnerable_completion_ref":"h1_guided_completion:vulnerable",
+         "exemplar_cleanup_proof_ref":"h1_exemplar_cleanup_proof:verified",
+         "fresh_completion_ref":"\(freshCompletion)",
+         "profile_binding_digest":"\(String(repeating: "a", count: 64))",
+         "fresh_cleanup_required_if_abandoned":true}
+        """.utf8))
+        let vulnerableBinding = try XCTUnwrap(H1ReviewedExperimentBinding(
+            lead: lead, programHandle: "owned_program",
+            identityURL: "https://research.example.test/api/me",
+            captureEnvelopeId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ownerPersonaId: "owner", memberPersonaId: "member",
+            freshCapture: fresh, reviewedProfile: vulnerableReviewed,
+            exemplarKind: .vulnerableExemplar
+        ))
+        XCTAssertNotNil(vulnerableBinding.requestBody(for: vulnerableReviewed))
+        XCTAssertNil(H1ReviewedExperimentBinding(
+            lead: lead, programHandle: "owned_program",
+            identityURL: "https://research.example.test/api/me",
+            captureEnvelopeId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ownerPersonaId: "owner", memberPersonaId: "member",
+            freshCapture: fresh, reviewedProfile: vulnerableReviewed
+        ))
+        let missingProof = try JSONDecoder().decode(H1DerivedReviewedProfile.self, from: Data("""
+        {"status":"reviewed_profile_available", "proposal_ref":"derived_exemplar_profile_proposal:one",
+         "profile_ref":"derived_experiment_profile:reviewed", "capture_ref":"native_ordered_capture:fresh",
+         "candidate_id":"artifact_lineage_candidate:fresh", "profile":{"identity_response_format":"json_email"},
+         "reviewed_profile_envelope_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+         "original_scan_lead":\(original), "lead_manifest_digest":"\(manifest)",
+         "exemplar_kind":"vulnerable_exemplar",
+         "vulnerable_completion_ref":"h1_guided_completion:vulnerable",
+         "fresh_completion_ref":"\(freshCompletion)",
+         "profile_binding_digest":"\(String(repeating: "a", count: 64))",
+         "fresh_cleanup_required_if_abandoned":true}
+        """.utf8))
+        XCTAssertNil(H1ReviewedExperimentBinding(
+            lead: lead, programHandle: "owned_program",
+            identityURL: "https://research.example.test/api/me",
+            captureEnvelopeId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ownerPersonaId: "owner", memberPersonaId: "member",
+            freshCapture: fresh, reviewedProfile: missingProof,
+            exemplarKind: .vulnerableExemplar
+        ))
     }
 
     func testH1ExperimentResultSeparatesNoFindingFromPromotedAssessment() throws {
@@ -1153,6 +1625,113 @@ private final class FoundryEnvelopeCaptureProtocol: URLProtocol {
         payload["created_at"] = 1000.0
         payload["expires_at"] = 2000.0
         payload["context"] = "approved"
+        guard let responseBody = try? JSONSerialization.data(withJSONObject: payload) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotParseResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: responseBody)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+private final class H1ContinuityCaptureProtocol: URLProtocol {
+    private static let captureLock = NSLock()
+    private static var bodies: [[String: Any]] = []
+
+    static func reset() {
+        captureLock.lock()
+        bodies = []
+        captureLock.unlock()
+    }
+
+    static func capturedJSON() -> [[String: Any]] {
+        captureLock.lock()
+        defer { captureLock.unlock() }
+        return bodies
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.path == "/v1/foundry/h1-derived-guided-capture-start"
+            || request.url?.path == "/v1/foundry/h1-derived-exemplar-start"
+            || request.url?.path.hasPrefix("/v1/foundry/h1-initial-retirement") == true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        var data = request.httpBody
+        if data == nil, let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var collected = Data()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while stream.hasBytesAvailable {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                if count <= 0 { break }
+                collected.append(contentsOf: buffer.prefix(count))
+            }
+            data = collected
+        }
+        if request.httpMethod == "GET" { data = Data("{}".utf8) }
+        guard let url = request.url,
+              let data,
+              let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let response = HTTPURLResponse(
+                  url: url, statusCode: 200, httpVersion: nil, headerFields: nil
+              ) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        Self.captureLock.lock()
+        Self.bodies.append(body)
+        Self.captureLock.unlock()
+        var payload: [String: Any] = [
+            "session_ref": "h1_derived_exemplar_session:" + String(repeating: "a", count: 64),
+            "status": "observing_secure_exemplar", "phase_index": 0,
+            "next_phase": "direct_before", "next_actor": "member",
+            "capture_live": false, "expires_in_seconds": 600,
+            "owned_cleanup_required_if_abandoned": true,
+            "original_scan_lead": body["original_scan_lead"] ?? NSNull(),
+            "lead_manifest_digest": String(repeating: "d", count: 64),
+            "secure_completion_ref": "h1_guided_completion:" + String(repeating: "e", count: 64),
+        ]
+        if url.path == "/v1/foundry/h1-derived-guided-capture-start" {
+            payload["session_ref"] = "h1_guided_artifact_session:" + String(repeating: "b", count: 64)
+            payload["status"] = "observing"
+            payload["next_phase"] = "create_synthetic_resource"
+            payload["next_actor"] = "owner"
+            payload["capture_role"] = body["capture_role"]
+            payload["source_scan_id"] = body["source_scan_id"]
+            payload["source_scan_envelope_id"] = body["source_scan_envelope_id"]
+        } else if body["exemplar_kind"] as? String == "vulnerable_exemplar" {
+            payload["status"] = "observing_vulnerable_exemplar"
+            payload["secure_completion_ref"] = nil
+            payload["vulnerable_completion_ref"] =
+                "h1_guided_completion:" + String(repeating: "e", count: 64)
+        }
+        if url.path.hasPrefix("/v1/foundry/h1-initial-retirement") {
+            let phase = url.path.hasSuffix("observe-phase") ? (body["phase_index"] as? Int ?? 0) + 1
+                : (url.path.hasSuffix("finish") || url.path.hasSuffix("reconcile") ? 3 : 0)
+            payload = [
+                "session_ref": url.path.hasSuffix("reconcile") ? NSNull() : "h1_initial_retirement_session:" + String(repeating: "a", count: 64),
+                "status": phase == 3 ? "verified" : "observing",
+                "original_scan_lead": body["original_scan_lead"] ?? [
+                    "scan_id": "00000000-0000-4000-8000-000000000001",
+                    "capture_ref": "native_ordered_capture:" + String(repeating: "a", count: 64),
+                    "candidate_id": "artifact_lineage_candidate:" + String(repeating: "b", count: 64),
+                ],
+                "cleanup_obligation_ref": "cleanup:initial", "receipt_id": "behavioral-" + String(repeating: "c", count: 64),
+                "phase_index": phase, "phase_live": false, "completed_phases": phase,
+                "attempted_phases": phase, "complete": phase == 3, "cleanup_verified": phase == 3,
+                "failed_attempt": false, "reconcile_available": false,
+                "finding_authority": false, "promotion_authority": false,
+            ]
+        }
         guard let responseBody = try? JSONSerialization.data(withJSONObject: payload) else {
             client?.urlProtocol(self, didFailWithError: URLError(.cannotParseResponse))
             return

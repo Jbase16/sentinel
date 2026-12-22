@@ -159,6 +159,39 @@ def test_exact_target_captures_separate_secure_and_vulnerable_twins(
         assert account.bearer not in public
 
 
+def test_vulnerable_exemplar_never_infers_a_secure_denial_oracle() -> None:
+    candidate, records, marker, _, profile, _ = asyncio.run(_capture(67, True))
+    vulnerable_profile = replace(
+        profile, exemplar_kind="vulnerable_exemplar", stale_denial=None,
+    )
+    effect = evaluate_derived_artifact_revocation(
+        candidate, records, owned_marker=marker, profile=vulnerable_profile,
+    )
+    assert effect.verdict == "vulnerable_stale_artifact_effect"
+    assert effect.stale_effect_observed and not effect.stale_access_denied
+
+    secure_candidate, secure_records, secure_marker, _, secure_profile, _ = asyncio.run(
+        _capture(67, False)
+    )
+    no_oracle = replace(
+        secure_profile, exemplar_kind="vulnerable_exemplar", stale_denial=None,
+    )
+    denied = evaluate_derived_artifact_revocation(
+        secure_candidate, secure_records, owned_marker=secure_marker, profile=no_oracle,
+    )
+    assert denied.verdict == "inconclusive"
+    assert not denied.stale_effect_observed and not denied.stale_access_denied
+    assert "stale_read_inconclusive" in denied.reason_codes
+
+
+def test_evaluation_profile_rejects_exemplar_oracle_mismatch() -> None:
+    _, _, _, _, profile, _ = asyncio.run(_capture(68, True))
+    with pytest.raises(ValueError, match="stale denial oracle"):
+        replace(profile, stale_denial=None)
+    with pytest.raises(ValueError, match="stale denial oracle"):
+        replace(profile, exemplar_kind="vulnerable_exemplar")
+
+
 def test_native_discovery_records_without_explicit_ids_keep_lineage_identity() -> None:
     _candidate, records, marker, _handle, profile, _twin = asyncio.run(
         _capture(71, True)

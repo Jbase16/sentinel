@@ -1381,6 +1381,18 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
         let script = WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: false)
         webView.configuration.userContentController.addUserScript(script)
         networkCaptureScriptCount += 1
+        do {
+            // The user script covers later navigations; an already-open page
+            // needs its fetch and XHR hooks before a guided action can run.
+            _ = try await webView.evaluateJavaScript(js + "\ntrue;")
+        } catch {
+            networkCaptureEnabled = false
+            networkCaptureOrigin = nil
+            _ = try? await webView.evaluateJavaScript(
+                "window._sndNetworkCaptureEnabled = false;"
+            )
+            throw error
+        }
     }
 
     public func stopNetworkCapture() async throws {

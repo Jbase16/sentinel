@@ -29,17 +29,71 @@ ORIGIN = "https://owned.example.test"
 
 def _database(tmp_path):
     path = tmp_path / "sentinel.db"
-    migration = (
-        Path(__file__).parents[2] / "core/data/migrations"
-        / "009_add_h1_owned_cleanup_obligations.sql"
-    )
+    migrations = Path(__file__).parents[2] / "core/data/migrations"
     with sqlite3.connect(path) as connection:
-        connection.executescript(migration.read_text())
+        for name in (
+            "009_add_h1_owned_cleanup_obligations.sql",
+            "011_add_h1_vulnerable_exemplar_cleanup.sql",
+            "012_add_h1_initial_scan_cleanup.sql",
+            "013_add_h1_initial_retirement.sql",
+        ):
+            connection.executescript((migrations / name).read_text())
 
     async def init():
         return None
 
     return SimpleNamespace(db_path=str(path), init=init)
+
+
+def test_vulnerable_cleanup_migration_preserves_existing_obligations(tmp_path):
+    path = tmp_path / "upgraded.db"
+    migrations = Path(__file__).parents[2] / "core/data/migrations"
+    with sqlite3.connect(path) as connection:
+        connection.executescript(
+            (migrations / "009_add_h1_owned_cleanup_obligations.sql").read_text()
+        )
+        for suffix, state, receipt in (
+            ("a", "open", None),
+            ("b", "verified", "behavioral-" + "b" * 64),
+        ):
+            connection.execute(
+                "INSERT INTO h1_owned_cleanup_obligations "
+                "(obligation_ref, guided_session_ref, capture_role, "
+                "h1_program_handle, target_origin, owner_persona_id, "
+                "member_persona_id, h1_review_digest, envelope_id, state, "
+                "verified_receipt_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "h1_owned_cleanup_obligation:" + suffix * 64,
+                    "h1_guided_artifact_session:" + suffix * 64,
+                    "secure_exemplar", "owned_program", ORIGIN, "owner", "member",
+                    "f" * 64, "1" * 32, state, receipt,
+                ),
+            )
+        connection.commit()
+        connection.executescript(
+            (migrations / "011_add_h1_vulnerable_exemplar_cleanup.sql").read_text()
+        )
+        rows = connection.execute(
+            "SELECT capture_role, state, verified_receipt_id, "
+            "verified_exemplar_ref FROM h1_owned_cleanup_obligations ORDER BY id"
+        ).fetchall()
+        assert rows == [
+            ("secure_exemplar", "open", None, None),
+            ("secure_exemplar", "verified", "behavioral-" + "b" * 64, None),
+        ]
+        connection.execute(
+            "INSERT INTO h1_owned_cleanup_obligations "
+            "(obligation_ref, guided_session_ref, capture_role, "
+            "h1_program_handle, target_origin, owner_persona_id, "
+            "member_persona_id, h1_review_digest, envelope_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "h1_owned_cleanup_obligation:" + "c" * 64,
+                "h1_guided_artifact_session:" + "c" * 64,
+                "vulnerable_exemplar", "owned_program", ORIGIN, "owner", "member",
+                "f" * 64, "1" * 32,
+            ),
+        )
 
 
 def _open_fields(*, guided_session_ref=GUIDED_SESSION, capture_role="fresh_for_experiment", owner="owner"):
@@ -179,6 +233,64 @@ def test_secure_original_remains_pending_after_abandonment(tmp_path):
     asyncio.run(exercise())
 
 
+def test_vulnerable_exemplar_closure_is_durable_and_bound(tmp_path):
+    database = _database(tmp_path)
+    store = H1OwnedCleanupObligationStore(database=database)
+    source = "source_ref:" + "3" * 64
+    digest = "capture_set:" + "4" * 64
+
+    async def exercise():
+        await store.open_obligation(**_open_fields(capture_role="vulnerable_exemplar"))
+        await store.bind_capture(
+            guided_session_ref=GUIDED_SESSION,
+            capture_ref=CAPTURE, candidate_id=CANDIDATE,
+        )
+        assert store.verified_exemplar_proof(
+            capture_ref=CAPTURE, candidate_id=CANDIDATE,
+        ) is None
+        with pytest.raises(H1OwnedCleanupObligationDenied, match="source_invalid"):
+            await store.close_exemplar_verified(
+                capture_ref=CAPTURE, candidate_id=CANDIDATE,
+                owner_absence_source_ref="not-a-source", exemplar_digest=digest,
+            )
+        with pytest.raises(H1OwnedCleanupObligationDenied, match="binding_changed"):
+            await store.close_exemplar_verified(
+                capture_ref=CAPTURE,
+                candidate_id="artifact_lineage_candidate:" + "0" * 64,
+                owner_absence_source_ref=source, exemplar_digest=digest,
+            )
+        proof = await store.close_exemplar_verified(
+            capture_ref=CAPTURE, candidate_id=CANDIDATE,
+            owner_absence_source_ref=source, exemplar_digest=digest,
+        )
+        assert proof.startswith("h1_exemplar_cleanup_proof:")
+        restarted = H1OwnedCleanupObligationStore(database=database)
+        assert restarted.verified_exemplar_proof(
+            capture_ref=CAPTURE, candidate_id=CANDIDATE,
+        ) == proof
+        assert await restarted.close_exemplar_verified(
+            capture_ref=CAPTURE, candidate_id=CANDIDATE,
+            owner_absence_source_ref=source, exemplar_digest=digest,
+        ) == proof
+        assert await restarted.list_pending() == []
+        with pytest.raises(H1OwnedCleanupObligationDenied, match="binding_changed"):
+            await restarted.close_exemplar_verified(
+                capture_ref=CAPTURE, candidate_id=CANDIDATE,
+                owner_absence_source_ref="source_ref:" + "5" * 64,
+                exemplar_digest=digest,
+            )
+
+    asyncio.run(exercise())
+    with sqlite3.connect(database.db_path) as connection:
+        connection.execute(
+            "UPDATE h1_owned_cleanup_obligations "
+            "SET owner_absence_source_ref = ? WHERE capture_ref = ?",
+            ("source_ref:" + "6" * 64, CAPTURE),
+        )
+    with pytest.raises(H1OwnedCleanupObligationDenied, match="binding_changed"):
+        store.verified_exemplar_proof(capture_ref=CAPTURE, candidate_id=CANDIDATE)
+
+
 def test_exact_persisted_owner_verified_receipt_closes_only_fresh_row(
     tmp_path, monkeypatch,
 ):
@@ -248,3 +360,71 @@ def test_exact_persisted_owner_verified_receipt_closes_only_fresh_row(
             await harness.client.aclose()
 
     asyncio.run(exercise())
+
+
+def test_initial_scan_obligation_is_one_attempt_across_restart(tmp_path):
+    import uuid
+
+    database = _database(tmp_path)
+    scan_id = str(uuid.uuid4())
+    fields = {**_open_fields(capture_role="initial_scan_lead"), "source_scan_id": scan_id}
+    async def exercise():
+        store = H1OwnedCleanupObligationStore(database=database)
+        ref = await store.open_obligation(**fields)
+        restarted = H1OwnedCleanupObligationStore(database=database)
+        row = await restarted.get_for_source_scan(scan_id)
+        assert row["obligation_ref"] == ref and row["state"] == "open"
+        assert row["source_scan_id"] == scan_id
+        assert (await restarted.list_pending())[0]["source_scan_id"] == scan_id
+        with pytest.raises(H1OwnedCleanupObligationDenied, match="persist_failed"):
+            await restarted.open_obligation(**{
+                **fields, "guided_session_ref": "h1_guided_artifact_session:" + "f" * 64,
+            })
+        await restarted.mark_abandoned_guided(guided_session_ref=GUIDED_SESSION)
+        assert (await restarted.get_for_source_scan(scan_id))["state"] == "abandoned"
+        with pytest.raises(H1OwnedCleanupObligationDenied, match="open_binding_changed"):
+            await restarted.open_obligation(**fields)
+        assert await restarted.get_for_source_scan(str(uuid.uuid4())) is None
+    asyncio.run(exercise())
+    with sqlite3.connect(database.db_path) as connection:
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "UPDATE h1_owned_cleanup_obligations SET state='verified', verified_receipt_id=? WHERE source_scan_id=?",
+                ("behavioral-" + "c" * 64, scan_id),
+            )
+
+
+@pytest.mark.parametrize("role,scan_id", [
+    ("initial_scan_lead", None), ("initial_scan_lead", "not-a-scan"),
+    ("secure_exemplar", "8986e4ed-bba2-41fd-9575-0edbe49e01e3"),
+])
+def test_source_scan_binding_required_only_for_initial_role(tmp_path, role, scan_id):
+    store = H1OwnedCleanupObligationStore(database=_database(tmp_path))
+    with pytest.raises(H1OwnedCleanupObligationDenied, match="source_scan_invalid"):
+        asyncio.run(store.open_obligation(**{
+            **_open_fields(capture_role=role), "source_scan_id": scan_id,
+        }))
+
+
+def test_initial_scan_migration_preserves_verified_vulnerable_cleanup(tmp_path):
+    path = tmp_path / "upgrade.db"
+    migrations = Path(__file__).parents[2] / "core/data/migrations"
+    with sqlite3.connect(path) as connection:
+        for name in ("009_add_h1_owned_cleanup_obligations.sql", "011_add_h1_vulnerable_exemplar_cleanup.sql"):
+            connection.executescript((migrations / name).read_text())
+        connection.execute(
+            "INSERT INTO h1_owned_cleanup_obligations "
+            "(obligation_ref,guided_session_ref,capture_role,h1_program_handle,target_origin,owner_persona_id,member_persona_id,h1_review_digest,envelope_id,state,verified_exemplar_ref,owner_absence_source_ref,exemplar_capture_digest) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("h1_owned_cleanup_obligation:" + "1" * 64, GUIDED_SESSION,
+             "vulnerable_exemplar", "owned_program", ORIGIN, "owner", "member", "f" * 64,
+             "1" * 32, "verified", "h1_exemplar_cleanup_proof:" + "2" * 64,
+             "source_ref:" + "3" * 64, "capture_set:" + "4" * 64),
+        )
+        connection.commit()
+        connection.row_factory = sqlite3.Row
+        before = dict(connection.execute("SELECT * FROM h1_owned_cleanup_obligations").fetchone())
+        connection.executescript((migrations / "012_add_h1_initial_scan_cleanup.sql").read_text())
+        after = dict(connection.execute("SELECT * FROM h1_owned_cleanup_obligations").fetchone())
+        assert after.pop("source_scan_id") is None
+        assert after == before

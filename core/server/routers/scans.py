@@ -420,6 +420,94 @@ def _bounded_h1_artifact_lineage(result: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+async def _persist_h1_native_scan_leads(
+    req: ScanRequest, *, session: Any, result: Dict[str, Any],
+    public_lineage: Dict[str, Any],
+) -> None:
+    """Bind actionable native leads to this registered, current H1 scan."""
+
+    if public_lineage["candidate_count"] == 0:
+        return
+
+    import uuid
+
+    from core.base.scope import canonical_origin
+    from core.base.session import ScanSession
+    from core.behavior.native_capture_store import (
+        NativeCaptureStoreError, load_native_ordered_capture,
+    )
+    from core.behavior.native_scan_lead_store import (
+        H1NativeScanLeadDenied, persist_h1_scan_lead_manifest,
+    )
+
+    scope_context = getattr(session, "scope_context", None)
+    admission = getattr(scope_context, "h1_active_admission", None)
+    receipt = result.get("orchestration_receipt")
+    target_origin = canonical_origin(req.target)
+    try:
+        scan_uuid = uuid.UUID(session.id)
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise H1NativeScanLeadDenied("h1_scan_lead_scan_id_invalid") from exc
+    if (
+        not isinstance(session, ScanSession)
+        or scan_uuid.version != 4 or str(scan_uuid) != session.id
+        or getattr(session, "target", None) != req.target
+        or req.mode != "bug_bounty" or not isinstance(req.bounty_handle, str)
+        or getattr(scope_context, "scan_id", None) != session.id
+        or getattr(scope_context, "mode", None) != "bounty"
+        or admission is None or admission.handle != req.bounty_handle
+        or target_origin is None or admission.target_origin != target_origin.as_url()
+        or admission.authorization_envelope_id != req.behavioral_one_click.envelope_id
+        or not admission.allows(req.target)
+        or not isinstance(receipt, dict) or receipt.get("state") != "completed"
+        or receipt.get("reused") is not False
+        or not isinstance(receipt.get("receipt_id"), str)
+    ):
+        raise H1NativeScanLeadDenied("h1_scan_lead_scan_admission_invalid")
+    state = get_state()
+    if await state.get_session(session.id) is not session:
+        raise H1NativeScanLeadDenied("h1_scan_lead_scan_unregistered")
+    persisted = await Database.instance().get_session(session.id)
+    if (
+        not isinstance(persisted, dict)
+        or persisted.get("id") != session.id
+        or persisted.get("target") != req.target
+    ):
+        raise H1NativeScanLeadDenied("h1_scan_lead_scan_persistence_mismatch")
+    try:
+        capture = load_native_ordered_capture(
+            public_lineage["capture_ref"],
+            expected_target_origin=admission.target_origin,
+            expected_source_persona_id=req.behavioral_one_click.source_persona_id,
+            expected_peer_persona_id=req.behavioral_one_click.peer_persona_id,
+            expected_envelope_id=admission.authorization_envelope_id,
+            expected_envelope_signature=admission.authorization_signature,
+        )
+    except NativeCaptureStoreError as exc:
+        raise H1NativeScanLeadDenied("h1_scan_lead_capture_unavailable") from exc
+    if tuple(item["candidate_id"] for item in public_lineage["candidates"]) != capture.candidate_ids:
+        raise H1NativeScanLeadDenied("h1_scan_lead_candidate_mismatch")
+    try:
+        manifest = persist_h1_scan_lead_manifest(
+            scan_id=session.id, scan_target_url=req.target,
+            scan_peer_target_url=req.behavioral_one_click.peer_target_url,
+            program_handle=admission.handle, review_digest=admission.review_digest,
+            envelope_id=admission.authorization_envelope_id,
+            envelope_signature=admission.authorization_signature,
+            target_origin=admission.target_origin,
+            source_persona_id=req.behavioral_one_click.source_persona_id,
+            peer_persona_id=req.behavioral_one_click.peer_persona_id,
+            source_session_id=capture.source_session_id,
+            peer_session_id=capture.peer_session_id,
+            witness_receipt_id=receipt["receipt_id"], capture=capture,
+        )
+    except (NativeCaptureStoreError, OSError) as exc:
+        raise H1NativeScanLeadDenied("h1_scan_lead_capture_unavailable") from exc
+    public_lineage["lead_manifest_digest"] = manifest.lead_manifest_digest
+    for public_candidate, lead in zip(public_lineage["candidates"], manifest.leads):
+        public_candidate["shape_ref"] = lead.shape_ref
+
+
 def _capability_effect_canonical_result(result: Any) -> Dict[str, Any]:
     """Return a complete R5D10 canonical-result status, never a candidate."""
 
@@ -1722,7 +1810,11 @@ async def _run_behavioral_one_click_phase(
             ):
                 raise ValueError("H1 capture returned an invalid witness result")
             h1_artifact_lineage = _bounded_h1_artifact_lineage(result)
-        except ValueError as exc:
+            await _persist_h1_native_scan_leads(
+                req, session=session, result=result,
+                public_lineage=h1_artifact_lineage,
+            )
+        except (ValueError, OSError) as exc:
             _record_behavioral_phase_summary(
                 session,
                 _bounded_behavioral_phase_summary(
@@ -1868,6 +1960,18 @@ async def _run_behavioral_one_click_phase(
         })
         summary["native_artifact_lineage"] = h1_artifact_lineage
     _record_behavioral_phase_summary(session, summary)
+    if (
+        h1_artifact_lineage is not None
+        and "lead_manifest_digest" in h1_artifact_lineage
+        and getattr(session, "behavioral_one_click_summary", None) == summary
+    ):
+        # The private manifest is durable at this point. Save the matching
+        # public scan summary now so a later guided handoff survives a runner
+        # interruption before its terminal session save.
+        db = Database.instance()
+        await db.init()
+        await db.blackbox.enqueue(db._save_session_impl, session.to_dict())
+        await db.blackbox.flush()
     return result
 
 def _log_sink_sync(msg: str) -> None:
@@ -4011,6 +4115,175 @@ def _lift_sentinel_provenance(surfaced: List[Dict[str, Any]]) -> Optional[Dict[s
     return best
 
 
+async def _verified_h1_scan_evidence(session_id: str):
+    """Admit historical effects and child assessments through the scan lead."""
+
+    from core.base.scope import canonical_origin
+    from core.behavior.native_scan_lead_store import (
+        H1NativeScanLeadDenied, load_h1_scan_lead_manifest_optional,
+    )
+    from core.behavior.normalize import stable_hash
+    from core.bounty.h1_scan_assessment_link import (
+        H1ScanAssessmentLinkDenied, H1ScanAssessmentLinkStore,
+    )
+
+    saved = await Database.instance().get_session(session_id)
+    if not isinstance(saved, dict):
+        return None, ()
+    summary = saved.get("behavioral_one_click") if isinstance(saved, dict) else None
+    lineage = summary.get("native_artifact_lineage") if isinstance(summary, dict) else None
+    try:
+        manifest = load_h1_scan_lead_manifest_optional(session_id)
+        if manifest is None:
+            if isinstance(lineage, dict) and "lead_manifest_digest" in lineage:
+                raise H1NativeScanLeadDenied("h1_scan_report_manifest_missing")
+            return None, ()
+        review = saved.get("h1_report_review")
+        target = saved.get("target")
+        origin = canonical_origin(target) if isinstance(target, str) else None
+        public_candidates = lineage.get("candidates") if isinstance(lineage, dict) else None
+        if (
+            manifest.scan_target_ref != stable_hash("h1_scan_target", target)
+            or origin is None
+            or not manifest.leads
+            or any(lead.target_origin != origin.as_url() for lead in manifest.leads)
+            or not isinstance(review, dict)
+            or review.get("source") != "h1_active_scope"
+            or review.get("review_digest") != manifest.leads[0].review_digest
+        ):
+            raise H1NativeScanLeadDenied("h1_scan_report_lead_changed")
+        if (
+            isinstance(summary, dict)
+            and "native_artifact_lineage" in summary
+            and not isinstance(lineage, dict)
+        ):
+            raise H1NativeScanLeadDenied("h1_scan_report_summary_changed")
+        if getattr(manifest, "schema_version", 1) == 2:
+            from core.behavior.native_scan_lead_store import h1_zero_lineage_digest
+
+            if (
+                saved.get("status") != "completed"
+                or not isinstance(summary, dict)
+                or summary.get("status") != "completed_no_finding"
+                or summary.get("receipt_state") != "completed"
+                or summary.get("receipt_reused") is not False
+                or summary.get("receipt_id") != manifest.original_witness_receipt_id
+                or not isinstance(lineage, dict)
+                or lineage.get("capture_ref") != manifest.original_capture_ref
+                or "lead_manifest_digest" in lineage
+                or h1_zero_lineage_digest(lineage) != manifest.original_lineage_digest
+            ):
+                raise H1NativeScanLeadDenied("h1_scan_report_original_summary_changed")
+        elif isinstance(lineage, dict) and (
+            lineage.get("status") != "analyzed"
+            or lineage.get("capture_ref") != manifest.capture_ref
+            or (
+                "lead_manifest_digest" in lineage
+                and lineage["lead_manifest_digest"] != manifest.lead_manifest_digest
+            )
+            or not isinstance(public_candidates, list)
+            or lineage.get("candidate_count") != len(manifest.leads)
+            or [
+                (item.get("candidate_id"), item.get("shape_ref"))
+                for item in public_candidates if isinstance(item, dict)
+            ] != [(lead.candidate_id, lead.shape_ref) for lead in manifest.leads]
+            or len(public_candidates) != len(manifest.leads)
+        ):
+            raise H1NativeScanLeadDenied("h1_scan_report_summary_changed")
+        links = await H1ScanAssessmentLinkStore().list_verified(
+            session_id,
+            admitted_manifest_digests={manifest.lead_manifest_digest},
+        )
+        admitted_candidates = {lead.candidate_id for lead in manifest.leads}
+        linked_candidates = [link.original_candidate_id for link in links]
+        if (
+            len(linked_candidates) != len(set(linked_candidates))
+            or any(candidate_id not in admitted_candidates for candidate_id in linked_candidates)
+        ):
+            raise H1ScanAssessmentLinkDenied("h1_scan_assessment_candidate_changed")
+        return manifest, links
+    except (H1NativeScanLeadDenied, H1ScanAssessmentLinkDenied, ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=409, detail="Linked assessment proof could not be verified.",
+        ) from exc
+
+
+async def _h1_initial_scan_cleanup(session_id: str, manifest: Any):
+    """Read the durable initial-resource reminder without performing cleanup."""
+
+    from core.data.h1_owned_cleanup_obligations import (
+        H1OwnedCleanupObligationDenied, H1_OWNED_CLEANUP_OBLIGATIONS,
+    )
+
+    if manifest is not None and getattr(manifest, "schema_version", 1) != 2:
+        return None
+    try:
+        row = await H1_OWNED_CLEANUP_OBLIGATIONS.get_for_source_scan(session_id)
+        if manifest is not None:
+            lead = manifest.leads[0]
+            expected = {
+                "source_scan_id": session_id,
+                "capture_role": "initial_scan_lead",
+                "obligation_ref": manifest.cleanup_obligation_ref,
+                "capture_ref": lead.capture_ref,
+                "candidate_id": lead.candidate_id,
+                "h1_program_handle": lead.program_handle,
+                "h1_review_digest": lead.review_digest,
+                "target_origin": lead.target_origin,
+                "owner_persona_id": lead.source_persona_id,
+                "member_persona_id": lead.peer_persona_id,
+                "envelope_id": lead.envelope_id,
+            }
+            if row is None or any(row.get(key) != value for key, value in expected.items()):
+                raise H1OwnedCleanupObligationDenied("h1_initial_cleanup_binding_changed")
+        if row is None:
+            return None
+        result = {key: row.get(key) for key in (
+            "obligation_ref", "source_scan_id", "state", "capture_ref", "candidate_id",
+            "retirement_receipt_id", "verified_receipt_id",
+        )}
+        if row.get("state") == "verified":
+            if manifest is None:
+                raise H1OwnedCleanupObligationDenied("h1_initial_cleanup_manifest_required")
+            proof = await H1_OWNED_CLEANUP_OBLIGATIONS.verified_initial_cleanup_proof(
+                source_scan_id=session_id, manifest_digest=manifest.lead_manifest_digest,
+            )
+            if proof is None:
+                raise H1OwnedCleanupObligationDenied("h1_initial_cleanup_verification_required")
+            result["verification"] = proof
+        return result
+    except H1OwnedCleanupObligationDenied as exc:
+        raise HTTPException(status_code=409, detail="Initial owned cleanup could not be verified.") from exc
+
+
+@router.get("/sessions/{session_id}/h1-guided-leads", dependencies=[Depends(verify_token)])
+async def get_session_h1_guided_leads(session_id: str):
+    """Expose content-free guided leads separately from the original scan result."""
+
+    if not isinstance(await Database.instance().get_session(session_id), dict):
+        raise HTTPException(status_code=404, detail="Scan session not found.")
+    manifest, _ = await _verified_h1_scan_evidence(session_id)
+    cleanup = await _h1_initial_scan_cleanup(session_id, manifest)
+    leads = [] if manifest is None else [{
+        "scan_id": lead.scan_id,
+        "capture_ref": lead.capture_ref,
+        "candidate_id": lead.candidate_id,
+        "shape_ref": lead.shape_ref,
+        "lead_manifest_digest": lead.lead_manifest_digest,
+        "witness_receipt_id": lead.witness_receipt_id,
+        "cleanup_obligation_ref": getattr(lead, "cleanup_obligation_ref", None),
+    } for lead in manifest.leads]
+    return {
+        "session_id": session_id,
+        "status": "lead_retained" if leads else "cleanup_pending" if cleanup else "no_guided_lead",
+        "finding_authority": False,
+        "promotion_authority": False,
+        "leads": leads,
+        "cleanup_obligation": cleanup,
+        "cleanup_verification": cleanup.get("verification") if cleanup else None,
+    }
+
+
 @router.get("/sessions/{session_id}/bounty-report", dependencies=[Depends(verify_token)])
 async def get_session_bounty_report(
     session_id: str,
@@ -4018,7 +4291,7 @@ async def get_session_bounty_report(
     format: str = "markdown",
     platform: str = "hackerone",
 ):
-    """Render only receipt-bound SubmissionCandidates for one session."""
+    """Render receipt-bound candidates, including verified H1 scan descendants."""
 
     from core.behavior.receipts import ReceiptStoreError
     from core.epistemic.ledger import load_canonical_session_read_model
@@ -4044,6 +4317,37 @@ async def get_session_bounty_report(
         raise HTTPException(status_code=400, detail="Unsupported report format")
     if platform not in {"hackerone", "bugcrowd", "intigriti"}:
         raise HTTPException(status_code=400, detail="Unsupported report platform")
+    manifest, linked = (
+        await _verified_h1_scan_evidence(session_id)
+        if platform == "hackerone" else (None, ())
+    )
+    initial_cleanup = (
+        await _h1_initial_scan_cleanup(session_id, manifest)
+        if manifest is not None and getattr(manifest, "schema_version", 1) == 2 else None
+    )
+    scan_effect_outcomes: list[dict[str, Any]] = []
+    if manifest is not None:
+        from core.behavior.h1_scan_effect_outcome_store import (
+            H1ScanEffectOutcomeDenied, load_h1_scan_effect_outcome,
+        )
+
+        try:
+            for lead in manifest.leads:
+                outcome = load_h1_scan_effect_outcome(lead=lead)
+                if outcome is not None:
+                    scan_effect_outcomes.append({
+                        "outcome_ref": outcome.outcome_ref,
+                        "original_candidate_id": outcome.parent_candidate_id,
+                        "effect_receipt_id": outcome.effect_receipt_id,
+                        "verdict": outcome.verdict,
+                        "cleanup_verified": outcome.cleanup_verified,
+                        "cleanup_evidence_ref": outcome.cleanup_evidence_ref,
+                    })
+        except H1ScanEffectOutcomeDenied as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="Scan effect outcome could not be verified.",
+            ) from exc
     try:
         read_model = load_canonical_session_read_model(session_id)
     except (ValueError, TypeError, KeyError, ReceiptStoreError, OSError):
@@ -4053,13 +4357,23 @@ async def get_session_bounty_report(
         ) from None
     session = await get_state().get_session(session_id)
     report_review = getattr(session, "h1_report_review", None)
-    saved_session = None
+    saved_session = await Database.instance().get_session(session_id)
     if report_review is None:
-        saved_session = await Database.instance().get_session(session_id)
         report_review = (
             saved_session.get("h1_report_review")
             if isinstance(saved_session, dict) else None
         )
+    # Child assessments are also directly addressable. Resolve their immutable
+    # parent relation before rendering so a direct URL cannot skip cleanup.
+    parent_id = saved_session.get("h1_parent_scan_id") if isinstance(saved_session, dict) else None
+    descendant_cleanup = None
+    if parent_id is not None:
+        parent_manifest, parent_links = await _verified_h1_scan_evidence(parent_id)
+        if parent_manifest is None or not any(
+            link.child_assessment_session_id == session_id for link in parent_links
+        ):
+            raise HTTPException(status_code=409, detail="Parent assessment proof could not be verified.")
+        descendant_cleanup = await _h1_initial_scan_cleanup(parent_id, parent_manifest)
     from core.bounty.h1_report_review import has_h1_category_review
 
     if (
@@ -4081,6 +4395,16 @@ async def get_session_bounty_report(
             "candidate_digests": [],
             "markdown": f"# Submission candidates: held\n\n{reason}\n",
             "reports": [],
+            "scan_effect_outcomes": scan_effect_outcomes,
+            "linked_assessments": [
+                {
+                    "link_ref": link.link_ref,
+                    "assessment_session_id": link.child_assessment_session_id,
+                    "finding_id": link.canonical_finding_id,
+                    "report_state": "held_for_parent_review",
+                }
+                for link in linked
+            ],
             "triage": {
                 "route": "submission_candidate",
                 "surface": 0,
@@ -4098,6 +4422,12 @@ async def get_session_bounty_report(
     held: List[Dict[str, str]] = []
     filtered = 0
     for finding in sorted(read_model.findings, key=lambda item: item.id):
+        if descendant_cleanup is not None and descendant_cleanup["state"] != "verified":
+            held.append({
+                "finding_id": finding.id,
+                "reason": "The original guided-discovery resource still needs independently verified cleanup.",
+            })
+            continue
         try:
             candidate = resolve_submission_candidate(
                 read_model,
@@ -4117,6 +4447,51 @@ async def get_session_bounty_report(
             continue
         report_dicts.append(payload)
 
+    linked_assessments = []
+    for link in linked:
+        if initial_cleanup is not None and initial_cleanup["state"] != "verified":
+            held.append({
+                "finding_id": link.canonical_finding_id,
+                "reason": "The original guided-discovery resource still needs independently verified cleanup.",
+            })
+            linked_assessments.append({
+                "link_ref": link.link_ref,
+                "assessment_session_id": link.child_assessment_session_id,
+                "finding_id": link.canonical_finding_id,
+                "report_state": "held_for_initial_cleanup",
+            })
+            continue
+        child = await get_session_bounty_report(
+            link.child_assessment_session_id,
+            min_severity=min_severity, format=format, platform=platform,
+        )
+        matched = [
+            item for item in child["reports"]
+            if item.get("finding_id") == link.canonical_finding_id
+        ]
+        if len(matched) > 1:
+            raise HTTPException(
+                status_code=409, detail="Linked assessment report is ambiguous.",
+            )
+        report_dicts.extend(matched)
+        child_holds = child.get("triage", {}).get("held_for_review", [])
+        held_match = next((
+            item for item in child_holds
+            if item.get("finding_id") == link.canonical_finding_id
+        ), None)
+        if held_match is not None:
+            held.append(held_match)
+        linked_assessments.append({
+            "link_ref": link.link_ref,
+            "assessment_session_id": link.child_assessment_session_id,
+            "finding_id": link.canonical_finding_id,
+            "report_state": (
+                "eligible" if matched else
+                "held_for_review" if held_match is not None else
+                "below_min_severity"
+            ),
+        })
+
     if report_dicts:
         markdown = "\n\n---\n\n".join(
             item["markdown"].rstrip() for item in report_dicts
@@ -4127,6 +4502,16 @@ async def get_session_bounty_report(
             "No canonical finding currently has an eligible receipt-bound "
             "recipe or evidence attestation.\n"
         )
+        secure_effects = sum(
+            item["verdict"] == "secure_revocation_honored"
+            for item in scan_effect_outcomes
+        )
+        if secure_effects:
+            markdown += (
+                f"\n{secure_effects} bounded derived-artifact experiment(s) "
+                "honored revocation with a completed cleanup-verified receipt; "
+                "those experiments produced no finding.\n"
+            )
     triage_summary = {
         "route": "submission_candidate",
         "surface": len(report_dicts),
@@ -4144,6 +4529,10 @@ async def get_session_bounty_report(
         "candidate_digests": [item["candidate_digest"] for item in report_dicts],
         "markdown": markdown,
         "reports": report_dicts,
+        "scan_effect_outcomes": scan_effect_outcomes,
+        "linked_assessments": linked_assessments,
+        "initial_cleanup_obligation": initial_cleanup,
+        "parent_initial_cleanup_obligation": descendant_cleanup,
         "triage": triage_summary,
     }
 

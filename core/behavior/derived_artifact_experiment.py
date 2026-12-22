@@ -1057,15 +1057,21 @@ class DerivedArtifactExperimentRunner:
             Callable[[], Awaitable[NativePersonaAccountBinding]]
         ] = None,
         phase_recorder: Any = None,
+        exemplar_kind: str = "secure_exemplar",
     ) -> DerivedArtifactExperimentResult:
         plan.validate()
+        if exemplar_kind not in {"secure_exemplar", "vulnerable_exemplar"}:
+            raise DerivedArtifactExperimentDenied("experiment_exemplar_kind_invalid")
         if phase_recorder is not None:
             from .derived_artifact_independent_evidence import (
                 DerivedArtifactPhaseRecorder,
                 DerivedIndependentEvidenceDenied,
             )
 
-            if not isinstance(phase_recorder, DerivedArtifactPhaseRecorder):
+            if (
+                not isinstance(phase_recorder, DerivedArtifactPhaseRecorder)
+                or phase_recorder.exemplar_kind != exemplar_kind
+            ):
                 raise DerivedArtifactExperimentDenied("experiment_phase_recorder_invalid")
         if (
             set(self.executors) != {plan.owner_persona_id, plan.member_persona_id}
@@ -1376,7 +1382,8 @@ class DerivedArtifactExperimentRunner:
                         revocation_observed, stale_effect_observed,
                         direct_control_denied, cleanup_verified))
                 else "secure_revocation_honored"
-                if all((baseline_valid, direct_control_precondition_valid,
+                if exemplar_kind == "secure_exemplar"
+                and all((baseline_valid, direct_control_precondition_valid,
                         revocation_observed, stale_denied,
                         direct_control_denied, cleanup_verified))
                 else "inconclusive"

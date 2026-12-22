@@ -101,7 +101,10 @@ def _assert_refused_without_target_requests(
         assert rejection.get("detail") == expected_detail
 
 
-def _prepare_native_windows(client: httpx.Client, run_id: str, accounts: dict) -> dict:
+def _prepare_native_windows(
+    client: httpx.Client, run_id: str, accounts: dict, *,
+    position_windows: bool = True,
+) -> dict:
     people: dict[str, str] = {}
     recipes: dict[str, tuple[str, str]] = {}
     for role, persona in (("owner", "alice"), ("member", "bob")):
@@ -153,23 +156,24 @@ def _prepare_native_windows(client: httpx.Client, run_id: str, accounts: dict) -
         sessions[role] = job["native_session_id"]
     assert sessions["owner"] != sessions["member"]
 
-    # Different retained paths force the paired capture to visit the supplied
-    # product URL instead of preserving a coincidentally shared current page.
-    for role, path in (("owner", "/documents"), ("member", "/app")):
-        started = _checked(client, "POST", "/v1/driver/start_capture", {
-            "url": ORIGIN + path, "persona_id": people[role],
-        })
-        capture_file = Path(started["capture_file"])
-        try:
-            stopped = _checked(client, "POST", "/v1/driver/stop_capture", {})
-            assert stopped["records"] == 1
-        finally:
-            assert capture_file.parent == Path(os.environ["SENTINEL_DATA_DIR"]) / "captures"
-            assert re.fullmatch(
-                r"capture-[0-9a-f]{16}-[0-9a-f]{32}\.jsonl", capture_file.name
-            )
-            assert not capture_file.is_symlink()
-            capture_file.unlink(missing_ok=True)
+    if position_windows:
+        # Different retained paths force the paired capture to visit the supplied
+        # product URL instead of preserving a coincidentally shared current page.
+        for role, path in (("owner", "/documents"), ("member", "/app")):
+            started = _checked(client, "POST", "/v1/driver/start_capture", {
+                "url": ORIGIN + path, "persona_id": people[role],
+            })
+            capture_file = Path(started["capture_file"])
+            try:
+                stopped = _checked(client, "POST", "/v1/driver/stop_capture", {})
+                assert stopped["records"] == 1
+            finally:
+                assert capture_file.parent == Path(os.environ["SENTINEL_DATA_DIR"]) / "captures"
+                assert re.fullmatch(
+                    r"capture-[0-9a-f]{16}-[0-9a-f]{32}\.jsonl", capture_file.name
+                )
+                assert not capture_file.is_symlink()
+                capture_file.unlink(missing_ok=True)
     return people
 
 

@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sqlite3
+import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, AsyncIterator
 
 import aiosqlite
@@ -20,6 +23,9 @@ from core.behavior.receipts import (
     BehavioralExecutionReceipt,
     BehavioralReceiptStore,
     COMPLETED,
+    RESERVED,
+    h1_initial_retirement_receipt_input,
+    request_fingerprint,
 )
 from core.data.db import Database
 
@@ -30,13 +36,16 @@ _CANDIDATE = re.compile(r"artifact_lineage_candidate:[0-9a-f]{64}\Z")
 _PROPOSAL = re.compile(r"derived_exemplar_profile_proposal:[0-9a-f]{64}\Z")
 _PROFILE = re.compile(r"derived_experiment_profile:[0-9a-f]{64}\Z")
 _RECEIPT = re.compile(r"behavioral-[0-9a-f]{64}\Z")
+_SOURCE = re.compile(r"source_ref:[0-9a-f]{64}\Z")
+_EXEMPLAR_PROOF = re.compile(r"h1_exemplar_cleanup_proof:[0-9a-f]{64}\Z")
+_EXEMPLAR_DIGEST = re.compile(r"capture_set:[0-9a-f]{64}\Z")
 _HEX_64 = re.compile(r"[0-9a-f]{64}\Z")
 _HEX_32 = re.compile(r"[0-9a-f]{32}\Z")
 _HANDLE = re.compile(r"[a-z0-9][a-z0-9_-]*\Z")
-_ROLES = {"secure_exemplar", "fresh_for_experiment"}
+_ROLES = {"secure_exemplar", "vulnerable_exemplar", "fresh_for_experiment", "initial_scan_lead"}
 _OPEN_FIELDS = (
     "capture_role", "h1_program_handle", "target_origin", "owner_persona_id",
-    "member_persona_id", "h1_review_digest", "envelope_id",
+    "member_persona_id", "h1_review_digest", "envelope_id", "source_scan_id",
 )
 
 
@@ -68,6 +77,16 @@ def _origin(value: str) -> str:
     return value
 
 
+def _scan_id(value: str) -> str:
+    try:
+        parsed = uuid.UUID(value)
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise H1OwnedCleanupObligationDenied("h1_owned_cleanup_source_scan_invalid") from exc
+    if parsed.version != 4 or str(parsed) != value:
+        raise H1OwnedCleanupObligationDenied("h1_owned_cleanup_source_scan_invalid")
+    return value
+
+
 class H1OwnedCleanupObligationStore:
     """Synchronous-commit SQLite journal; it never dispatches target traffic."""
 
@@ -83,7 +102,7 @@ class H1OwnedCleanupObligationStore:
     @asynccontextmanager
     async def _connection(self) -> AsyncIterator[aiosqlite.Connection]:
         database = self.database or Database.instance()
-        await database.init()  # Includes migration 009 before any guided action.
+        await database.init()  # Apply cleanup journal migrations before any guided action.
         connection = await aiosqlite.connect(
             database.db_path, timeout=30.0, isolation_level=None,
         )
@@ -99,10 +118,15 @@ class H1OwnedCleanupObligationStore:
         self, *, guided_session_ref: str, capture_role: str,
         h1_program_handle: str, target_origin: str, owner_persona_id: str,
         member_persona_id: str, h1_review_digest: str, envelope_id: str,
+        source_scan_id: str | None = None,
     ) -> str:
         """Commit a reminder before phase zero can observe an owner create."""
 
         _exact_ref(guided_session_ref, _GUIDED_SESSION, "h1_owned_cleanup_session_invalid")
+        if source_scan_id is not None:
+            _scan_id(source_scan_id)
+        if (capture_role == "initial_scan_lead") != (source_scan_id is not None):
+            raise H1OwnedCleanupObligationDenied("h1_owned_cleanup_source_scan_invalid")
         if capture_role not in _ROLES:
             raise H1OwnedCleanupObligationDenied("h1_owned_cleanup_role_invalid")
         if (
@@ -121,7 +145,7 @@ class H1OwnedCleanupObligationStore:
         obligation_ref = stable_hash("h1_owned_cleanup_obligation", guided_session_ref)
         supplied = (
             capture_role, h1_program_handle, target_origin, owner_persona_id,
-            member_persona_id, h1_review_digest, envelope_id,
+            member_persona_id, h1_review_digest, envelope_id, source_scan_id,
         )
         try:
             async with self._connection() as connection:
@@ -138,8 +162,8 @@ class H1OwnedCleanupObligationStore:
                             "INSERT INTO h1_owned_cleanup_obligations "
                             "(obligation_ref, guided_session_ref, capture_role, "
                             "h1_program_handle, target_origin, owner_persona_id, "
-                            "member_persona_id, h1_review_digest, envelope_id) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            "member_persona_id, h1_review_digest, envelope_id, source_scan_id) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                             (obligation_ref, guided_session_ref, *supplied),
                         )
                     elif (
@@ -161,6 +185,203 @@ class H1OwnedCleanupObligationStore:
                 "h1_owned_cleanup_persist_failed"
             ) from exc
         return obligation_ref
+
+    async def get_for_source_scan(self, scan_id: str) -> dict[str, Any] | None:
+        """Read the durable one-attempt guard and its cleanup state."""
+
+        _scan_id(scan_id)
+        try:
+            async with self._connection() as connection:
+                row = await (await connection.execute(
+                    "SELECT * FROM h1_owned_cleanup_obligations WHERE source_scan_id = ?",
+                    (scan_id,),
+                )).fetchone()
+                return dict(row) if row is not None else None
+        except Exception as exc:
+            raise H1OwnedCleanupObligationDenied("h1_owned_cleanup_read_failed") from exc
+
+    async def claim_initial_retirement(
+        self, *, source_scan_id: str, capture_ref: str, candidate_id: str,
+        receipt_id: str, manifest_digest: str,
+    ) -> bool:
+        """Commit the only retirement attempt before any native observation.
+
+        A repeated identical claim returns False and cannot authorize replay.
+        A completed receipt can subsequently reconcile local closure, without
+        requiring its transient native capture or dispatching another mutation.
+        """
+
+        _scan_id(source_scan_id)
+        _exact_ref(capture_ref, _CAPTURE, "h1_owned_cleanup_capture_invalid")
+        _exact_ref(candidate_id, _CANDIDATE, "h1_owned_cleanup_candidate_invalid")
+        _exact_ref(receipt_id, _RECEIPT, "h1_owned_cleanup_receipt_invalid")
+        _exact_ref(manifest_digest, _HEX_64, "h1_owned_cleanup_manifest_invalid")
+        try:
+            receipt = await asyncio.to_thread(
+                (self.receipt_store or BehavioralReceiptStore()).load,
+                receipt_id.removeprefix("behavioral-"),
+            )
+            if not isinstance(receipt, BehavioralExecutionReceipt) or receipt.receipt_id != receipt_id:
+                raise H1OwnedCleanupObligationDenied("h1_owned_cleanup_receipt_unavailable")
+            async with self._connection() as connection:
+                await connection.execute("BEGIN IMMEDIATE")
+                try:
+                    row = await (await connection.execute(
+                        "SELECT * FROM h1_owned_cleanup_obligations WHERE source_scan_id = ?",
+                        (source_scan_id,),
+                    )).fetchone()
+                    if (row is None or row["capture_role"] != "initial_scan_lead"
+                            or row["capture_ref"] != capture_ref or row["candidate_id"] != candidate_id
+                            or receipt.context.target_ref != stable_hash("behavioral_receipt_target", row["target_origin"])
+                            or receipt.context.source_persona_ref != stable_hash("behavioral_receipt_persona", row["owner_persona_id"])
+                            or receipt.context.peer_persona_ref != stable_hash("behavioral_receipt_persona", row["member_persona_id"])
+                            or receipt.context.envelope_ref == stable_hash("behavioral_receipt_envelope", row["envelope_id"])):
+                        raise H1OwnedCleanupObligationDenied("h1_owned_cleanup_retirement_binding_changed")
+                    if row["retirement_receipt_id"] is not None:
+                        if (row["retirement_receipt_id"] != receipt_id
+                                or row["retirement_manifest_digest"] != manifest_digest):
+                            raise H1OwnedCleanupObligationDenied("h1_owned_cleanup_retirement_claim_changed")
+                        await connection.commit()
+                        return False
+                    if receipt.state != RESERVED or row["state"] == "verified":
+                        raise H1OwnedCleanupObligationDenied("h1_owned_cleanup_retirement_not_reserved")
+                    await connection.execute(
+                        "UPDATE h1_owned_cleanup_obligations SET retirement_receipt_id = ?, "
+                        "retirement_manifest_digest = ?, "
+                        "updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+                        (receipt_id, manifest_digest, row["id"]),
+                    )
+                    await connection.commit()
+                    return True
+                except BaseException:
+                    await connection.rollback()
+                    raise
+        except H1OwnedCleanupObligationDenied:
+            raise
+        except Exception as exc:
+            raise H1OwnedCleanupObligationDenied("h1_owned_cleanup_persist_failed") from exc
+
+    async def _initial_retirement_receipt(
+        self, row: dict[str, Any], receipt_id: str,
+    ) -> BehavioralExecutionReceipt:
+        try:
+            loaded = await asyncio.to_thread(
+                (self.receipt_store or BehavioralReceiptStore()).load,
+                receipt_id.removeprefix("behavioral-"),
+            )
+            if not isinstance(loaded, BehavioralExecutionReceipt):
+                raise H1OwnedCleanupObligationDenied("h1_owned_cleanup_receipt_unavailable")
+            receipt = BehavioralExecutionReceipt.from_dict(loaded.to_dict())
+            outcome = receipt.outcome
+            bindings = {
+                "scan_id": row["source_scan_id"],
+                "manifest_digest": row["retirement_manifest_digest"],
+                "capture_ref": row["capture_ref"], "candidate_id": row["candidate_id"],
+                "cleanup_obligation_ref": row["obligation_ref"],
+                "program_handle": row["h1_program_handle"], "review_digest": row["h1_review_digest"],
+                "target_origin": row["target_origin"],
+                "source_persona_id": row["owner_persona_id"], "peer_persona_id": row["member_persona_id"],
+                "original_envelope_id": row["envelope_id"],
+            }
+            if (
+                row["capture_role"] != "initial_scan_lead"
+                or row["retirement_receipt_id"] != receipt_id
+                or receipt.receipt_id != receipt_id or receipt.state != COMPLETED
+                or not isinstance(outcome, dict) or outcome.get("kind") != "h1_initial_retirement"
+                or any(outcome.get(key) != value for key, value in bindings.items())
+                or request_fingerprint(h1_initial_retirement_receipt_input(outcome)) != receipt.fingerprint
+                or receipt.context.target_ref != stable_hash("behavioral_receipt_target", row["target_origin"])
+                or receipt.context.source_persona_ref != stable_hash("behavioral_receipt_persona", row["owner_persona_id"])
+                or receipt.context.peer_persona_ref != stable_hash("behavioral_receipt_persona", row["member_persona_id"])
+                or receipt.context.envelope_ref != stable_hash("behavioral_receipt_envelope", outcome["envelope_id"])
+                or row["state"] == "verified" and (
+                    row["verified_receipt_id"] != receipt_id
+                    or row["retirement_outcome_digest"] != request_fingerprint(outcome)
+                )
+            ):
+                raise H1OwnedCleanupObligationDenied("h1_owned_cleanup_retirement_receipt_binding_changed")
+            return receipt
+        except H1OwnedCleanupObligationDenied:
+            raise
+        except Exception as exc:
+            raise H1OwnedCleanupObligationDenied("h1_owned_cleanup_receipt_unavailable") from exc
+
+    @staticmethod
+    def _initial_retirement_proof(
+        row: dict[str, Any], receipt: BehavioralExecutionReceipt,
+    ) -> dict[str, Any]:
+        outcome = receipt.outcome
+        assert outcome is not None
+        proof = {
+            "obligation_ref": row["obligation_ref"], "source_scan_id": row["source_scan_id"],
+            "state": "verified", "capture_ref": row["capture_ref"],
+            "candidate_id": row["candidate_id"], "verified_receipt_id": receipt.receipt_id,
+            "manifest_digest": outcome["manifest_digest"],
+            "capture_digest": outcome["capture_digest"],
+            "phase_refs": [step["source_ref"] for step in outcome["phase_evidence"]],
+            "cleanup_verified": True,
+        }
+        return {**proof, "cleanup_proof_ref": stable_hash("h1_initial_retirement_proof", proof)}
+
+    async def close_initial_verified(
+        self, *, source_scan_id: str, receipt_id: str,
+    ) -> dict[str, Any]:
+        """Reconcile one completed retirement receipt; never repeat target work."""
+
+        _exact_ref(receipt_id, _RECEIPT, "h1_owned_cleanup_receipt_invalid")
+        row = await self.get_for_source_scan(source_scan_id)
+        if row is None:
+            raise H1OwnedCleanupObligationDenied("h1_owned_cleanup_retirement_binding_changed")
+        receipt = await self._initial_retirement_receipt(row, receipt_id)
+        bound_fields = ("id", "obligation_ref", *_OPEN_FIELDS, "capture_ref", "candidate_id",
+                        "retirement_receipt_id", "retirement_manifest_digest")
+        try:
+            async with self._connection() as connection:
+                await connection.execute("BEGIN IMMEDIATE")
+                try:
+                    current = await (await connection.execute(
+                        "SELECT * FROM h1_owned_cleanup_obligations WHERE source_scan_id = ?",
+                        (source_scan_id,),
+                    )).fetchone()
+                    if (current is None
+                            or any(current[key] != row[key] for key in bound_fields)
+                            or current["state"] == "verified" and (
+                                current["verified_receipt_id"] != receipt_id
+                                or current["retirement_outcome_digest"] != request_fingerprint(receipt.outcome)
+                            )):
+                        raise H1OwnedCleanupObligationDenied("h1_owned_cleanup_retirement_binding_changed")
+                    if current["state"] != "verified":
+                        await connection.execute(
+                            "UPDATE h1_owned_cleanup_obligations SET state = 'verified', "
+                            "verified_receipt_id = ?, retirement_outcome_digest = ?, "
+                            "updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+                            (receipt_id, request_fingerprint(receipt.outcome), current["id"]),
+                        )
+                    await connection.commit()
+                except BaseException:
+                    await connection.rollback()
+                    raise
+        except H1OwnedCleanupObligationDenied:
+            raise
+        except Exception as exc:
+            raise H1OwnedCleanupObligationDenied("h1_owned_cleanup_persist_failed") from exc
+        return self._initial_retirement_proof(row, receipt)
+
+    async def verified_initial_cleanup_proof(
+        self, source_scan_id: str, *, manifest_digest: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Revalidate the persisted receipt every time a report cites cleanup."""
+
+        if manifest_digest is not None:
+            _exact_ref(manifest_digest, _HEX_64, "h1_owned_cleanup_manifest_invalid")
+        row = await self.get_for_source_scan(source_scan_id)
+        if row is None or row["state"] != "verified":
+            return None
+        if (manifest_digest is not None and row["retirement_manifest_digest"] != manifest_digest
+                or not isinstance(row["verified_receipt_id"], str)):
+            raise H1OwnedCleanupObligationDenied("h1_owned_cleanup_retirement_binding_changed")
+        receipt = await self._initial_retirement_receipt(row, row["verified_receipt_id"])
+        return self._initial_retirement_proof(row, receipt)
 
     async def bind_capture(
         self, *, guided_session_ref: str, capture_ref: str, candidate_id: str,
@@ -349,7 +570,7 @@ class H1OwnedCleanupObligationStore:
                     "SELECT id, obligation_ref, guided_session_ref, capture_role, "
                     "h1_program_handle, target_origin, owner_persona_id, "
                     "member_persona_id, capture_ref, candidate_id, proposal_ref, "
-                    "profile_ref, state, created_at, updated_at "
+                    "profile_ref, state, source_scan_id, created_at, updated_at "
                     "FROM h1_owned_cleanup_obligations "
                     "WHERE state IN ('open', 'abandoned') AND (? IS NULL OR id < ?) "
                     "ORDER BY id DESC LIMIT ?",
@@ -360,6 +581,129 @@ class H1OwnedCleanupObligationStore:
             raise H1OwnedCleanupObligationDenied(
                 "h1_owned_cleanup_read_failed"
             ) from exc
+
+    @staticmethod
+    def _exemplar_proof(row: Any) -> str:
+        return stable_hash("h1_exemplar_cleanup_proof", {
+            "obligation_ref": row["obligation_ref"],
+            "capture_ref": row["capture_ref"],
+            "candidate_id": row["candidate_id"],
+            "h1_program_handle": row["h1_program_handle"],
+            "target_origin": row["target_origin"],
+            "owner_persona_id": row["owner_persona_id"],
+            "member_persona_id": row["member_persona_id"],
+            "h1_review_digest": row["h1_review_digest"],
+            "envelope_id": row["envelope_id"],
+            "owner_absence_source_ref": row["owner_absence_source_ref"],
+            "exemplar_capture_digest": row["exemplar_capture_digest"],
+        })
+
+    async def close_exemplar_verified(
+        self, *, capture_ref: str, candidate_id: str,
+        owner_absence_source_ref: str, exemplar_digest: str,
+    ) -> str:
+        """Close a validated vulnerable exemplar without sending target traffic.
+
+        The caller must have checked the complete native lifecycle, including
+        the owner's post-retirement 404, before supplying its source binding.
+        """
+
+        _exact_ref(capture_ref, _CAPTURE, "h1_owned_cleanup_capture_invalid")
+        _exact_ref(candidate_id, _CANDIDATE, "h1_owned_cleanup_candidate_invalid")
+        _exact_ref(owner_absence_source_ref, _SOURCE, "h1_owned_cleanup_source_invalid")
+        _exact_ref(exemplar_digest, _EXEMPLAR_DIGEST, "h1_owned_cleanup_digest_invalid")
+        try:
+            async with self._connection() as connection:
+                await connection.execute("BEGIN IMMEDIATE")
+                try:
+                    row = await (
+                        await connection.execute(
+                            "SELECT * FROM h1_owned_cleanup_obligations "
+                            "WHERE capture_ref = ?", (capture_ref,),
+                        )
+                    ).fetchone()
+                    if (
+                        row is None
+                        or row["capture_role"] != "vulnerable_exemplar"
+                        or row["candidate_id"] != candidate_id
+                        or row["state"] not in {"open", "verified"}
+                        or row["verified_receipt_id"] is not None
+                    ):
+                        raise H1OwnedCleanupObligationDenied(
+                            "h1_owned_cleanup_exemplar_binding_changed"
+                        )
+                    values = dict(row)
+                    values["owner_absence_source_ref"] = owner_absence_source_ref
+                    values["exemplar_capture_digest"] = exemplar_digest
+                    proof_ref = self._exemplar_proof(values)
+                    if row["state"] == "verified":
+                        if (
+                            row["verified_exemplar_ref"] != proof_ref
+                            or row["owner_absence_source_ref"]
+                            != owner_absence_source_ref
+                            or row["exemplar_capture_digest"] != exemplar_digest
+                        ):
+                            raise H1OwnedCleanupObligationDenied(
+                                "h1_owned_cleanup_exemplar_binding_changed"
+                            )
+                    else:
+                        await connection.execute(
+                            "UPDATE h1_owned_cleanup_obligations "
+                            "SET state = 'verified', verified_exemplar_ref = ?, "
+                            "owner_absence_source_ref = ?, exemplar_capture_digest = ?, "
+                            "updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') "
+                            "WHERE id = ?",
+                            (proof_ref, owner_absence_source_ref,
+                             exemplar_digest, row["id"]),
+                        )
+                    await connection.commit()
+                    return proof_ref
+                except BaseException:
+                    await connection.rollback()
+                    raise
+        except H1OwnedCleanupObligationDenied:
+            raise
+        except Exception as exc:
+            raise H1OwnedCleanupObligationDenied(
+                "h1_owned_cleanup_persist_failed"
+            ) from exc
+
+    def verified_exemplar_proof(
+        self, *, capture_ref: str, candidate_id: str,
+    ) -> str | None:
+        """Revalidate a durable, content-free closure for a spent exemplar."""
+
+        _exact_ref(capture_ref, _CAPTURE, "h1_owned_cleanup_capture_invalid")
+        _exact_ref(candidate_id, _CANDIDATE, "h1_owned_cleanup_candidate_invalid")
+        database = self.database or Database.instance()
+        uri = Path(database.db_path).resolve().as_uri() + "?mode=ro"
+        try:
+            with sqlite3.connect(uri, uri=True, timeout=30.0) as connection:
+                connection.row_factory = sqlite3.Row
+                row = connection.execute(
+                    "SELECT * FROM h1_owned_cleanup_obligations "
+                    "WHERE capture_ref = ?", (capture_ref,),
+                ).fetchone()
+        except Exception as exc:
+            raise H1OwnedCleanupObligationDenied(
+                "h1_owned_cleanup_read_failed"
+            ) from exc
+        if row is None or row["state"] != "verified":
+            return None
+        if (
+            row["capture_role"] != "vulnerable_exemplar"
+            or row["candidate_id"] != candidate_id
+            or row["verified_receipt_id"] is not None
+            or not isinstance(row["verified_exemplar_ref"], str)
+            or _EXEMPLAR_PROOF.fullmatch(row["verified_exemplar_ref"]) is None
+            or _SOURCE.fullmatch(row["owner_absence_source_ref"] or "") is None
+            or _EXEMPLAR_DIGEST.fullmatch(row["exemplar_capture_digest"] or "") is None
+            or row["verified_exemplar_ref"] != self._exemplar_proof(row)
+        ):
+            raise H1OwnedCleanupObligationDenied(
+                "h1_owned_cleanup_exemplar_binding_changed"
+            )
+        return row["verified_exemplar_ref"]
 
     async def close_verified(
         self, *, capture_ref: str, candidate_id: str, receipt_id: str,

@@ -4506,6 +4506,9 @@ def redacted_derived_artifact_independent_evidence(
         "verdict", "cleanup_verified", "evidence_ref", "finding_authority",
         "promotion_authority",
     }
+    version = value.get("schema_version") if isinstance(value, Mapping) else None
+    if version == 2:
+        fields.add("exemplar_kind")
     if not isinstance(value, Mapping) or set(value) != fields:
         raise ReceiptStoreError("derived independent evidence fields are invalid")
     for key, prefix in (
@@ -4531,11 +4534,14 @@ def redacted_derived_artifact_independent_evidence(
             "cleanup_verified",
         )
     }
+    if version == 2:
+        material["exemplar_kind"] = value["exemplar_kind"]
     phase = outcome.get("phase_evidence")
     native = outcome.get("native_binding")
     if (
         type(value["schema_version"]) is not int
-        or value["schema_version"] != 1
+        or version not in {1, 2}
+        or (version == 2 and value["exemplar_kind"] != "vulnerable_exemplar")
         or value["kind"] != "derived_artifact_independent_evidence"
         or value["finding_authority"] is not False
         or value["promotion_authority"] is not False
@@ -6273,10 +6279,174 @@ def _redacted_val_owned_cleanup(value: Any) -> Dict[str, Any]:
     }
 
 
+_H1_INITIAL_RETIREMENT_BINDINGS = (
+    "scan_id", "manifest_digest", "capture_ref", "candidate_id",
+    "cleanup_obligation_ref", "program_handle", "review_digest", "target_origin",
+    "source_persona_id", "peer_persona_id", "source_session_id", "peer_session_id",
+    "original_envelope_id", "envelope_id", "envelope_signature",
+    "selection_digest", "resource_ref", "marker_ref",
+)
+
+
+def h1_initial_retirement_receipt_input(value: Mapping[str, Any]) -> Dict[str, Any]:
+    """Bind the reservation to the exact pre-observation retirement selection."""
+
+    try:
+        return {
+            "mode": "h1_initial_retirement_v1",
+            **{key: value[key] for key in _H1_INITIAL_RETIREMENT_BINDINGS},
+        }
+    except (KeyError, TypeError) as exc:
+        raise ReceiptStoreError("initial retirement binding is incomplete") from exc
+
+
+def _redacted_h1_initial_retirement(value: Mapping[str, Any]) -> Dict[str, Any]:
+    """Retirement proves cleanup only; it cannot authorize a finding or promotion."""
+
+    from core.base.scope import canonical_origin
+    import uuid
+
+    expected = set(_H1_INITIAL_RETIREMENT_BINDINGS) | {
+        "kind", "schema_version", "capture_digest", "phase_evidence",
+        "cleanup_verified", "finding", "finding_confirmed", "finding_authority",
+        "promotion_authority",
+    }
+    if (
+        set(value) != expected
+        or value.get("kind") != "h1_initial_retirement"
+        or type(value.get("schema_version")) is not int
+        or value["schema_version"] != 1
+        or value.get("cleanup_verified") is not True
+        or value.get("finding") is not None
+        or any(value.get(key) is not False for key in (
+            "finding_confirmed", "finding_authority", "promotion_authority",
+        ))
+    ):
+        raise ReceiptStoreError("initial retirement outcome fields are invalid")
+    patterns = {
+        "manifest_digest": r"[0-9a-f]{64}",
+        "capture_ref": r"native_ordered_capture:[0-9a-f]{64}",
+        "candidate_id": r"artifact_lineage_candidate:[0-9a-f]{64}",
+        "cleanup_obligation_ref": r"h1_owned_cleanup_obligation:[0-9a-f]{64}",
+        "program_handle": r"[a-z0-9][a-z0-9_-]{0,127}",
+        "review_digest": r"[0-9a-f]{64}",
+        "original_envelope_id": r"[0-9a-f]{32}",
+        "envelope_id": r"[0-9a-f]{32}",
+        "envelope_signature": r"[0-9a-f]{64}",
+        "selection_digest": r"[0-9a-f]{64}",
+        "resource_ref": r"h1_retirement_resource:[0-9a-f]{64}",
+        "marker_ref": r"h1_retirement_marker:[0-9a-f]{64}",
+        "capture_digest": r"capture_set:[0-9a-f]{64}",
+    }
+    if any(not isinstance(value[key], str) or re.fullmatch(pattern, value[key]) is None
+           for key, pattern in patterns.items()):
+        raise ReceiptStoreError("initial retirement references are invalid")
+    try:
+        parsed_scan = uuid.UUID(value["scan_id"])
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ReceiptStoreError("initial retirement scan is invalid") from exc
+    if parsed_scan.version != 4 or str(parsed_scan) != value["scan_id"]:
+        raise ReceiptStoreError("initial retirement scan is invalid")
+    for key in ("source_persona_id", "peer_persona_id", "source_session_id", "peer_session_id"):
+        item = value[key]
+        if (not isinstance(item, str) or not 1 <= len(item) <= 512
+                or item != item.strip()
+                or any(ord(char) < 32 or ord(char) == 127 for char in item)):
+            raise ReceiptStoreError("initial retirement account binding is invalid")
+    origin = canonical_origin(value["target_origin"]) if isinstance(value["target_origin"], str) else None
+    if (origin is None or origin.as_url() != value["target_origin"]
+            or value["source_persona_id"] == value["peer_persona_id"]
+            or value["source_session_id"] == value["peer_session_id"]
+            or value["envelope_id"] == value["original_envelope_id"]):
+        raise ReceiptStoreError("initial retirement binding is invalid")
+    steps = value["phase_evidence"]
+    if not isinstance(steps, list) or len(steps) != 3:
+        raise ReceiptStoreError("initial retirement phases are invalid")
+    source_refs = []
+    for index, step in enumerate(steps):
+        if (not isinstance(step, Mapping)
+                or set(step) != {"index", "actor_ref", "source_ref", "method", "status"}
+                or type(step["index"]) is not int or step["index"] != index
+                or step["actor_ref"] != stable_hash("world", value["source_persona_id"])
+                or not isinstance(step["source_ref"], str)
+                or re.fullmatch(r"source_ref:[0-9a-f]{64}", step["source_ref"]) is None
+                or type(step["status"]) is not int
+                or not isinstance(step["method"], str)):
+            raise ReceiptStoreError("initial retirement phase binding is invalid")
+        if (
+            index == 0 and (step["method"] != "GET" or step["status"] != 200)
+            or index == 1 and (step["method"] not in {"POST", "PATCH", "DELETE"}
+                              or not 200 <= step["status"] < 300)
+            or index == 2 and (step["method"] != "GET" or step["status"] not in {404, 410})
+        ):
+            raise ReceiptStoreError("initial retirement phase result is invalid")
+        source_refs.append(step["source_ref"])
+    if len(set(source_refs)) != 3:
+        raise ReceiptStoreError("initial retirement phase evidence is reused")
+    return {**value, "phase_evidence": [dict(step) for step in steps]}
+
+
+def _redacted_h1_guided_initial_witness(value: Mapping[str, Any]) -> Dict[str, Any]:
+    """Keep the inert scan handoff without accepting raw native captures."""
+
+    from core.base.scope import canonical_origin
+    from core.behavior.native_scan_lead_store import (
+        H1NativeScanLeadDenied, h1_initial_guided_receipt_input,
+    )
+    import uuid
+
+    authority_fields = {"kind", "finding", "finding_confirmed", "finding_authority", "promotion_authority"}
+    if (not authority_fields <= set(value) or value["finding"] is not None
+            or any(value[key] is not False for key in authority_fields - {"kind", "finding"})):
+        raise ReceiptStoreError("initial guided witness authority is invalid")
+    bindings = {key: item for key, item in value.items() if key not in authority_fields}
+    try:
+        h1_initial_guided_receipt_input(**bindings)
+        parsed_scan = uuid.UUID(bindings["scan_id"])
+    except (H1NativeScanLeadDenied, ValueError, TypeError, AttributeError) as exc:
+        raise ReceiptStoreError("initial guided witness fields are invalid") from exc
+    patterns = {
+        "scan_target_ref": r"h1_scan_target:[0-9a-f]{64}",
+        "program_handle": r"[a-z0-9][a-z0-9_-]{0,127}",
+        "review_digest": r"[0-9a-f]{64}", "envelope_id": r"[0-9a-f]{32}",
+        "envelope_signature": r"[0-9a-f]{64}",
+        "capture_ref": r"native_ordered_capture:[0-9a-f]{64}",
+        "candidate_id": r"artifact_lineage_candidate:[0-9a-f]{64}",
+        "shape_ref": r"h1_operation_shape:[0-9a-f]{64}",
+        "original_witness_receipt_id": r"behavioral-[0-9a-f]{64}",
+        "original_envelope_id": r"[0-9a-f]{32}",
+        "original_envelope_signature": r"[0-9a-f]{64}",
+        "original_capture_ref": r"native_ordered_capture:[0-9a-f]{64}",
+        "original_lineage_digest": r"[0-9a-f]{64}",
+        "cleanup_obligation_ref": r"h1_owned_cleanup_obligation:[0-9a-f]{64}",
+    }
+    if (parsed_scan.version != 4 or str(parsed_scan) != bindings["scan_id"]
+            or any(not isinstance(bindings[key], str) or re.fullmatch(pattern, bindings[key]) is None
+                   for key, pattern in patterns.items())):
+        raise ReceiptStoreError("initial guided witness references are invalid")
+    for key in ("source_persona_id", "peer_persona_id", "source_session_id", "peer_session_id"):
+        item = bindings[key]
+        if (not isinstance(item, str) or not 1 <= len(item) <= 512
+                or any(ord(c) < 32 or ord(c) == 127 for c in item)):
+            raise ReceiptStoreError("initial guided witness account binding is invalid")
+    origin = canonical_origin(bindings["target_origin"])
+    if (origin is None or origin.as_url() != bindings["target_origin"]
+            or bindings["source_persona_id"] == bindings["peer_persona_id"]
+            or bindings["source_session_id"] == bindings["peer_session_id"]
+            or bindings["envelope_id"] == bindings["original_envelope_id"]
+            or bindings["capture_ref"] == bindings["original_capture_ref"]):
+        raise ReceiptStoreError("initial guided witness binding is invalid")
+    return dict(value)
+
+
 def _redacted_outcome_without_native(
     response: Mapping[str, Any], *, stored: bool = False,
 ) -> Dict[str, Any]:
     """Return the established response fields permitted in a durable receipt."""
+    if response.get("kind") == "h1_initial_retirement":
+        return _redacted_h1_initial_retirement(response)
+    if response.get("kind") == "h1_scan_guided_initial_witness":
+        return _redacted_h1_guided_initial_witness(response)
     if response.get("kind") == "cross_principal_witness_only":
         return _redacted_cross_principal_witness_outcome(response)
     if response.get("kind") == "capability_effect_orchestration":
@@ -6542,6 +6712,10 @@ def _redacted_cross_principal_witness_outcome(
 def _redacted_stored_outcome(
     value: Mapping[str, Any], *, stored: bool = False,
 ) -> Dict[str, Any]:
+    if value.get("kind") == "h1_initial_retirement":
+        return _redacted_h1_initial_retirement(value)
+    if value.get("kind") == "h1_scan_guided_initial_witness":
+        return _redacted_h1_guided_initial_witness(value)
     if value.get("kind") == "cross_principal_witness_only":
         return _redacted_cross_principal_witness_outcome(value)
     if value.get("kind") == "capability_effect_orchestration":

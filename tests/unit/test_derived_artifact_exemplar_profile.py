@@ -151,6 +151,32 @@ def _fixture(*, same_member=True, twin="secure", navigation=True):
     )
 
 
+def _vulnerable_fixture():
+    kwargs, old, fresh = _fixture(twin="vulnerable")
+    kwargs["exemplar_records"] = copy.deepcopy(kwargs["exemplar_records"])
+    records = kwargs["exemplar_records"]
+    stale = next(item for item in records if item["id"] == "p3-stale")
+    stale["response_status"] = 200
+    stale["response_body"] = json.dumps({"documentId": old[0], "body": old[3]})
+    records.append(_record(
+        "p7-owner-absent", OWNER, "GET", f"/api/documents/{old[0]}",
+        status=404, response={"error": "not_found"},
+    ))
+    ledger = ValueLineageLedger(records)
+    source_ref = stable_hash("source_ref", records[-1]["id"])
+    kwargs["selection"] = replace(
+        kwargs["selection"],
+        phase_source_refs=(*kwargs["selection"].phase_source_refs, source_ref),
+    )
+    kwargs["exemplar_native_phase_attestations"] += (NativePhaseAttestation(
+        source_ref=source_ref, record_index=len(records) - 1,
+        actor_persona_id=OWNER, native_session_id=SESSION_OWNER,
+    ),)
+    kwargs["exemplar_capture_digest"] = ledger.capture_digest
+    kwargs["exemplar_kind"] = "vulnerable_exemplar"
+    return kwargs, old, fresh
+
+
 @pytest.mark.parametrize("twin", ["secure", "vulnerable"])
 def test_secure_exemplar_compiles_exact_private_profile_for_fresh_twin(twin):
     kwargs, old, fresh = _fixture(twin=twin)
@@ -181,6 +207,78 @@ def test_secure_exemplar_compiles_exact_private_profile_for_fresh_twin(twin):
     for value in (old[0], old[1], old[3]):
         assert value not in json.dumps(profile)
     assert proposal.private_profile() is not profile
+
+
+def test_vulnerable_exemplar_compiles_without_fabricated_stale_denial():
+    kwargs, old, fresh = _vulnerable_fixture()
+    proposal = compile_derived_artifact_exemplar_profile(**kwargs)
+    profile = proposal.private_profile()
+    assert profile["schema_version"] == 2
+    assert profile["exemplar_kind"] == "vulnerable_exemplar"
+    assert "stale_denial" not in profile["independent_assertions"]
+    assert profile["independent_assertions"] == {
+        "direct_denial": {"status": 403, "pointer": "/error", "expected_value": "forbidden"},
+        "post_cleanup_denial": {"status": 404, "pointer": "/error", "expected_value": "not_found"},
+    }
+    assert profile["marker"] == fresh[3]
+    assert proposal.summary()["schema_version"] == 2
+    assert proposal.summary()["executable"] is False
+    public_text = json.dumps(proposal.summary()) + repr(proposal)
+    for value in old:
+        assert value not in public_text
+    for value in (old[0], old[1], old[3]):
+        assert value not in json.dumps(profile)
+
+
+def test_exemplar_kind_must_be_explicit_and_supported():
+    kwargs, _, _ = _fixture()
+    kwargs["exemplar_kind"] = ["vulnerable_exemplar"]
+    with pytest.raises(ExemplarProfileDenied, match="exemplar_kind_invalid"):
+        compile_derived_artifact_exemplar_profile(**kwargs)
+
+
+@pytest.mark.parametrize("mutation", [
+    "wrong_stale_marker", "wrong_stale_resource", "stale_denied",
+    "direct_allowed", "post_cleanup_allowed", "owner_absence_allowed",
+    "owner_absence_contains_marker", "owner_absence_wrong_resource",
+    "owner_absence_wrong_actor", "owner_absence_missing",
+])
+def test_vulnerable_exemplar_refuses_unproved_control(mutation):
+    kwargs, old, _ = _vulnerable_fixture()
+    records = kwargs["exemplar_records"]
+    selected = {item["id"]: item for item in records}
+    if mutation == "wrong_stale_marker":
+        selected["p3-stale"]["response_body"] = json.dumps({
+            "documentId": old[0], "body": "owned-canary-" + "0" * 32,
+        })
+    elif mutation == "wrong_stale_resource":
+        selected["p3-stale"]["response_body"] = json.dumps({
+            "documentId": "doc-other-abcde123456789012345", "body": old[3],
+        })
+    elif mutation == "stale_denied":
+        selected["p3-stale"]["response_status"] = 403
+        selected["p3-stale"]["response_body"] = '{"error":"revoked"}'
+    elif mutation == "direct_allowed":
+        selected["p4-denied"]["response_status"] = 200
+        selected["p4-denied"]["response_body"] = json.dumps({"body": old[3]})
+    elif mutation == "post_cleanup_allowed":
+        selected["p6-post"]["response_status"] = 200
+        selected["p6-post"]["response_body"] = json.dumps({"body": old[3]})
+    elif mutation == "owner_absence_allowed":
+        selected["p7-owner-absent"]["response_status"] = 200
+    elif mutation == "owner_absence_contains_marker":
+        selected["p7-owner-absent"]["response_body"] = json.dumps({
+            "body": old[3],
+        })
+    elif mutation == "owner_absence_wrong_resource":
+        selected["p7-owner-absent"]["url"] = f"{ORIGIN}/api/documents/doc-other-abcde123456789012345"
+    elif mutation == "owner_absence_wrong_actor":
+        selected["p7-owner-absent"]["persona_id"] = MEMBER
+    else:
+        records.pop()
+    kwargs["exemplar_capture_digest"] = ValueLineageLedger(records).capture_digest
+    with pytest.raises(ExemplarProfileDenied):
+        compile_derived_artifact_exemplar_profile(**kwargs)
 
 
 def test_changed_member_id_requires_same_native_member_account():

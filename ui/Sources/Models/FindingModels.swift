@@ -184,6 +184,7 @@ public struct BehavioralOneClickPhaseSummary: Decodable, Equatable {
 public struct NativeArtifactLineageSummary: Decodable, Equatable {
     public let status: String
     public let captureRef: String?
+    public let leadManifestDigest: String?
     public let candidateCount: Int
     public let candidates: [NativeArtifactLeadSummary]
     public let executable: Bool
@@ -193,6 +194,7 @@ public struct NativeArtifactLineageSummary: Decodable, Equatable {
     enum CodingKeys: String, CodingKey {
         case status, executable, candidates
         case captureRef = "capture_ref"
+        case leadManifestDigest = "lead_manifest_digest"
         case candidateCount = "candidate_count"
         case findingAuthority = "finding_authority"
         case promotionAuthority = "promotion_authority"
@@ -209,37 +211,262 @@ public struct NativeArtifactLeadSummary: Decodable, Equatable {
     }
 }
 
+/// Freezes the completed zero-lead scan before any separate operator action.
+struct H1InitialDiscoveryHandoff: Identifiable, Equatable {
+    let sourceScanId: String
+    let sourceScanTarget: String
+    let originalReceiptId: String
+    var id: String { sourceScanId }
+
+    init?(summary: BehavioralOneClickPhaseSummary, scanId: String, target: String) {
+        guard UUID(uuidString: scanId) != nil,
+              let url = URLComponents(string: target),
+              ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              url.host != nil, url.user == nil, url.password == nil,
+              summary.status == "completed_no_finding",
+              summary.receiptState == "completed", summary.receiptReused == false,
+              let receiptId = summary.receiptId, !receiptId.isEmpty,
+              let lineage = summary.nativeArtifactLineage,
+              lineage.status == "analyzed", lineage.candidateCount == 0,
+              lineage.candidates.isEmpty, lineage.leadManifestDigest == nil,
+              lineage.captureRef?.isEmpty == false,
+              !lineage.executable, !lineage.findingAuthority, !lineage.promotionAuthority
+        else { return nil }
+        sourceScanId = scanId
+        sourceScanTarget = target
+        originalReceiptId = receiptId
+    }
+
+    func accepts(_ progress: H1GuidedCaptureProgress, envelopeId: String) -> Bool {
+        progress.captureRole == H1GuidedCaptureRole.initialScanLead.rawValue
+            && progress.sourceScanId == sourceScanId
+            && progress.sourceScanEnvelopeId == envelopeId
+            && progress.originalScanLead == nil
+    }
+
+    func retainedLead(_ result: H1GuidedCaptureResult, envelopeId: String) -> H1ArtifactLeadHandoff? {
+        guard result.status == "retained_complete_discovery",
+              result.captureRole == H1GuidedCaptureRole.initialScanLead.rawValue,
+              result.sourceScanId == sourceScanId,
+              result.sourceScanEnvelopeId == envelopeId,
+              result.findingAuthority == false, result.promotionAuthority == false,
+              result.witnessReceiptId?.isEmpty == false,
+              result.cleanupObligationRef?.isEmpty == false,
+              let original = result.originalScanLead,
+              original.scanId == sourceScanId,
+              original.captureRef == result.captureRef,
+              original.candidateId == result.candidateId,
+              let digest = result.leadManifestDigest
+        else { return nil }
+        return makeLead(captureRef: result.captureRef, candidateId: result.candidateId, digest: digest)
+    }
+
+    func retainedLead(_ response: H1GuidedScanLeads) -> H1ArtifactLeadHandoff? {
+        guard response.sessionId == sourceScanId,
+              !response.findingAuthority, !response.promotionAuthority,
+              response.leads.count == 1, let lead = response.leads.first,
+              lead.scanId == sourceScanId, !lead.witnessReceiptId.isEmpty,
+              let obligation = response.cleanupObligation,
+              obligation.sourceScanId == sourceScanId,
+              lead.cleanupObligationRef == obligation.obligationRef
+        else { return nil }
+        return makeLead(captureRef: lead.captureRef, candidateId: lead.candidateId,
+                        digest: lead.leadManifestDigest)
+    }
+
+    func verifiedRetirement(_ response: H1GuidedScanLeads) -> H1InitialCleanupVerification? {
+        guard let lead = retainedLead(response), let obligation = response.cleanupObligation,
+              let proof = response.cleanupVerification,
+              obligation.state == "verified", proof.state == "verified", proof.cleanupVerified,
+              proof.sourceScanId == sourceScanId, proof.obligationRef == obligation.obligationRef,
+              proof.captureRef == lead.sourceCaptureRef, proof.candidateId == lead.sourceCandidateId,
+              proof.manifestDigest == lead.leadManifestDigest,
+              proof.verifiedReceiptId == obligation.verifiedReceiptId,
+              proof.verifiedReceiptId == obligation.retirementReceiptId,
+              proof.verifiedReceiptId.range(of: "^behavioral-[0-9a-f]{64}$", options: .regularExpression) != nil,
+              proof.captureDigest.range(of: "^capture_set:[0-9a-f]{64}$", options: .regularExpression) != nil,
+              proof.phaseRefs.count == 3, Set(proof.phaseRefs).count == 3,
+              proof.phaseRefs.allSatisfy({ $0.range(of: "^source_ref:[0-9a-f]{64}$", options: .regularExpression) != nil })
+        else { return nil }
+        return proof
+    }
+
+    private func makeLead(captureRef: String, candidateId: String, digest: String) -> H1ArtifactLeadHandoff? {
+        guard captureRef.range(of: "^native_ordered_capture:[0-9a-f]{64}$", options: .regularExpression) != nil,
+              candidateId.range(of: "^artifact_lineage_candidate:[0-9a-f]{64}$", options: .regularExpression) != nil
+        else { return nil }
+        let candidate = NativeArtifactLeadSummary(candidateId: candidateId, requiredSourceRefs: nil)
+        let lineage = NativeArtifactLineageSummary(
+            status: "analyzed", captureRef: captureRef, leadManifestDigest: digest,
+            candidateCount: 1, candidates: [candidate], executable: false,
+            findingAuthority: false, promotionAuthority: false
+        )
+        return H1ArtifactLeadHandoff(
+            lineage: lineage, lead: candidate, sourceScanTarget: sourceScanTarget,
+            sourceScanId: sourceScanId, isGuidedInitialLead: true
+        )
+    }
+}
+
+/// Retirement observes a separate owner-only sequence. Its response must stay
+/// bound to the retained lead and never authorizes a finding or promotion.
+enum H1InitialRetirementBinding {
+    static func accepts(
+        _ progress: H1InitialRetirementProgress, lead: H1ArtifactLeadHandoff,
+        obligationRef: String, previous: H1InitialRetirementProgress? = nil
+    ) -> Bool {
+        guard progress.originalScanLead == lead.originalScanLead,
+              progress.cleanupObligationRef == obligationRef,
+              !progress.findingAuthority, !progress.promotionAuthority,
+              progress.receiptId.range(of: "^behavioral-[0-9a-f]{64}$", options: .regularExpression) != nil,
+              (0...3).contains(progress.phaseIndex),
+              progress.completedPhases == progress.phaseIndex,
+              progress.attemptedPhases >= progress.completedPhases,
+              progress.attemptedPhases <= 3 else { return false }
+        if let previous {
+            return progress.sessionRef == previous.sessionRef
+                && progress.receiptId == previous.receiptId
+                && progress.phaseIndex >= previous.phaseIndex
+        }
+        return true
+    }
+
+    static func canObserve(_ progress: H1InitialRetirementProgress) -> Bool {
+        progress.sessionRef != nil && !progress.failedAttempt && !progress.phaseLive && !progress.complete
+            && !progress.cleanupVerified && progress.phaseIndex < 3
+            && progress.attemptedPhases == progress.completedPhases
+    }
+}
+
+enum H1InitialRetirementSelection {
+    static let locatorKinds: [String: Set<String>] = [
+        "creation_resource_locator": ["response_json"],
+        "creation_marker_locator": ["request_json"],
+        "producer_resource_locator": ["request_path", "request_query", "request_json"],
+        "baseline_resource_locator": ["response_json"],
+        "owner_read_resource_locator": ["request_path", "request_query"],
+        "owner_response_resource_locator": ["response_json"],
+        "retirement_resource_locator": ["request_path", "request_query", "request_json"],
+    ]
+    static let assertionFields = ["marker_pointer", "retirement_pointer"]
+    static let template = """
+    {
+      "creation_resource_locator": {"kind":"response_json","pointer":"/replace-me"},
+      "creation_marker_locator": {"kind":"request_json","pointer":"/replace-me"},
+      "producer_resource_locator": {"kind":"request_path","pointer":"/replace-me"},
+      "baseline_resource_locator": {"kind":"response_json","pointer":"/replace-me"},
+      "owner_read_resource_locator": {"kind":"request_path","pointer":"/replace-me"},
+      "owner_response_resource_locator": {"kind":"response_json","pointer":"/replace-me"},
+      "retirement_resource_locator": {"kind":"request_path","pointer":"/replace-me"},
+      "marker_pointer": "/replace-me",
+      "retirement_pointer": "/replace-me"
+    }
+    """
+
+    static func validatedObject(from raw: String) throws -> [String: Any] {
+        guard let data = raw.data(using: .utf8),
+              let value = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              Set(value.keys) == Set(locatorKinds.keys).union(assertionFields) else {
+            throw FoundryAPIError.decodingFailed("Retirement selection requires exactly seven typed locators and two response pointers.")
+        }
+        for (field, kinds) in locatorKinds {
+            guard let locator = value[field] as? [String: String],
+                  Set(locator.keys) == Set(["kind", "pointer"]),
+                  let kind = locator["kind"], kinds.contains(kind),
+                  let pointer = locator["pointer"], validPointer(pointer) else {
+                throw FoundryAPIError.decodingFailed("\(field) needs its supported locator kind and a resolved absolute pointer.")
+            }
+        }
+        for field in assertionFields {
+            guard let pointer = value[field] as? String, validPointer(pointer) else {
+                throw FoundryAPIError.decodingFailed("\(field) needs a resolved response JSON pointer.")
+            }
+        }
+        return value
+    }
+
+    private static func validPointer(_ value: String) -> Bool {
+        value.hasPrefix("/") && value.count <= 1024 && !value.contains("replace-me")
+            && !value.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 })
+    }
+}
+
 /// Preserves the exact read-only URL lead while a separate guided capture runs.
 struct H1ArtifactLeadHandoff: Identifiable, Equatable {
+    let sourceScanId: String
     let sourceScanTarget: String
     let sourceCaptureRef: String
     let sourceCandidateId: String
+    let leadManifestDigest: String
     let requiredSourceRefs: [String]
+    let isGuidedInitialLead: Bool
 
-    var id: String { "\(sourceCaptureRef):\(sourceCandidateId)" }
+    var id: String { "\(sourceScanId):\(sourceCaptureRef):\(sourceCandidateId)" }
+
+    var originalScanLead: H1OriginalScanLead {
+        H1OriginalScanLead(
+            scanId: sourceScanId,
+            captureRef: sourceCaptureRef,
+            candidateId: sourceCandidateId
+        )
+    }
 
     init?(
         lineage: NativeArtifactLineageSummary,
         lead: NativeArtifactLeadSummary,
-        sourceScanTarget: String
+        sourceScanTarget: String,
+        sourceScanId: String,
+        isGuidedInitialLead: Bool = false
     ) {
         let source = URLComponents(string: sourceScanTarget)
         guard lineage.status == "analyzed",
+              UUID(uuidString: sourceScanId) != nil,
               let source,
               let scheme = source.scheme?.lowercased(),
               scheme == "https" || scheme == "http",
               source.host != nil,
               let captureRef = lineage.captureRef,
               !captureRef.isEmpty,
+              let manifestDigest = lineage.leadManifestDigest,
+              manifestDigest.count == 64,
+              manifestDigest.allSatisfy({ "0123456789abcdef".contains($0) }),
               !lineage.executable,
               !lineage.findingAuthority,
               !lineage.promotionAuthority,
               lineage.candidates.contains(lead)
         else { return nil }
+        self.sourceScanId = sourceScanId
         self.sourceScanTarget = sourceScanTarget
         self.sourceCaptureRef = captureRef
         self.sourceCandidateId = lead.candidateId
+        self.leadManifestDigest = manifestDigest
         self.requiredSourceRefs = lead.requiredSourceRefs ?? []
+        self.isGuidedInitialLead = isGuidedInitialLead
+    }
+
+    func accepts(_ original: H1OriginalScanLead?, manifestDigest: String?) -> Bool {
+        original == originalScanLead && manifestDigest == leadManifestDigest
+    }
+
+    func accepts(_ progress: H1GuidedCaptureProgress) -> Bool {
+        accepts(progress.originalScanLead, manifestDigest: progress.leadManifestDigest)
+    }
+
+    func accepts(_ result: H1GuidedCaptureResult) -> Bool {
+        accepts(result.originalScanLead, manifestDigest: result.leadManifestDigest)
+            && result.guidedCompletionRef?.isEmpty == false
+    }
+
+    func accepts(_ progress: H1DerivedExemplarProgress) -> Bool {
+        accepts(progress.originalScanLead, manifestDigest: progress.leadManifestDigest)
+    }
+
+    func accepts(_ proposal: H1DerivedExemplarProposal) -> Bool {
+        accepts(proposal.originalScanLead, manifestDigest: proposal.leadManifestDigest)
+    }
+
+    func accepts(_ reviewed: H1DerivedReviewedProfile) -> Bool {
+        accepts(reviewed.originalScanLead, manifestDigest: reviewed.leadManifestDigest)
     }
 
     func acceptsIdentityURL(_ value: String) -> Bool {
@@ -285,6 +512,13 @@ public struct H1ReviewedExperimentBinding {
     let captureRef: String
     let candidateId: String
     let profileRef: String
+    let originalScanLead: H1OriginalScanLead
+    let leadManifestDigest: String
+    let exemplarKind: H1GuidedCaptureRole
+    let exemplarCompletionRef: String
+    let exemplarCleanupProofRef: String?
+    let freshCompletionRef: String
+    let profileBindingDigest: String
 
     init?(
         lead: H1ArtifactLeadHandoff,
@@ -294,7 +528,8 @@ public struct H1ReviewedExperimentBinding {
         ownerPersonaId: String,
         memberPersonaId: String,
         freshCapture: H1GuidedCaptureResult,
-        reviewedProfile: H1DerivedReviewedProfile
+        reviewedProfile: H1DerivedReviewedProfile,
+        exemplarKind: H1GuidedCaptureRole = .secureExemplar
     ) {
         let program = programHandle.trimmingCharacters(in: .whitespacesAndNewlines)
         let identity = identityURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -306,13 +541,45 @@ public struct H1ReviewedExperimentBinding {
               !program.isEmpty, !envelope.isEmpty,
               !owner.isEmpty, !member.isEmpty, owner != member,
               freshCapture.captureRole == H1GuidedCaptureRole.freshForExperiment.rawValue,
+              lead.accepts(freshCapture.originalScanLead,
+                           manifestDigest: freshCapture.leadManifestDigest),
+              let freshCompletionRef = freshCapture.guidedCompletionRef,
+              !freshCompletionRef.isEmpty,
               freshCapture.captureRef == reviewedProfile.captureRef,
               freshCapture.candidateId == reviewedProfile.candidateId,
+              lead.accepts(reviewedProfile.originalScanLead,
+                           manifestDigest: reviewedProfile.leadManifestDigest),
+              reviewedProfile.freshCompletionRef == freshCompletionRef,
+              let profileBindingDigest = reviewedProfile.profileBindingDigest,
+              !profileBindingDigest.isEmpty,
               reviewedProfile.status == "reviewed_profile_available",
               !reviewedProfile.reviewedProfileEnvelopeId.isEmpty,
               !reviewedProfile.profileRef.isEmpty,
               reviewedProfile.privateProfile != nil
         else { return nil }
+        let completionRef: String
+        let cleanupProofRef: String?
+        switch exemplarKind {
+        case .secureExemplar:
+            guard reviewedProfile.exemplarKind == nil,
+                  reviewedProfile.vulnerableCompletionRef == nil,
+                  reviewedProfile.exemplarCleanupProofRef == nil,
+                  let secure = reviewedProfile.secureCompletionRef,
+                  !secure.isEmpty else { return nil }
+            completionRef = secure
+            cleanupProofRef = nil
+        case .vulnerableExemplar:
+            guard reviewedProfile.exemplarKind == exemplarKind.rawValue,
+                  reviewedProfile.secureCompletionRef == nil,
+                  let vulnerable = reviewedProfile.vulnerableCompletionRef,
+                  !vulnerable.isEmpty,
+                  let proof = reviewedProfile.exemplarCleanupProofRef,
+                  !proof.isEmpty else { return nil }
+            completionRef = vulnerable
+            cleanupProofRef = proof
+        case .freshForExperiment, .initialScanLead:
+            return nil
+        }
         self.programHandle = program
         self.targetOrigin = origin
         self.identityURL = identity
@@ -323,6 +590,13 @@ public struct H1ReviewedExperimentBinding {
         self.captureRef = reviewedProfile.captureRef
         self.candidateId = reviewedProfile.candidateId
         self.profileRef = reviewedProfile.profileRef
+        self.originalScanLead = lead.originalScanLead
+        self.leadManifestDigest = lead.leadManifestDigest
+        self.exemplarKind = exemplarKind
+        self.exemplarCompletionRef = completionRef
+        self.exemplarCleanupProofRef = cleanupProofRef
+        self.freshCompletionRef = freshCompletionRef
+        self.profileBindingDigest = profileBindingDigest
     }
 
     func requestBody(for reviewedProfile: H1DerivedReviewedProfile) -> [String: Any]? {
@@ -331,6 +605,20 @@ public struct H1ReviewedExperimentBinding {
               reviewedProfile.candidateId == candidateId,
               reviewedProfile.profileRef == profileRef,
               reviewedProfile.reviewedProfileEnvelopeId == reviewedEnvelopeId,
+              reviewedProfile.originalScanLead == originalScanLead,
+              reviewedProfile.leadManifestDigest == leadManifestDigest,
+              reviewedProfile.exemplarKind == (
+                  exemplarKind == .vulnerableExemplar ? exemplarKind.rawValue : nil
+              ),
+              reviewedProfile.secureCompletionRef == (
+                  exemplarKind == .secureExemplar ? exemplarCompletionRef : nil
+              ),
+              reviewedProfile.vulnerableCompletionRef == (
+                  exemplarKind == .vulnerableExemplar ? exemplarCompletionRef : nil
+              ),
+              reviewedProfile.exemplarCleanupProofRef == exemplarCleanupProofRef,
+              reviewedProfile.freshCompletionRef == freshCompletionRef,
+              reviewedProfile.profileBindingDigest == profileBindingDigest,
               let profile = reviewedProfile.privateProfile
         else { return nil }
         return [
@@ -345,6 +633,7 @@ public struct H1ReviewedExperimentBinding {
             "identity_url": identityURL,
             "credential_mode": "native_cookie",
             "reviewed_profile_ref": profileRef,
+            "original_scan_lead": originalScanLead.requestBody,
             "profile": profile,
             "promote_confirmed_effect": true,
         ]

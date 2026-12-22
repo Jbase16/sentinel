@@ -69,9 +69,10 @@ class DerivedArtifactEvaluationProfile:
     effect_locator: ValueLocator
     revocation_ack: ResponseAssertion
     direct_denial: ResponseAssertion
-    stale_denial: ResponseAssertion
+    stale_denial: ResponseAssertion | None
     cleanup_ack: ResponseAssertion
     post_cleanup_denial: ResponseAssertion
+    exemplar_kind: str = "secure_exemplar"
 
     def __post_init__(self) -> None:
         if type(self.discovery_record_count) is not int or not 2 <= self.discovery_record_count <= _MAX_RECORDS:
@@ -99,16 +100,26 @@ class DerivedArtifactEvaluationProfile:
         for locator in (self.creation_resource_locator, self.effect_locator):
             if not isinstance(locator, ValueLocator) or locator.kind is not LocatorKind.RESPONSE_JSON:
                 raise ValueError("evaluation response locator is invalid")
+        if type(self.exemplar_kind) is not str or self.exemplar_kind not in {
+            "secure_exemplar", "vulnerable_exemplar",
+        }:
+            raise ValueError("evaluation exemplar kind is invalid")
+        if (
+            (self.exemplar_kind == "secure_exemplar" and not isinstance(self.stale_denial, ResponseAssertion))
+            or (self.exemplar_kind == "vulnerable_exemplar" and self.stale_denial is not None)
+        ):
+            raise ValueError("stale denial oracle does not match exemplar kind")
         for assertion in (
-            self.revocation_ack, self.direct_denial, self.stale_denial,
-            self.cleanup_ack, self.post_cleanup_denial,
+            self.revocation_ack, self.direct_denial, self.cleanup_ack,
+            self.post_cleanup_denial,
         ):
             if not isinstance(assertion, ResponseAssertion):
                 raise ValueError("evaluation response assertion is invalid")
         if any(
             assertion.status not in (401, 403, 404)
             for assertion in (
-                self.direct_denial, self.stale_denial, self.post_cleanup_denial
+                self.direct_denial, self.post_cleanup_denial,
+                *([self.stale_denial] if self.stale_denial is not None else []),
             )
         ):
             raise ValueError("denial assertions require an access-denial status")
@@ -421,7 +432,11 @@ def evaluate_derived_artifact_revocation(
     if not direct_denied:
         reasons.add("direct_control_not_denied_by_target")
     stale_effect = bool(artifact_bound and _successful_marker(stale, locator=profile.effect_locator, marker=owned_marker))
-    stale_denied = bool(artifact_bound and _assertion(stale, profile.stale_denial) and _value(stale, profile.effect_locator) != owned_marker)
+    stale_denied = bool(
+        artifact_bound and profile.stale_denial is not None
+        and _assertion(stale, profile.stale_denial)
+        and _value(stale, profile.effect_locator) != owned_marker
+    )
     if not stale_effect and not stale_denied:
         reasons.add("stale_read_inconclusive")
     cleaned = bool(resource_bound and _assertion(cleanup, profile.cleanup_ack))
@@ -443,7 +458,9 @@ def evaluate_derived_artifact_revocation(
     )
     verdict = (
         "vulnerable_stale_artifact_effect" if controls and stale_effect else
-        "secure_revocation_honored" if controls and stale_denied else
+        "secure_revocation_honored" if (
+            controls and profile.exemplar_kind == "secure_exemplar" and stale_denied
+        ) else
         "inconclusive"
     )
     return DerivedArtifactEvaluation(
