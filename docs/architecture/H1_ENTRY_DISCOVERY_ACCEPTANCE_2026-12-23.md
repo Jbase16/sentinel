@@ -64,7 +64,17 @@ not follow the out-of-origin redirect or create an account. The review result
 establishes the handoff contract, not that the page can render or signup can
 finish.
 
-A subsequent public-page native inspection used the existing controlled
+After the implementation checkpoint, the operator also walked the actual
+native **Author H1 Recipe** controls in the background: review the documented
+`/account` entry, **Observe signup links**, then **Review signup link** for the
+retained `/signup` URL. The UI displayed `2 request(s) · html_entry_observed`,
+the reviewed staging origin, and the current H1 marker. It populated the
+recipe-authoring context but kept **Save local recipe** disabled because no
+actual form selectors were available. No placeholder recipe was saved. This
+adds two entry GETs, bringing the bounded entry-observer total to seven,
+separate from the native public-page inspection below.
+
+A separate public-page native inspection used the existing controlled
 observation workflow, a separate signed zero-account envelope, fresh H1
 admission, and the native browser's exact-origin lockdown. The app stayed
 behind the operator's windows. It reached `/signup`, but returned zero controls
@@ -76,11 +86,14 @@ those hosts as active test targets or prove that allowing them will complete
 signup. The inspection added no origin exception, filled no field, and
 submitted no form. Its inspection window was closed.
 
-The next concrete integration boundary is a reviewed resource-loading policy
-for the real native form. It must distinguish approved page resources from
-navigation, replay, and proof targets, and use real production callers. The
-existing account-creation and independent identity-verification path remains
-required after the form renders.
+The next concrete integration boundary is the
+[native resource manifest work order](H1_NATIVE_RESOURCE_MANIFEST_WORK_ORDER_2026-12-23.md).
+It distinguishes approved page resources from navigation, replay, and proof
+targets, and covers the actual signup, login, and capture callers. The existing
+account-creation and independent identity-verification path remains required
+after the form renders. The isolated inspection/authoring app and backend were
+stopped at 00:13:07 UTC; both processes were independently confirmed absent.
+There were no account actions, and foreground state remained preserved.
 
 ## Validation and evidence
 
@@ -92,8 +105,9 @@ required after the form renders.
   **2 passed, 40 deselected**. The complete final source is covered by the full
   suite above.
 - Native build-for-testing passed; **four focused XCTest cases passed**, zero
-  failures and skips. These intercepted client requests; they are not an
-  interactive walkthrough of the new authoring sheet or a live signup.
+  failures and skips. These intercepted client requests. The separate live
+  native-control observation above proves the entry/link review portion of
+  the authoring sheet; neither check is a completed live signup.
 - `scripts/local-security-check.sh` passed: 524 Python files compile, no new
   prohibited constructs or suspected hardcoded secrets, and no new Bandit or
   Ruff findings. The recorded baseline retains 24 Bandit and 262 Ruff findings.
