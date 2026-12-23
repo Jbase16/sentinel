@@ -363,6 +363,24 @@ class H1ActiveSnapshot:
     def automatic_submission_eligible(self) -> bool:
         return False
 
+    def allows_native_resource(self, url: str) -> bool:
+        """Review a resource against the complete structured HTTP scope.
+
+        This deliberately is not the execution predicate returned by ``admit``.
+        Static-resource callers must additionally bind exact URLs, types and
+        page context in an approved manifest. Existing active navigation stays
+        confined to ``target_origin``.
+        """
+
+        origin = canonical_origin(url)
+        return bool(
+            origin is not None and origin.scheme == "https"
+            and _url_admitted(
+                url, origin=origin.as_url(), path_scope=self._path_scope,
+                registry=self._registry, snapshot=self.scope,
+            )
+        )
+
     def admit(
         self,
         authorization: AuthorizationEnvelope,

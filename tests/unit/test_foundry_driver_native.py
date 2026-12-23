@@ -448,3 +448,23 @@ def test_reviewed_v3_signup_profile_is_bound_to_one_https_page(monkeypatch):
             [origin], lockdown_mode=True, challenge_page_url=page,
         ))
     assert len(sent) == 1
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("launch reply lost"), asyncio.CancelledError()])
+def test_failed_native_launch_closes_only_its_exact_session(monkeypatch, failure):
+    from core.foundry.driver_native import GhostNativeDriver
+    from core.server.routers import driver as driver_router
+
+    calls = []
+
+    async def send(payload, *, timeout):
+        calls.append(payload)
+        if payload["command"] == "launch":
+            raise failure
+        return "ok"
+
+    monkeypatch.setattr(driver_router.node_manager, "send_command", send)
+    with pytest.raises(type(failure)):
+        asyncio.run(GhostNativeDriver.launch())
+    assert [call["command"] for call in calls] == ["launch", "close"]
+    assert calls[1]["session_id"] == calls[0]["session_id"]

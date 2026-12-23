@@ -1,4 +1,162 @@
+import CryptoKit
 import Foundation
+
+/// Exact static subresources reviewed by the backend. This value never enters
+/// the navigation, replay, or action-origin predicates.
+struct GhostNativeResourceManifest {
+    let value: [String: Any]
+    let digest: String
+    let targetOrigin: String
+    let sourceURL: String
+    let resources: [[String: String]]
+
+    init(_ value: [String: Any], digest: String, origins: [String]) throws {
+        let keys: Set<String> = [
+            "schema_version", "target_origin", "h1_review_marker", "source_url",
+            "document_sha256", "h1_program_handle", "resources",
+        ]
+        guard Set(value.keys) == keys,
+              let version = value["schema_version"] as? NSNumber,
+              CFGetTypeID(version) != CFBooleanGetTypeID(),
+              String(cString: version.objCType) != "d",
+              String(cString: version.objCType) != "f", version.intValue == 1,
+              let target = value["target_origin"] as? String,
+              origins == [target],
+              let source = value["source_url"] as? String,
+              let handle = value["h1_program_handle"] as? String,
+              (1...128).contains(handle.count),
+              handle.range(of: "^[a-z0-9][a-z0-9_-]*\\z", options: .regularExpression) != nil,
+              let marker = value["h1_review_marker"] as? String,
+              marker.range(of: "^h1_active_review_sha256:[0-9a-f]{64}\\z", options: .regularExpression) != nil,
+              let document = value["document_sha256"] as? String,
+              document.range(of: "^[0-9a-f]{64}\\z", options: .regularExpression) != nil,
+              let resources = value["resources"] as? [[String: String]],
+              (1...32).contains(resources.count),
+              let sourceOrigin = Self.canonicalURLOrigin(source),
+              sourceOrigin == target else { throw Self.invalid() }
+        var seen = Set<String>()
+        for resource in resources {
+            guard Set(resource.keys) == ["url", "resource_type", "top_page_url"],
+                  let url = resource["url"],
+                  let origin = Self.canonicalURLOrigin(url), origin != target,
+                  let type = resource["resource_type"],
+                  ["script", "style-sheet", "image", "font"].contains(type),
+                  resource["top_page_url"] == source,
+                  seen.insert(url + "\n" + type + "\n" + source).inserted else {
+                throw Self.invalid()
+            }
+        }
+        let encoded = try JSONSerialization.data(
+            withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes]
+        )
+        guard encoded.count <= 160 * 1024,
+              digest == "h1_native_resource_sha256:" + SHA256.hash(data: encoded)
+                .map({ String(format: "%02x", $0) }).joined() else {
+            throw Self.invalid()
+        }
+        self.value = value
+        self.digest = digest
+        self.targetOrigin = target
+        self.sourceURL = source
+        self.resources = resources
+    }
+
+    static func canonicalURLOrigin(_ raw: String) -> String? {
+        guard (1...2048).contains(raw.utf8.count),
+              raw.range(of: "^[A-Za-z0-9:/?@!$&'()*+,=._~\\[\\]-]+\\z", options: .regularExpression) != nil,
+              !raw.hasSuffix("?"),
+              let components = URLComponents(string: raw),
+              components.scheme == "https", let host = components.host,
+              host == host.lowercased(), !host.hasSuffix("."),
+              !host.contains("*"), !host.contains(".."),
+              components.user == nil, components.password == nil,
+              components.fragment == nil, components.port != 443,
+              components.port == nil || (1...65535).contains(components.port!),
+              components.path.hasPrefix("/"), !components.path.contains("//"),
+              !components.path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }),
+              components.url?.absoluteString == raw else { return nil }
+        let port = components.port.map { ":\($0)" } ?? ""
+        return "https://\(host)\(port)"
+    }
+
+    private static func invalid() -> NSError {
+        NSError(domain: "SND", code: 400, userInfo: [
+            NSLocalizedDescriptionKey: "Invalid native resource manifest binding"
+        ])
+    }
+}
+
+enum GhostNativeResourceObservation {
+    static let javascript = """
+    (() => {
+        const html = document.documentElement?.outerHTML || '';
+        if (new TextEncoder().encode(html).byteLength > 2097152) {
+            return {error: 'document_too_large'};
+        }
+        const resources = [];
+        const seen = new Set();
+        for (const element of document.querySelectorAll('script[src],link[href],img[src]')) {
+            let type;
+            if (element.tagName === 'SCRIPT') type = 'script';
+            else if (element.tagName === 'IMG') type = 'image';
+            else if (element.relList.contains('stylesheet')) type = 'style-sheet';
+            else if (element.relList.contains('preload') && element.as === 'font') type = 'font';
+            else continue;
+            const value = element.getAttribute(element.tagName === 'LINK' ? 'href' : 'src');
+            try {
+                const resource = new URL(value, document.baseURI);
+                if (resource.protocol !== 'https:' || resource.origin === location.origin ||
+                    resource.username || resource.password || resource.hash ||
+                    resource.href.length > 2048) continue;
+                const key = type + '\\n' + resource.href;
+                if (seen.has(key)) continue;
+                seen.add(key);
+                resources.push({url: resource.href, resource_type: type, top_page_url: document.URL});
+                if (resources.length === 32) break;
+            } catch (_) {}
+        }
+        return {source_url: document.URL, document: html, resources};
+    })();
+    """
+
+    static func snapshot(
+        _ raw: Any?, expectedPageURL: String, origins: [String]
+    ) throws -> [String: Any] {
+        guard let expectedOrigin = GhostNativeResourceManifest.canonicalURLOrigin(expectedPageURL),
+              origins == [expectedOrigin],
+              let value = raw as? [String: Any],
+              Set(value.keys) == ["source_url", "document", "resources"],
+              value["source_url"] as? String == expectedPageURL,
+              let html = value["document"] as? String,
+              html.utf8.count <= 2 * 1024 * 1024,
+              let declared = value["resources"] as? [[String: String]],
+              declared.count <= 32 else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "Native resource observation changed or exceeded its limit"
+            ])
+        }
+        var resources: [[String: String]] = []
+        var seen = Set<String>()
+        for item in declared {
+            guard Set(item.keys) == ["url", "resource_type", "top_page_url"],
+                  let url = item["url"],
+                  let origin = GhostNativeResourceManifest.canonicalURLOrigin(url),
+                  origin != expectedOrigin,
+                  let type = item["resource_type"],
+                  ["script", "style-sheet", "image", "font"].contains(type),
+                  item["top_page_url"] == expectedPageURL,
+                  seen.insert(type + "\n" + url).inserted else { continue }
+            resources.append(item)
+        }
+        let data = Data(html.utf8)
+        return [
+            "source_url": expectedPageURL,
+            "document_sha256": SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(),
+            "document_bytes": data.count,
+            "resource_candidates": resources,
+        ]
+    }
+}
 
 struct GhostCaptureOrigin: Equatable {
     let scheme: String
@@ -194,9 +352,14 @@ enum GhostContentRulePolicy {
     static func encodedRules(
         for origins: [String], allowWebSockets: Bool = true,
         challengeResourceProfile: String? = nil,
-        challengePageURL: String? = nil
+        challengePageURL: String? = nil,
+        nativeResourceManifest: GhostNativeResourceManifest? = nil
     ) throws -> String {
         guard !origins.isEmpty else { throw invalidOrigin() }
+        guard nativeResourceManifest == nil
+            || origins == [nativeResourceManifest!.targetOrigin] else {
+            throw invalidOrigin()
+        }
         let v3TopPattern: String?
         if challengeResourceProfile == recaptchaV3SignupProfile {
             v3TopPattern = try recaptchaV3TopPattern(
@@ -292,6 +455,20 @@ enum GhostContentRulePolicy {
                         "url-filter": filter,
                         "resource-type": [type],
                         "if-top-url": [topPattern],
+                    ],
+                    "action": ["type": "ignore-previous-rules"],
+                ])
+            }
+        }
+        if let manifest = nativeResourceManifest {
+            for resource in manifest.resources {
+                rules.append([
+                    "trigger": [
+                        "url-filter": "^" + NSRegularExpression.escapedPattern(for: resource["url"]!) + "$",
+                        "url-filter-is-case-sensitive": true,
+                        "resource-type": [resource["resource_type"]!],
+                        "if-top-url": ["^" + NSRegularExpression.escapedPattern(for: resource["top_page_url"]!) + "$"],
+                        "top-url-filter-is-case-sensitive": true,
                     ],
                     "action": ["type": "ignore-previous-rules"],
                 ])

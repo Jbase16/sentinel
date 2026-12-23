@@ -529,6 +529,7 @@ class SignupOrchestrator:
         pending_receipt_written = False
         h1_attempt = None
         h1_submitted = False
+        resource_manifest = None
         try:
             from core.foundry.authorization import get_envelope
 
@@ -565,6 +566,21 @@ class SignupOrchestrator:
                 ):
                     raise RuntimeError("H1 active review changed before replay")
                 current.admit(persisted_envelope)
+                from core.bounty.h1_native_resources import (
+                    authorize_native_resource_manifest,
+                )
+                from core.foundry.h1_staged_signup import h1_signup_resource_manifest
+
+                resource_manifest = h1_signup_resource_manifest(
+                    recipe, current.required_basis_marker,
+                    envelope=persisted_envelope,
+                )
+                if resource_manifest is not None:
+                    if native_egress_origin != recipe.origin:
+                        raise RuntimeError("H1 resource manifest requires native lockdown")
+                    resource_manifest = authorize_native_resource_manifest(
+                        resource_manifest, current, persisted_envelope,
+                    )
                 if required_per_request_header(
                     current.program.policy, target_url=recipe.steps[0].url,
                 ) is not None:
@@ -614,6 +630,11 @@ class SignupOrchestrator:
                         kwargs["challenge_resource_profile"] = challenge_resource_profile
                     if challenge_resource_profile == RECAPTCHA_V3_SIGNUP_PROFILE:
                         kwargs["challenge_page_url"] = recipe.steps[0].url
+                    if resource_manifest is not None:
+                        kwargs["native_resource_manifest"] = resource_manifest
+                        kwargs["native_resource_manifest_digest"] = recipe.provenance[
+                            "native_resource_manifest_digest"
+                        ]
                     await restrict_to_origins(allowed_origins, **kwargs)
                 else:
                     await restrict_to_origins(allowed_origins)
@@ -677,6 +698,10 @@ class SignupOrchestrator:
                 ):
                     raise RuntimeError("H1 active review changed before submit")
                 admission = current.admit(persisted_envelope)
+                if resource_manifest is not None:
+                    authorize_native_resource_manifest(
+                        resource_manifest, current, persisted_envelope,
+                    )
                 if any(
                     not isinstance(step.url, str) or not admission.allows(step.url)
                     for step in recipe.steps if step.kind is StepKind.NAVIGATE

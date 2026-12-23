@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 import WebKit
 
@@ -133,21 +134,140 @@ private func runProbe(originA: String, originB: String) async throws {
     if let failure { throw failure }
 }
 
+@MainActor
+private final class ManifestProbeDelegate: NSObject, WKNavigationDelegate {
+    let origin: GhostCaptureOrigin
+    init(origin: GhostCaptureOrigin) { self.origin = origin }
+
+    func webView(
+        _ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        // Only this loopback fixture trusts its generated local certificate.
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           ["127.0.0.1", "localhost"].contains(challenge.protectionSpace.host),
+           let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+        preferences: WKWebpagePreferences,
+        decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
+    ) {
+        preferences.isLockdownModeEnabled = true
+        guard let url = navigationAction.request.url,
+              GhostCaptureOrigin(url: url) == origin else {
+            decisionHandler(.cancel, preferences)
+            return
+        }
+        decisionHandler(.allow, preferences)
+    }
+}
+
+@MainActor
+private func runManifestProbe(originA: String, originB: String) async throws {
+    let source = originA + "/manifest/page"
+    let manifestValue: [String: Any] = [
+        "schema_version": 1, "target_origin": originA,
+        "h1_program_handle": "owned_local_fixture",
+        "h1_review_marker": "h1_active_review_sha256:" + String(repeating: "a", count: 64),
+        "source_url": source, "document_sha256": String(repeating: "b", count: 64),
+        "resources": ["/approved.js?version=1", "/redirect.js"].map { path in
+            ["url": originB + path, "resource_type": "script", "top_page_url": source]
+        },
+    ]
+    let canonical = try JSONSerialization.data(
+        withJSONObject: manifestValue, options: [.sortedKeys, .withoutEscapingSlashes]
+    )
+    let digest = "h1_native_resource_sha256:" + SHA256.hash(data: canonical)
+        .map { String(format: "%02x", $0) }.joined()
+    let manifest = try GhostNativeResourceManifest(manifestValue, digest: digest, origins: [originA])
+    let controller = WKUserContentController()
+    let configuration = WKWebViewConfiguration()
+    configuration.websiteDataStore = .nonPersistent()
+    configuration.userContentController = controller
+    let webView = WKWebView(frame: .zero, configuration: configuration)
+    let delegate = ManifestProbeDelegate(origin: try GhostContentRulePolicy.exactOrigin(of: source))
+    webView.navigationDelegate = delegate
+    var compiled: [WKContentRuleList] = []
+    var failure: Error?
+    do {
+        let initial = try await compileRules(GhostContentRulePolicy.encodedRules(
+            for: [originA], nativeResourceManifest: manifest
+        ))
+        compiled.append(initial)
+        controller.add(initial)
+        for phase in ["initial", "capture", "restart"] {
+            if phase == "capture" {
+                let capture = try await compileRules(GhostContentRulePolicy.encodedRules(
+                    for: [originA], allowWebSockets: false, nativeResourceManifest: manifest
+                ))
+                compiled.append(capture)
+                controller.add(capture)
+            }
+            _ = try? await webView.evaluateJavaScript("window.probeComplete = false;")
+            try await loadAndWait(webView, url: URL(string: source)!)
+            guard try await webView.evaluateJavaScript("window.approvedResourceLoaded === true") as? Bool == true else {
+                throw NSError(domain: "LocalResourceProbe", code: 10,
+                              userInfo: [NSLocalizedDescriptionKey: "Approved resource failed during \(phase)"])
+            }
+            let observation = try GhostNativeResourceObservation.snapshot(
+                await webView.evaluateJavaScript(GhostNativeResourceObservation.javascript),
+                expectedPageURL: source, origins: [originA]
+            )
+            guard Set(observation.keys) == ["source_url", "document_sha256", "document_bytes", "resource_candidates"],
+                  let candidates = observation["resource_candidates"] as? [[String: String]],
+                  candidates.contains(where: { $0["url"] == originB + "/approved.js?version=1" && $0["resource_type"] == "script" }),
+                  candidates.allSatisfy({ $0["resource_type"] != "child-document" && $0["top_page_url"] == source }) else {
+                throw NSError(domain: "LocalResourceProbe", code: 13)
+            }
+            print("NATIVE_DECLARATIONS \(phase) \(candidates.count) candidates; content-free hash")
+            print("MANIFEST_PHASE \(phase) loaded exact script")
+        }
+        try await loadAndWait(webView, url: URL(string: originA + "/manifest/other")!)
+        guard try await webView.evaluateJavaScript("window.approvedResourceLoaded !== true") as? Bool == true else {
+            throw NSError(domain: "LocalResourceProbe", code: 11)
+        }
+        webView.load(URLRequest(url: URL(string: originB + "/approved.js?version=1")!))
+        try await Task.sleep(for: .milliseconds(300))
+        guard webView.url?.absoluteString == originA + "/manifest/other" else {
+            throw NSError(domain: "LocalResourceProbe", code: 12)
+        }
+        print("MANIFEST_WRONG_CONTEXT_AND_NAVIGATION refused")
+    } catch { failure = error }
+    for list in compiled {
+        do { try await removeRules(list) }
+        catch { if failure == nil { failure = error } }
+    }
+    if let failure { throw failure }
+}
+
 @main
 struct GhostContentRuleLocalProbe {
     @MainActor
     static func main() {
-        guard CommandLine.arguments.count == 3 else {
+        guard CommandLine.arguments.count == 3 || (
+            CommandLine.arguments.count == 4 && CommandLine.arguments[1] == "--manifest"
+        ) else {
             print("usage: local_probe originA originB")
             Darwin.exit(64)
         }
         let app = NSApplication.shared
         Task { @MainActor in
             do {
-                try await runProbe(
-                    originA: CommandLine.arguments[1],
-                    originB: CommandLine.arguments[2]
-                )
+                if CommandLine.arguments.count == 4 {
+                    try await runManifestProbe(
+                        originA: CommandLine.arguments[2], originB: CommandLine.arguments[3]
+                    )
+                } else {
+                    try await runProbe(
+                        originA: CommandLine.arguments[1], originB: CommandLine.arguments[2]
+                    )
+                }
                 app.terminate(nil)
             } catch {
                 print("PROBE_ERROR \(error)")

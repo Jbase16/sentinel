@@ -467,6 +467,7 @@ private struct H1SignupRecipeEditorSheet: View {
     @State private var stepsJSON = ""
     @State private var review: FoundryH1SignupEntryReview?
     @State private var discoveryExpanded = false
+    @State private var resourceReview: FoundryH1ResourceReview?
     @State private var discoveryEntryURL: String
     @State private var discoveryReview: FoundryH1SignupEntryReview?
     @State private var discoveryObservation: FoundryH1SignupEntryObservation?
@@ -571,6 +572,13 @@ private struct H1SignupRecipeEditorSheet: View {
                         }
                     }
 
+                    if let review, reviewedInputsMatch {
+                        H1PageResourceReviewSection(
+                            programHandle: review.targetHandle, pageURL: review.targetURL,
+                            entryReview: review, resourceReview: $resourceReview
+                        ).id(review.reviewRef)
+                    }
+
                     HStack {
                         TextField("Service workflow, e.g. program_signup", text: $serviceHandle)
                         TextField("Recipe name", text: $recipeName)
@@ -619,7 +627,7 @@ private struct H1SignupRecipeEditorSheet: View {
                     Button("Observe signup links") { Task { await observeDiscovery() } }
                         .disabled(working)
                     if let observation = discoveryObservation {
-                        Text("\(observation.targetRequestsSent) request(s) · \(observation.observationStatus)")
+                        Text("\(observation.targetRequestsSent ?? 0) request(s) · \(observation.observationStatus)")
                         if observation.eligibleSignupURLs.isEmpty {
                             Text("No exact signup link was retained. This observation does not authorize an invented signup URL.")
                                 .foregroundColor(.orange)
@@ -699,6 +707,7 @@ private struct H1SignupRecipeEditorSheet: View {
         working = true
         message = nil
         review = nil
+        resourceReview = nil
         do {
             let result = try await client.reviewH1SignupEntry(
                 programHandle: handle, targetURL: url, sourceObservationRef: sourceObservationRef
@@ -754,7 +763,7 @@ private struct H1SignupRecipeEditorSheet: View {
                 serviceHandle: serviceHandle,
                 name: recipeName.trimmingCharacters(in: .whitespacesAndNewlines),
                 review: review,
-                steps: steps
+                steps: steps, resourceReview: resourceReview
             )
             await onSaved(created)
             dismiss()
@@ -909,6 +918,9 @@ private struct H1SignupEnvelopeSheet: View {
         do {
             var signedOrigins = [reviewed.targetOrigin]
             var signedMarkers = [reviewed.reviewMarker]
+            if let resourceDigest = reviewed.nativeResourceManifestDigest {
+                signedMarkers.append(resourceDigest)
+            }
             if reviewed.serviceHandle == "krisp_staging_signup" {
                 guard reviewed.targetOrigin == "https://stage.app.krisp.ai",
                       reviewed.apiOrigin == "https://stage.api.krisp.ai",
@@ -2116,6 +2128,7 @@ private struct H1ProvisionedLoginSheet: View {
     @State private var conductNote = ""
     @State private var attested = false
     @State private var review: H1ProvisionedLoginReview?
+    @State private var resourceReview: FoundryH1ResourceReview?
     @State private var envelope: FoundryAuthorizationEnvelope?
     @State private var loginSession: H1ProvisionedLoginSession?
     @State private var isBusy = false
@@ -2158,6 +2171,14 @@ private struct H1ProvisionedLoginSheet: View {
                     .disabled(review != nil)
                 TextField("JSON email pointer", text: $emailPointer)
                     .disabled(review != nil)
+
+                if review == nil {
+                    H1PageResourceReviewSection(
+                        programHandle: programHandle.trimmingCharacters(in: .whitespacesAndNewlines),
+                        pageURL: loginURL.trimmingCharacters(in: .whitespacesAndNewlines),
+                        entryReview: nil, resourceReview: $resourceReview
+                    )
+                }
 
                 if let review {
                     GroupBox("Current program review") {
@@ -2244,7 +2265,8 @@ private struct H1ProvisionedLoginSheet: View {
                     personaId: personaId,
                     loginURL: loginURL.trimmingCharacters(in: .whitespacesAndNewlines),
                     identityURL: identityURL.trimmingCharacters(in: .whitespacesAndNewlines),
-                    emailPointer: emailPointer.trimmingCharacters(in: .whitespacesAndNewlines)
+                    emailPointer: emailPointer.trimmingCharacters(in: .whitespacesAndNewlines),
+                    resourceReview: resourceReview
                 )
                 await MainActor.run { review = value; isBusy = false }
             } catch {
@@ -2262,7 +2284,7 @@ private struct H1ProvisionedLoginSheet: View {
                     researcherIdentity: review.researcherIdentity,
                     targetHandle: review.targetHandle,
                     authorizedOrigins: [review.targetOrigin],
-                    authorizationBasis: "\(conductNote) \(review.reviewMarker) \(review.reviewRef)",
+                    authorizationBasis: "\(conductNote) \(review.reviewMarker) \(review.reviewRef) \(review.nativeResourceManifestDigest ?? "")",
                     allowedWorkflows: [review.workflow],
                     provisionedPersonaIdsByOrigin: [review.targetOrigin: [review.personaId]],
                     disclosureAttestation: true,
@@ -2288,7 +2310,8 @@ private struct H1ProvisionedLoginSheet: View {
                     review: review, envelopeId: envelope.envelopeId,
                     loginURL: loginURL.trimmingCharacters(in: .whitespacesAndNewlines),
                     identityURL: identityURL.trimmingCharacters(in: .whitespacesAndNewlines),
-                    emailPointer: emailPointer.trimmingCharacters(in: .whitespacesAndNewlines)
+                    emailPointer: emailPointer.trimmingCharacters(in: .whitespacesAndNewlines),
+                    resourceReview: resourceReview
                 )
                 await MainActor.run { loginSession = started; isBusy = false }
             } catch {
@@ -2325,5 +2348,135 @@ private struct H1ProvisionedLoginSheet: View {
                 await MainActor.run { errorText = error.localizedDescription; isBusy = false }
             }
         }
+    }
+}
+
+
+private struct H1PageResourceReviewSection: View {
+    let programHandle: String
+    let pageURL: String
+    let entryReview: FoundryH1SignupEntryReview?
+    @Binding var resourceReview: FoundryH1ResourceReview?
+    @State private var expanded = false
+    @State private var observation: FoundryH1SignupEntryObservation?
+    @State private var selected: Set<String> = []
+    @State private var observedReview: FoundryH1SignupEntryReview?
+    @State private var working = false
+    @State private var message: String?
+
+    var body: some View {
+        DisclosureGroup("Review page resources", isExpanded: $expanded) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("If the page needs scripts, styles, images, or fonts from another host, observe its declarations and select resources covered by the current program scope. This creates no account.")
+                Button("Observe this page's resources") { Task { await observe() } }
+                    .disabled(working || programHandle.isEmpty || pageURL.isEmpty)
+                if let observation {
+                    if let requests = observation.targetRequestsSent {
+                        Text("\(requests) request(s) · \(observation.observationStatus)")
+                    } else if let navigations = observation.navigationCount {
+                        Text("\(navigations) native page navigation(s); subresource count not measured.")
+                    } else {
+                        Text("Native page observed; request count not measured.")
+                    }
+                    ForEach(observation.resourceCandidates ?? []) { resource in
+                        Toggle(isOn: Binding(
+                            get: { selected.contains(resource.id) },
+                            set: { value in
+                                if value { selected.insert(resource.id) } else { selected.remove(resource.id) }
+                                resourceReview = nil
+                            }
+                        )) {
+                            Text("\(resource.resourceType): \(resource.url)\(resource.scopeEligible ? "" : " — outside reviewed resource scope")")
+                                .textSelection(.enabled)
+                        }.disabled(working || !resource.scopeEligible)
+                    }
+                    Button("Review selected page resources") { Task { await reviewSelection() } }
+                        .disabled(working || selected.isEmpty)
+                }
+                if let resourceReview {
+                    Text("Page resources reviewed and bound to this exact page.")
+                        .foregroundColor(.green)
+                    Text(resourceReview.nativeResourceManifestDigest).textSelection(.enabled)
+                }
+                if let message { Text(message).foregroundColor(.orange) }
+            }.padding(.top, 6)
+        }
+        .onChange(of: programHandle) { _ in reset() }
+        .onChange(of: pageURL) { _ in reset() }
+    }
+
+    private func reset() {
+        observation = nil
+        observedReview = nil
+        resourceReview = nil
+        selected = []
+        message = nil
+    }
+
+    @MainActor private func observe() async {
+        let handle = programHandle
+        let page = pageURL
+        reset()
+        working = true
+        defer { working = false }
+        do {
+            let client = FoundryAPIClient.shared
+            let reviewed = try await client.reviewH1SignupEntry(
+                programHandle: handle, targetURL: page, resourceDiscoveryOnly: true
+            )
+            if let entryReview {
+                guard entryReview.targetHandle == reviewed.targetHandle,
+                      entryReview.targetOrigin == reviewed.targetOrigin,
+                      entryReview.targetURL == reviewed.targetURL,
+                      entryReview.reviewMarker == reviewed.reviewMarker else {
+                    throw FoundryAPIError.decodingFailed("Program scope changed; review the signup page again")
+                }
+            }
+            guard reviewed.targetHandle == handle, reviewed.targetURL == page,
+                  reviewed.isResourceDiscoveryOnly,
+                  let workflow = reviewed.workflow else {
+                throw FoundryAPIError.decodingFailed("Page review changed")
+            }
+            let signed = try await client.createAuthorizationEnvelope(
+                researcherIdentity: reviewed.researcherIdentity,
+                targetHandle: handle, authorizedOrigins: [reviewed.targetOrigin],
+                authorizationBasis: "Reviewed page resource observation \(reviewed.reviewMarker) \(reviewed.reviewRef)",
+                allowedWorkflows: [workflow], disclosureAttestation: true,
+                maxAccountsPerService: 0, ttlDays: 1
+            )
+            let value = try await client.observeH1PageResources(review: reviewed, envelopeId: signed.envelopeId)
+            guard programHandle == handle, pageURL == page,
+                  value.reviewRef == reviewed.reviewRef, value.sourceURL == page else {
+                throw FoundryAPIError.decodingFailed("Observed page changed; review its exact destination first")
+            }
+            observedReview = reviewed
+            observation = value
+        } catch { message = error.localizedDescription }
+    }
+
+    @MainActor private func reviewSelection() async {
+        guard let observation, let observedReview,
+              let ref = observation.observationRef else { return }
+        let handle = programHandle
+        let page = pageURL
+        let selection = selected
+        working = true
+        resourceReview = nil
+        message = nil
+        defer { working = false }
+        do {
+            let value = try await FoundryAPIClient.shared.reviewH1PageResources(
+                programHandle: handle, observationRef: ref,
+                resources: (observation.resourceCandidates ?? []).filter { selection.contains($0.id) }
+            )
+            guard programHandle == handle, pageURL == page, selected == selection,
+                  !value.accountCreationAuthority, value.sourceObservationRef == ref,
+                  value.reviewMarker == observedReview.reviewMarker,
+                  value.targetOrigin == observedReview.targetOrigin,
+                  value.manifestValue["source_url"] as? String == page else {
+                throw FoundryAPIError.decodingFailed("Page resource review changed")
+            }
+            resourceReview = value
+        } catch { message = error.localizedDescription }
     }
 }

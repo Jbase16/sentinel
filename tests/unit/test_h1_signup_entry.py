@@ -592,6 +592,7 @@ def test_routes_are_mounted():
     paths = app.openapi()["paths"]
     assert "/v1/foundry/h1-signup-entry/review" in paths
     assert "/v1/foundry/h1-signup-entry/observe" in paths
+    assert "/v1/foundry/h1-signup-entry/resources/review" in paths
 
 
 async def _root_discovery(monkeypatch, *, policy="Test only the in-scope staging service.", html=None):
@@ -610,6 +611,179 @@ async def _root_discovery(monkeypatch, *, policy="Test only the in-scope staging
         ), _=True,
     )
     return review, envelope, observed, transport
+
+
+async def _resource_observation(monkeypatch, *, html=None, denied=()):
+    _h1(monkeypatch, scope_domain="*.example.test", scope_asset_type="Wildcard", out_of_scope=list(denied))
+    review = await entry.review_h1_signup_entry_endpoint(
+        entry.SignupEntryReviewRequest(h1_program_handle=HANDLE, target_url=URL), _=True,
+    )
+    envelope = _envelope(review, max_accounts=0)
+    transport = _Transport(_Response(html=html or (
+        b'<script src="https://static.example.test/app.js?v=1"></script>'
+        b'<script src="https://external.test/vendor.js"></script>'
+    )))
+    monkeypatch.setattr(entry, "create_sync_client", lambda **_kw: transport)
+    observed = await entry.observe_h1_signup_entry_endpoint(
+        entry.SignupEntryObserveRequest(
+            h1_program_handle=HANDLE, target_url=URL,
+            envelope_id=envelope.envelope_id, review_ref=review["review_ref"],
+        ), _=True,
+    )
+    return review, observed, transport
+
+
+def _resource_request(observed, resources=None):
+    return entry.SignupResourceReviewRequest(
+        h1_program_handle=HANDLE, source_observation_ref=observed["observation_ref"],
+        resources=resources or [{
+            key: value for key, value in observed["resource_candidates"][0].items()
+            if key != "scope_eligible"
+        }],
+    )
+
+
+@pytest.mark.asyncio
+async def test_resource_declarations_require_current_scope_review_without_target_reads(monkeypatch):
+    review, observed, transport = await _resource_observation(monkeypatch)
+    assert observed["source_url"] == URL
+    assert [item["scope_eligible"] for item in observed["resource_candidates"]] == [True, False]
+    result = await entry.review_h1_signup_resources_endpoint(_resource_request(observed), _=True)
+    manifest = result["native_resource_manifest"]
+    assert manifest["source_url"] == URL
+    assert manifest["h1_review_marker"] == review["review_marker"]
+    assert manifest["document_sha256"] == observed["document_sha256"]
+    assert result["native_resource_manifest_digest"].startswith("h1_native_resource_sha256:")
+    assert result["account_creation_authority"] is False
+    assert len(transport.calls) == 1
+    external = observed["resource_candidates"][1].copy()
+    external.pop("scope_eligible")
+    with pytest.raises(HTTPException, match="outside_scope"):
+        await entry.review_h1_signup_resources_endpoint(_resource_request(observed, [external]), _=True)
+    assert len(transport.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [
+    {"url": "https://static.example.test/guessed.js"},
+    {"url": "https://static.example.test/app.js?v=2"},
+    {"resource_type": "image"}, {"top_page_url": URL + "signup"},
+])
+async def test_resource_review_rejects_unobserved_url_type_or_page(monkeypatch, change):
+    _, observed, transport = await _resource_observation(monkeypatch)
+    request = _resource_request(observed)
+    request.resources[0] = entry.NativeResourceSelection(**(request.resources[0].model_dump() | change))
+    with pytest.raises(HTTPException, match="observation_unavailable"):
+        await entry.review_h1_signup_resources_endpoint(request, _=True)
+    assert len(transport.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_resource_review_rechecks_researcher_policy_and_expiry(monkeypatch):
+    _, observed, transport = await _resource_observation(monkeypatch)
+    request = _resource_request(observed)
+    monkeypatch.setattr(HackerOneClient, "credential_username", lambda _: "other")
+    with pytest.raises(HTTPException, match="observation_unavailable"):
+        await entry.review_h1_signup_resources_endpoint(request, _=True)
+    _h1(monkeypatch, policy=POLICY + " Updated", scope_domain="*.example.test", scope_asset_type="Wildcard")
+    with pytest.raises(HTTPException, match="observation_unavailable"):
+        await entry.review_h1_signup_resources_endpoint(request, _=True)
+    _h1(monkeypatch, scope_domain="*.example.test", scope_asset_type="Wildcard")
+    record = entry._OBSERVATIONS[observed["observation_ref"]]
+    monkeypatch.setattr(entry.time, "monotonic", lambda: record.observed_at + entry._OBSERVATION_TTL)
+    with pytest.raises(HTTPException, match="observation_unavailable"):
+        await entry.review_h1_signup_resources_endpoint(request, _=True)
+    assert len(transport.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_resource_parser_resolves_base_and_ignores_nonstatic_or_ambiguous_declarations(monkeypatch):
+    _, observed, _ = await _resource_observation(monkeypatch, html=(
+        b'<script src="module.js"></script><base href="https://static.example.test/assets/">'
+        b'<link rel="stylesheet" href="main.css"><link rel="preload" as="font" href="font.woff2">'
+        b'<img src="logo.png"><iframe src="frame.html"></iframe>'
+        b'<link rel="preload" as="fetch" href="raw.json">'
+        b'<script src="a.js" src="b.js"></script>'
+        b'<script src="https://entry.example.test/same.js"></script>'
+        b'<script src="https://static.example.test/bad%2f.js"></script>'
+    ))
+    assert [(item["url"], item["resource_type"]) for item in observed["resource_candidates"]] == [
+        ("https://static.example.test/assets/module.js", "script"),
+        ("https://static.example.test/assets/main.css", "style-sheet"),
+        ("https://static.example.test/assets/font.woff2", "font"),
+        ("https://static.example.test/assets/logo.png", "image"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_undocumented_login_resource_observation_never_grants_signup_authority(monkeypatch):
+    _h1(monkeypatch, policy="Owned accounts only", scope_domain="*.example.test", scope_asset_type="Wildcard")
+    body = {
+        "h1_program_handle": HANDLE, "target_url": URL + "login",
+        "resource_discovery_only": True,
+    }
+    review = await entry.review_h1_signup_entry_endpoint(entry.SignupEntryReviewRequest(**body), _=True)
+    assert review["review_mode"] == "scope_resource_discovery_only"
+    assert review["recipe_authoring_supported"] is False
+    assert review["native_signup_supported"] is False
+    envelope = _envelope(review, max_accounts=0)
+    transport = _Transport(_Response(html=(
+        b'<script src="https://static.example.test/login.js"></script>'
+        b'<a href="/signup">Sign up</a>'
+    )))
+    monkeypatch.setattr(entry, "create_sync_client", lambda **_kw: transport)
+    observed = await entry.observe_h1_signup_entry_endpoint(entry.SignupEntryObserveRequest(
+        **body, envelope_id=envelope.envelope_id, review_ref=review["review_ref"],
+    ), _=True)
+    assert observed["account_creation_authority"] is False
+    assert observed["eligible_signup_urls"] == []
+    assert entry._OBSERVATIONS[observed["observation_ref"]].eligible_signup_urls == ()
+    assert observed["source_url"] == URL + "login"
+    resource_review = await entry.review_h1_signup_resources_endpoint(_resource_request(observed), _=True)
+    assert resource_review["native_resource_manifest"]["source_url"] == URL + "login"
+    with pytest.raises(HTTPException, match="observed_candidate_unavailable"):
+        await entry.review_h1_signup_entry_endpoint(entry.SignupEntryReviewRequest(
+            h1_program_handle=HANDLE, target_url=URL + "signup",
+            source_observation_ref=observed["observation_ref"],
+        ), _=True)
+    assert len(transport.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra", [
+    {"discovery_only": True},
+    {"source_observation_ref": "h1_signup_entry_observation:" + "a" * 64},
+    {"target_url": "https://outside.test/login"},
+])
+async def test_resource_only_discovery_rejects_mixed_modes_and_outside_scope(monkeypatch, extra):
+    _h1(monkeypatch, policy="Owned accounts only")
+    with pytest.raises(HTTPException):
+        await entry.review_h1_signup_entry_endpoint(entry.SignupEntryReviewRequest(**({
+            "h1_program_handle": HANDLE, "target_url": URL + "login",
+            "resource_discovery_only": True,
+        } | extra)), _=True)
+
+
+@pytest.mark.asyncio
+async def test_resource_only_observation_requires_zero_account_envelope(monkeypatch):
+    _h1(monkeypatch, policy="Owned accounts only")
+    body = {"h1_program_handle": HANDLE, "target_url": URL + "login", "resource_discovery_only": True}
+    review = await entry.review_h1_signup_entry_endpoint(entry.SignupEntryReviewRequest(**body), _=True)
+    envelope = _envelope(review, max_accounts=1)
+    transport = _Transport(_Response(html=b"<body>Login</body>"))
+    monkeypatch.setattr(entry, "create_sync_client", lambda **_kw: transport)
+    with pytest.raises(HTTPException, match="envelope_invalid"):
+        await entry.observe_h1_signup_entry_endpoint(entry.SignupEntryObserveRequest(
+            **body, envelope_id=envelope.envelope_id, review_ref=review["review_ref"],
+        ), _=True)
+    assert transport.calls == []
+
+
+def test_resource_discovery_flag_is_strict_boolean():
+    with pytest.raises(ValueError):
+        entry.SignupEntryReviewRequest(
+            h1_program_handle=HANDLE, target_url=URL + "login", resource_discovery_only=1,
+        )
 
 
 @pytest.mark.asyncio

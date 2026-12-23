@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from typing import Any
 
 from core.base.scope import canonical_origin
 
@@ -69,6 +70,42 @@ def h1_signup_recipe_review_token(recipe: SignupRecipe) -> str:
     return f"signup_recipe_sha256:{hashlib.sha256(material.encode('utf-8')).hexdigest()}"
 
 
+def h1_signup_resource_manifest(
+    recipe: SignupRecipe, review_marker: str,
+    *, envelope: AuthorizationEnvelope | None = None,
+) -> dict[str, Any] | None:
+    """Validate the exact optional resource binding covered by recipe review."""
+
+    from core.bounty.h1_native_resources import (
+        native_resource_manifest_digest, validate_native_resource_manifest,
+    )
+
+    provenance = recipe.provenance
+    keys = {"native_resource_manifest", "native_resource_manifest_digest"}
+    if not keys.intersection(provenance):
+        return None
+    if not keys.issubset(provenance):
+        raise ValueError("h1_signup_resource_manifest_binding_incomplete")
+    manifest = validate_native_resource_manifest(
+        provenance["native_resource_manifest"], target_origin=recipe.origin,
+        review_marker=review_marker,
+    )
+    digest = native_resource_manifest_digest(manifest)
+    if (
+        provenance["native_resource_manifest_digest"] != digest
+        or not recipe.steps
+        or manifest["source_url"] != recipe.steps[0].url
+        or recipe.service_handle == KRISP_STAGE_SERVICE_HANDLE
+        or envelope is not None and (
+            digest not in envelope.authorization_basis.split()
+            or envelope.authorized_origins != [recipe.origin]
+            or manifest["h1_program_handle"] != envelope.target_handle
+        )
+    ):
+        raise ValueError("h1_signup_resource_manifest_binding_invalid")
+    return manifest
+
+
 def requires_h1_signup_review(
     recipe: SignupRecipe | None, envelope: AuthorizationEnvelope | None,
 ) -> bool:
@@ -83,13 +120,17 @@ def requires_h1_signup_review(
             token.startswith((
                 "h1_active_review_sha256:",
                 "h1_signup_acquisition_sha256:",
+                "h1_native_resource_sha256:",
             ))
             for token in envelope.authorization_basis.split()
         ):
             return True
     if recipe is None:
         return False
-    if "h1_review_marker" in recipe.provenance:
+    if any(key in recipe.provenance for key in (
+        "h1_review_marker", "native_resource_manifest",
+        "native_resource_manifest_digest",
+    )):
         return True
     if recipe.service_handle == "krisp_staging_signup":
         return True
@@ -140,6 +181,10 @@ def is_reviewed_h1_signup_recipe(
         or h1_signup_recipe_review_token(recipe)
         not in envelope.authorization_basis.split()
     ):
+        return False
+    try:
+        h1_signup_resource_manifest(recipe, review_marker, envelope=envelope)
+    except ValueError:
         return False
     challenge_profile = recipe.provenance.get("challenge_resource_profile")
     if challenge_profile is not None and (
@@ -209,6 +254,7 @@ __all__ = [
     "MENDER_STAGE_OWN_USER_URL",
     "h1_alias_matches_researcher",
     "h1_signup_recipe_review_token",
+    "h1_signup_resource_manifest",
     "is_reviewed_h1_signup_recipe",
     "requires_h1_signup_review",
 ]

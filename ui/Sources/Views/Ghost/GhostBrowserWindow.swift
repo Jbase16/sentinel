@@ -93,6 +93,7 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     private var authorizedNavigationOrigins: [String] = []
     private var challengeResourceProfile: String?
     private var challengePageURL: String?
+    private var nativeResourceManifest: GhostNativeResourceManifest?
     private var challengeResourceDiagnosticCount = 0
     private var krispRecaptchaProbeStarted = false
     private var krispRecaptchaSubframes: [[String: String]] = []
@@ -110,6 +111,14 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     private var ownedCreationWitnesses: [String: String] = [:]
     private var ownedCreationWitnessOrder: [String] = []
     public var eventSessionId = ""
+
+    public var nativeResourceManifestBinding: [String: Any] {
+        guard let manifest = nativeResourceManifest else { return [:] }
+        return [
+            "native_resource_manifest": manifest.value,
+            "native_resource_manifest_digest": manifest.digest,
+        ]
+    }
     
     public override init(contentRect: NSRect, styleMask style: NSWindow.StyleMask, backing backingStoreType: NSWindow.BackingStoreType, defer flag: Bool) {
         super.init(contentRect: contentRect, styleMask: style, backing: backingStoreType, defer: flag)
@@ -393,21 +402,30 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     public func restrictToOrigins(
         _ origins: [String], lockdownMode: Bool = false,
         challengeResourceProfile requestedProfile: String? = nil,
-        challengePageURL requestedPageURL: String? = nil
+        challengePageURL requestedPageURL: String? = nil,
+        nativeResourceManifest requestedManifest: [String: Any]? = nil,
+        nativeResourceManifestDigest requestedManifestDigest: String? = nil
     ) async throws {
-        guard requestedProfile == nil || lockdownMode else {
+        guard (requestedProfile == nil && requestedManifest == nil) || lockdownMode,
+              (requestedManifest == nil) == (requestedManifestDigest == nil) else {
             throw NSError(domain: "SND", code: 400, userInfo: [
                 NSLocalizedDescriptionKey: "Challenge resource profile requires lockdown"
             ])
         }
+        let manifest = try requestedManifest.map {
+            try GhostNativeResourceManifest(
+                $0, digest: requestedManifestDigest!, origins: origins
+            )
+        }
         let rules = try GhostContentRulePolicy.encodedRules(
             for: origins, challengeResourceProfile: requestedProfile,
-            challengePageURL: requestedPageURL
+            challengePageURL: requestedPageURL, nativeResourceManifest: manifest
         )
         if !authorizedNavigationOrigins.isEmpty {
             guard authorizedNavigationOrigins == origins,
                   challengeResourceProfile == requestedProfile,
-                  challengePageURL == requestedPageURL else {
+                  challengePageURL == requestedPageURL,
+                  nativeResourceManifest?.digest == manifest?.digest else {
                 throw NSError(
                     domain: "SND", code: 409,
                     userInfo: [NSLocalizedDescriptionKey:
@@ -429,6 +447,7 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
         authorizedNavigationOrigins = origins
         challengeResourceProfile = requestedProfile
         challengePageURL = requestedPageURL
+        nativeResourceManifest = manifest
     }
 
     private func installChallengeResourceDiagnostic() {
@@ -1090,8 +1109,19 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
         personaId: String? = nil,
         captureSessionId: String,
         targetURL: String,
-        allowWebSockets: Bool = true
+        allowWebSockets: Bool = true,
+        expectedNativeResourceManifestDigest: String? = nil,
+        expectedSessionId: String? = nil
     ) async throws {
+        guard expectedNativeResourceManifestDigest == nativeResourceManifest?.digest,
+              expectedSessionId == nil || expectedSessionId == eventSessionId,
+              nativeResourceManifest == nil || (
+                expectedSessionId != nil && !eventSessionId.isEmpty
+              ) else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "Capture native resource binding changed"
+            ])
+        }
         guard networkCaptureScriptCount < 128 else {
             throw NSError(
                 domain: "SND",
@@ -1126,9 +1156,19 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
                 )
             }
         } else {
-            let rules = try GhostContentRulePolicy.encodedRules(
-                for: origin, allowWebSockets: allowWebSockets
-            )
+            let rules: String
+            if let manifest = nativeResourceManifest {
+                rules = try GhostContentRulePolicy.encodedRules(
+                    for: [manifest.targetOrigin], allowWebSockets: allowWebSockets,
+                    challengeResourceProfile: challengeResourceProfile,
+                    challengePageURL: challengePageURL,
+                    nativeResourceManifest: manifest
+                )
+            } else {
+                rules = try GhostContentRulePolicy.encodedRules(
+                    for: origin, allowWebSockets: allowWebSockets
+                )
+            }
             try await installContentRules(rules)
             captureEgressOrigin = origin
             captureWebSocketsAllowed = allowWebSockets
@@ -1489,6 +1529,27 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
         return result
     }
 
+    public func h1PageResourceSnapshot(expectedPageURL: String) async throws -> [String: Any] {
+        guard scanLockdownRequired, authorizedNavigationOrigins.count == 1,
+              let initialURL = webView.url,
+              initialURL.absoluteString == expectedPageURL,
+              GhostNativeResourceManifest.canonicalURLOrigin(expectedPageURL)
+                == authorizedNavigationOrigins.first else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "Native resource observation requires the exact locked page"
+            ])
+        }
+        let raw = try await webView.evaluateJavaScript(GhostNativeResourceObservation.javascript)
+        guard webView.url == initialURL else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "Native resource observation page changed"
+            ])
+        }
+        return try GhostNativeResourceObservation.snapshot(
+            raw, expectedPageURL: expectedPageURL, origins: authorizedNavigationOrigins
+        )
+    }
+
     public func h1SignupReadinessSnapshot(
         expectedPageURL: String
     ) async throws -> [String: Any] {
@@ -1499,8 +1560,10 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
               CaptureOrigin(url: allowedURL) == expectedOrigin,
               initialURL.absoluteString == expectedPageURL,
               authorizedNavigationOrigins.count == 1,
-              challengeResourceProfile == GhostContentRulePolicy.recaptchaV3SignupProfile,
-              challengePageURL == expectedPageURL,
+              (
+                challengeResourceProfile == GhostContentRulePolicy.recaptchaV3SignupProfile
+                    && challengePageURL == expectedPageURL
+              ) || nativeResourceManifest?.sourceURL == expectedPageURL,
               scanLockdownRequired else {
             throw NSError(domain: "SND", code: 409, userInfo: [
                 NSLocalizedDescriptionKey: "H1 signup readiness page changed"

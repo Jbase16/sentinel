@@ -28,6 +28,10 @@ from core.bounty.h1_active_admission import (
 from core.bounty.h1_attribution import required_per_request_header
 from core.bounty.h1_client import HackerOneClient
 from core.bounty.h1_request_pacing import H1RequestPacer
+from core.bounty.h1_native_resources import (
+    authorize_native_resource_manifest, native_resource_manifest_digest,
+    review_native_resource_manifest,
+)
 from core.cortex.execution_policy import (
     CandidateAction, DENIED_STATUS, ExecutionPolicy, PolicyExecutor,
 )
@@ -61,6 +65,10 @@ class ProvisionedLoginReviewRequest(BaseModel):
     login_url: str = Field(min_length=8, max_length=4096)
     identity_url: str = Field(min_length=8, max_length=4096)
     email_pointer: str = Field(min_length=2, max_length=256)
+    native_resource_manifest: dict[str, Any] | None = None
+    native_resource_manifest_digest: str | None = Field(
+        default=None, pattern=r"^h1_native_resource_sha256:[0-9a-f]{64}$",
+    )
 
 
 class ProvisionedLoginStartRequest(ProvisionedLoginReviewRequest):
@@ -153,7 +161,8 @@ def _review_context(req: ProvisionedLoginReviewRequest) -> tuple[Any, ...]:
         or login.review_digest != identity.review_digest
     ):
         raise ValueError("h1_provisioned_login_review_changed")
-    review_ref = stable_hash("h1_provisioned_login_review", {
+    resource_manifest = _resource_manifest(req, login)
+    material = {
         "handle": req.h1_program_handle,
         "persona_id": persona.persona_id,
         "persona_email_hash": hashlib.sha256(
@@ -164,8 +173,27 @@ def _review_context(req: ProvisionedLoginReviewRequest) -> tuple[Any, ...]:
         "email_pointer": req.email_pointer,
         "review_digest": login.review_digest,
         "researcher_identity": username,
-    })
+    }
+    if resource_manifest is not None:
+        material["native_resource_manifest_digest"] = req.native_resource_manifest_digest
+    review_ref = stable_hash("h1_provisioned_login_review", material)
     return vault, persona, username, login, identity, review_ref
+
+
+def _resource_manifest(
+    req: ProvisionedLoginReviewRequest, snapshot: Any,
+) -> dict[str, Any] | None:
+    if req.native_resource_manifest is None and req.native_resource_manifest_digest is None:
+        return None
+    if req.native_resource_manifest is None or req.native_resource_manifest_digest is None:
+        raise ValueError("h1_provisioned_login_resource_binding_incomplete")
+    manifest = review_native_resource_manifest(req.native_resource_manifest, snapshot)
+    if (
+        native_resource_manifest_digest(manifest) != req.native_resource_manifest_digest
+        or manifest["source_url"] != req.login_url
+    ):
+        raise ValueError("h1_provisioned_login_resource_binding_invalid")
+    return manifest
 
 
 def _admission(
@@ -204,6 +232,8 @@ def _admission(
         or not identity_admission.allows(req.identity_url)
     ):
         raise ValueError("h1_provisioned_login_path_outside_scope")
+    if req.native_resource_manifest is not None:
+        authorize_native_resource_manifest(req.native_resource_manifest, login, envelope)
     return vault, persona, username, login, identity, review_ref, envelope, identity_admission
 
 
@@ -230,7 +260,7 @@ async def review_provisioned_login(
         _, persona, username, login, _, review_ref = _review_context(req)
     except (H1ActiveAdmissionError, ValueError, OSError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return {
+    response = {
         "review_ref": review_ref,
         "review_marker": login.required_basis_marker,
         "workflow": _WORKFLOW_PREFIX + review_ref,
@@ -240,6 +270,9 @@ async def review_provisioned_login(
         "persona_id": persona.persona_id,
         "credential_source": "operator_provisioned_unverified",
     }
+    if req.native_resource_manifest_digest is not None:
+        response["native_resource_manifest_digest"] = req.native_resource_manifest_digest
+    return response
 
 
 @router.post("/h1-provisioned-login/start")
@@ -276,7 +309,13 @@ async def start_provisioned_login(
         driver = None
         try:
             driver = await GhostNativeDriver.launch(headless=False)
-            await driver.restrict_to_origins([login.target_origin], lockdown_mode=True)
+            resource_kwargs: dict[str, Any] = {"lockdown_mode": True}
+            if req.native_resource_manifest is not None:
+                resource_kwargs.update({
+                    "native_resource_manifest": req.native_resource_manifest,
+                    "native_resource_manifest_digest": req.native_resource_manifest_digest,
+                })
+            await driver.restrict_to_origins([login.target_origin], **resource_kwargs)
             driver.set_h1_research_username(username)
             await driver.navigate(req.login_url)
             current_url = await driver.current_url()
@@ -353,6 +392,8 @@ async def verify_provisioned_login(
             binding = await persona_session_binding(session.pending_window_id)
             if (
                 binding.session_id != session.native_session_id
+                or getattr(binding, "native_resource_manifest_digest", None)
+                != session.review.native_resource_manifest_digest
                 or canonical_origin(binding.current_url) is None
                 or canonical_origin(binding.current_url).as_url() != login.target_origin
             ):

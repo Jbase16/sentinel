@@ -8,6 +8,7 @@ bypassing CDP detection mechanisms.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import uuid
@@ -51,8 +52,18 @@ class GhostNativeDriver:
                 "user_agent": user_agent
             }
         }
-        await node_manager.send_command(payload, timeout=5.0)
-        return cls(session_id=session_id)
+        driver = cls(session_id=session_id)
+        try:
+            await node_manager.send_command(payload, timeout=5.0)
+        except BaseException:
+            # A window can exist even when its launch reply was lost. The
+            # native close command checks this exact session before acting.
+            try:
+                await asyncio.shield(driver.close())
+            except BaseException:
+                logger.warning("[snd-driver] failed launch cleanup was interrupted")
+            raise
+        return driver
 
     @classmethod
     async def from_pending_window(
@@ -186,6 +197,19 @@ class GhostNativeDriver:
             raise RuntimeError("native H1 signup readiness result unavailable")
         return result
 
+    async def h1_page_resource_snapshot(
+        self, expected_page_url: str,
+    ) -> Dict[str, Any]:
+        """Read bounded resource declarations from this exact native page."""
+
+        result = await self._send(
+            "h1_page_resource_snapshot", {"page_url": expected_page_url},
+            timeout=10.0,
+        )
+        if not isinstance(result, dict):
+            raise RuntimeError("native H1 page resource snapshot unavailable")
+        return result
+
     async def start_krisp_signup_wire_diagnostic(self) -> None:
         result = await self._send("start_krisp_signup_wire_diagnostic", timeout=5.0)
         if result != {"hook_ready": True}:
@@ -207,11 +231,27 @@ class GhostNativeDriver:
         self, origins: list[str], *, lockdown_mode: bool = False,
         challenge_resource_profile: str | None = None,
         challenge_page_url: str | None = None,
+        native_resource_manifest: dict[str, Any] | None = None,
+        native_resource_manifest_digest: str | None = None,
     ) -> None:
         """Install WebKit resource rules before browser navigation."""
         if not origins:
             raise ValueError("at least one authorized origin is required")
         args = {"origins": origins, "lockdown_mode": lockdown_mode}
+        if native_resource_manifest is not None or native_resource_manifest_digest is not None:
+            from core.bounty.h1_native_resources import (
+                native_resource_manifest_digest as manifest_digest,
+                validate_native_resource_manifest,
+            )
+            if not lockdown_mode or len(origins) != 1:
+                raise ValueError("native resources require single-origin lockdown")
+            manifest = validate_native_resource_manifest(
+                native_resource_manifest, target_origin=origins[0],
+            )
+            if manifest_digest(manifest) != native_resource_manifest_digest:
+                raise ValueError("native resource manifest digest mismatch")
+            args["native_resource_manifest"] = manifest
+            args["native_resource_manifest_digest"] = native_resource_manifest_digest
         if challenge_resource_profile is not None:
             from core.foundry.h1_recaptcha_profile import (
                 RECAPTCHA_V3_SIGNUP_PROFILE,

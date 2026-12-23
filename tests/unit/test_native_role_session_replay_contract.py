@@ -408,7 +408,9 @@ def test_swift_registry_preserves_distinct_sessions_for_one_persona():
     registry = source.index(
         "private var personaSessionWindows: [String: [String: GhostBrowserWindow]]"
     )
-    retain = source.index("private func retainBrowser(")
+    # Module visibility permits the native XCTest to exercise this production
+    # transition; the registry/session checks below remain the contract.
+    retain = source.index("func retainBrowser(")
     register = source.index(
         "personaSessionWindows[personaId, default: [:]][sessionId] = window",
         retain,

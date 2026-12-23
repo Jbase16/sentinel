@@ -277,12 +277,22 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
                                 "challenge_page_url must be a string"]
                         )
                     }
+                    guard (args["native_resource_manifest"] == nil
+                        || args["native_resource_manifest"] is [String: Any]),
+                          (args["native_resource_manifest_digest"] == nil
+                        || args["native_resource_manifest_digest"] is String) else {
+                        throw NSError(domain: "SND", code: 400, userInfo: [
+                            NSLocalizedDescriptionKey: "Invalid native resource manifest arguments"
+                        ])
+                    }
                     try await getBrowser().restrictToOrigins(
                         origins,
                         lockdownMode: args["lockdown_mode"] as? Bool ?? false,
                         challengeResourceProfile:
                             args["challenge_resource_profile"] as? String,
-                        challengePageURL: args["challenge_page_url"] as? String
+                        challengePageURL: args["challenge_page_url"] as? String,
+                        nativeResourceManifest: args["native_resource_manifest"] as? [String: Any],
+                        nativeResourceManifestDigest: args["native_resource_manifest_digest"] as? String
                     )
                     result = "ok"
                 case "start_network_capture":
@@ -307,11 +317,21 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
                                 "allow_websockets must be a boolean"]
                         )
                     }
+                    guard (args["expected_native_resource_manifest_digest"] == nil
+                        || args["expected_native_resource_manifest_digest"] is String),
+                          (args["expected_session_id"] == nil
+                        || args["expected_session_id"] is String) else {
+                        throw NSError(domain: "SND", code: 400, userInfo: [
+                            NSLocalizedDescriptionKey: "Invalid capture resource binding arguments"
+                        ])
+                    }
                     result = try await startNetworkCapture(
                         personaId: args["persona"] as? String,
                         captureSessionId: captureSessionId,
                         targetURL: targetURL,
-                        allowWebSockets: args["allow_websockets"] as? Bool ?? true
+                        allowWebSockets: args["allow_websockets"] as? Bool ?? true,
+                        expectedNativeResourceManifestDigest: args["expected_native_resource_manifest_digest"] as? String,
+                        expectedSessionId: args["expected_session_id"] as? String
                     )
                 case "stop_network_capture":
                     result = try await stopNetworkCapture(personaId: args["persona"] as? String)
@@ -361,6 +381,16 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
                     result = try await browser.h1SignupPageDiagnostic(
                         expectedOrigin: expectedOrigin
                     )
+                case "h1_page_resource_snapshot":
+                    let browser = try getBrowser()
+                    guard let pageURL = args["page_url"] as? String,
+                          dict["session_id"] as? String == browser.eventSessionId,
+                          !browser.eventSessionId.isEmpty else {
+                        throw NSError(domain: "SND", code: 409, userInfo: [
+                            NSLocalizedDescriptionKey: "Native resource observation session changed"
+                        ])
+                    }
+                    result = try await browser.h1PageResourceSnapshot(expectedPageURL: pageURL)
                 case "h1_signup_readiness_snapshot":
                     let browser = try getBrowser()
                     guard let pageURL = args["page_url"] as? String,
@@ -510,7 +540,13 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
                         sessionId: sessionId
                     )
                 case "close":
-                    result = try await closeBrowser()
+                    guard dict["session_id"] == nil
+                        || (dict["session_id"] as? String)?.isEmpty == false else {
+                        throw NSError(domain: "SND", code: 400, userInfo: [
+                            NSLocalizedDescriptionKey: "close session_id must be a non-empty string"
+                        ])
+                    }
+                    result = try await closeBrowser(expectedSessionId: dict["session_id"] as? String)
                 case "get_cookies":
                     result = try await getCookies(personaId: personaId)
                 case "replay":
@@ -578,7 +614,7 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
     // MARK: - Browser Operations
     
     @MainActor
-    private func launchBrowser(args: [String: Any]) async throws -> String {
+    func launchBrowser(args: [String: Any]) async throws -> String {
         if currentBrowserWindowController != nil {
             try await closeBrowser()
         }
@@ -603,7 +639,7 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
     }
     
     @MainActor
-    private func getBrowser(personaId: String? = nil) throws -> GhostBrowserWindow {
+    func getBrowser(personaId: String? = nil) throws -> GhostBrowserWindow {
         if let personaId {
             guard let personaWindow = personaWindows[personaId] else {
                 throw NSError(
@@ -712,14 +748,18 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
         personaId: String? = nil,
         captureSessionId: String,
         targetURL: String,
-        allowWebSockets: Bool = true
+        allowWebSockets: Bool = true,
+        expectedNativeResourceManifestDigest: String? = nil,
+        expectedSessionId: String? = nil
     ) async throws -> String {
         let b = try getBrowser(personaId: personaId)
         try await b.startNetworkCapture(
             personaId: personaId,
             captureSessionId: captureSessionId,
             targetURL: targetURL,
-            allowWebSockets: allowWebSockets
+            allowWebSockets: allowWebSockets,
+            expectedNativeResourceManifestDigest: expectedNativeResourceManifestDigest,
+            expectedSessionId: expectedSessionId
         )
         return "ok"
     }
@@ -759,7 +799,7 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
     }
 
     @MainActor
-    private func personaSessionBinding(personaId: String) async throws -> [String: String] {
+    private func personaSessionBinding(personaId: String) async throws -> [String: Any] {
         let window = try getBrowser(personaId: personaId)
         let sessionId = window.eventSessionId
         guard !sessionId.isEmpty,
@@ -787,11 +827,13 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
                 ]
             )
         }
-        return [
+        var binding: [String: Any] = [
             "persona_id": personaId,
             "session_id": sessionId,
             "current_url": currentURL,
         ]
+        binding.merge(window.nativeResourceManifestBinding) { _, new in new }
+        return binding
     }
 
     @MainActor
@@ -854,8 +896,19 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
         }
     }
     
-    @MainActor private func closeBrowser() async throws -> String {
+    @MainActor func closeBrowser(expectedSessionId: String? = nil) async throws -> String {
+        if let expectedSessionId, expectedSessionId.isEmpty {
+            throw NSError(domain: "SND", code: 400, userInfo: [
+                NSLocalizedDescriptionKey: "close session_id must be a non-empty string"
+            ])
+        }
         if let wc = currentBrowserWindowController {
+            if let expectedSessionId,
+               (wc.window as? GhostBrowserWindow)?.eventSessionId != expectedSessionId {
+                throw NSError(domain: "SND", code: 409, userInfo: [
+                    NSLocalizedDescriptionKey: "Native close session binding changed"
+                ])
+            }
             wc.close()
             currentBrowserWindowController = nil
         }
@@ -863,7 +916,7 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
     }
 
     @MainActor
-    private func retainBrowser(
+    func retainBrowser(
         for personaId: String, pendingVerification: Bool = false
     ) throws -> String {
         let window = try getBrowser()
@@ -931,7 +984,7 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
     }
 
     @MainActor
-    private func rekeyPendingWindow(
+    func rekeyPendingWindow(
         pendingWindowId: String, personaId: String, sessionId: String
     ) throws -> [String: String] {
         guard Self.isLowerHexIdentifier(pendingWindowId),

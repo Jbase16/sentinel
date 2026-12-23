@@ -35,7 +35,9 @@ from core.foundry.authorization import get_envelope
 from core.foundry.driver_native import GhostNativeDriver
 from core.foundry.h1_doppler_identity import doppler_hydration_email
 from core.foundry.h1_staged_signup import MENDER_STAGE_OWN_USER_URL
-from core.foundry.h1_staged_signup import h1_signup_recipe_review_token
+from core.foundry.h1_staged_signup import (
+    h1_signup_recipe_review_token, h1_signup_resource_manifest,
+)
 from core.foundry.h1_staged_email_code import reviewed_h1_email_code_suffix
 from core.foundry.krisp_stage_recipe import (
     API_ORIGIN as KRISP_API_ORIGIN,
@@ -180,6 +182,13 @@ async def review_h1_signup_recipe_endpoint(
             != current.required_basis_marker
         ):
             raise ValueError("h1_signup_recipe_current_review_changed")
+        resource_manifest = h1_signup_resource_manifest(
+            recipe, current.required_basis_marker,
+        )
+        if resource_manifest is not None:
+            from core.bounty.h1_native_resources import review_native_resource_manifest
+
+            review_native_resource_manifest(resource_manifest, current)
         if recipe.service_handle == "krisp_staging_signup":
             from core.foundry.krisp_stage_recipe import (
                 API_ORIGIN,
@@ -226,6 +235,10 @@ async def review_h1_signup_recipe_endpoint(
             "api_review_marker": api_review_marker,
             "api_signup_urls": list(API_SIGNUP_URLS),
         })
+    if resource_manifest is not None:
+        response["native_resource_manifest_digest"] = recipe.provenance[
+            "native_resource_manifest_digest"
+        ]
     return response
 
 

@@ -204,6 +204,8 @@ class PersonaSessionBinding:
     persona_id: str
     session_id: str = field(repr=False)
     current_url: str = field(repr=False)
+    native_resource_manifest: Optional[Dict[str, Any]] = field(default=None, repr=False)
+    native_resource_manifest_digest: Optional[str] = field(default=None, repr=False)
 
     def __repr__(self) -> str:
         return (
@@ -759,9 +761,11 @@ async def persona_session_binding(persona_id: str) -> PersonaSessionBinding:
         }, timeout=5.0)
     except DriverCommandError as exc:
         raise PersonaWindowUnavailable("persona native session unavailable") from exc
-    if not isinstance(result, dict) or set(result) != {
-        "persona_id", "session_id", "current_url",
-    }:
+    base_keys = {"persona_id", "session_id", "current_url"}
+    resource_keys = {"native_resource_manifest", "native_resource_manifest_digest"}
+    if not isinstance(result, dict) or set(result) not in (
+        base_keys, base_keys | resource_keys,
+    ):
         raise PersonaWindowUnavailable("persona native session binding invalid")
     session_id = result["session_id"]
     if (
@@ -776,7 +780,22 @@ async def persona_session_binding(persona_id: str) -> PersonaSessionBinding:
         current_url = validate_capture_url(result["current_url"])
     except (TypeError, ValueError) as exc:
         raise PersonaWindowUnavailable("persona native session binding invalid") from exc
-    return PersonaSessionBinding(validated, session_id, current_url)
+    manifest = None
+    manifest_digest = None
+    if resource_keys <= set(result):
+        from core.bounty.h1_native_resources import (
+            native_resource_manifest_digest, validate_native_resource_manifest,
+        )
+        try:
+            manifest = validate_native_resource_manifest(result["native_resource_manifest"])
+            manifest_digest = native_resource_manifest_digest(manifest)
+            if manifest_digest != result["native_resource_manifest_digest"]:
+                raise ValueError("manifest digest mismatch")
+        except (TypeError, ValueError) as exc:
+            raise PersonaWindowUnavailable("persona native resource binding invalid") from exc
+    return PersonaSessionBinding(
+        validated, session_id, current_url, manifest, manifest_digest,
+    )
 
 
 async def rekey_pending_persona_window(
@@ -866,10 +885,34 @@ async def _begin_owned_capture(
     lab_correlation_id: Optional[str] = None,
     allow_websockets: bool = True,
     navigate: bool = True,
+    native_binding: Optional[PersonaSessionBinding] = None,
 ) -> str:
     global ACTIVE_CAPTURE_PATH, ACTIVE_CAPTURE_PERSONA_ID, ACTIVE_CAPTURE_SESSION_ID
     if ACTIVE_CAPTURE_OWNER_ID != owner_id:
         raise RuntimeError("capture owner lost exclusive access")
+
+    resource_args: Dict[str, Any] = {}
+    if native_binding is not None and native_binding.native_resource_manifest is not None:
+        from core.bounty.h1_active_admission import fetch_h1_active_snapshot
+        from core.bounty.h1_client import HackerOneClient
+        from core.bounty.h1_native_resources import (
+            native_resource_manifest_digest, review_native_resource_manifest,
+        )
+        manifest = native_binding.native_resource_manifest
+        if native_binding.persona_id != persona_id:
+            raise PersonaWindowUnavailable("capture native resource persona changed")
+        snapshot = await asyncio.to_thread(
+            fetch_h1_active_snapshot, HackerOneClient(),
+            handle=manifest["h1_program_handle"], target_url=target_url,
+        )
+        reviewed = review_native_resource_manifest(manifest, snapshot)
+        digest = native_resource_manifest_digest(reviewed)
+        if digest != native_binding.native_resource_manifest_digest:
+            raise PersonaWindowUnavailable("capture native resource digest changed")
+        resource_args = {
+            "expected_native_resource_manifest_digest": digest,
+            "expected_session_id": native_binding.session_id,
+        }
     if ACTIVE_CAPTURE_PATH is not None:
         raise RuntimeError("capture owner already has an active persona")
     if type(navigate) is not bool or (not navigate and persona_id is None):
@@ -913,6 +956,7 @@ async def _begin_owned_capture(
                 "capture_session": capture_session_id,
                 "target_url": target_url,
                 "allow_websockets": allow_websockets,
+                **resource_args,
             },
         })
         capture_hook_started = True
@@ -1648,6 +1692,9 @@ async def capture_persona_pair(
                     persona_id=persona_id,
                     lab_correlation_id=lab_correlation_id,
                     allow_websockets=allow_websockets,
+                    **({"native_binding": session_before}
+                       if session_before is not None
+                       and session_before.native_resource_manifest is not None else {}),
                 )
                 capture_paths.append(path)
                 await _wait_for_capture_quiescence()
@@ -1662,7 +1709,9 @@ async def capture_persona_pair(
                 if (
                     session_before is not None
                     and session_after is not None
-                    and session_before.session_id != session_after.session_id
+                    and (session_before.session_id != session_after.session_id
+                         or session_before.native_resource_manifest_digest
+                         != session_after.native_resource_manifest_digest)
                 ):
                     raise PersonaWindowUnavailable(
                         "persona native session changed during capture"
@@ -1757,6 +1806,9 @@ async def capture_persona_once(
                 persona_id=persona_id,
                 lab_correlation_id=lab_correlation_id,
                 allow_websockets=allow_websockets,
+                **({"native_binding": session_before}
+                   if session_before is not None
+                   and session_before.native_resource_manifest is not None else {}),
             )
             await _wait_for_capture_quiescence()
             summary = await _finish_owned_capture(
@@ -1770,7 +1822,9 @@ async def capture_persona_once(
             if (
                 session_before is not None
                 and session_after is not None
-                and session_before.session_id != session_after.session_id
+                and (session_before.session_id != session_after.session_id
+                         or session_before.native_resource_manifest_digest
+                         != session_after.native_resource_manifest_digest)
             ):
                 raise PersonaWindowUnavailable(
                     "persona native session changed during capture"
@@ -1856,6 +1910,8 @@ async def capture_persona_observation(
             path = await _begin_owned_capture(
                 owner_id=owner_id, target_url=target_url,
                 persona_id=persona_id, allow_websockets=False, navigate=False,
+                **({"native_binding": session_before}
+                   if session_before.native_resource_manifest is not None else {}),
             )
             if on_started is not None:
                 on_started()
@@ -1864,7 +1920,9 @@ async def capture_persona_observation(
                 owner_id=owner_id, release_owner=False,
             )
             session_after = await persona_session_binding(persona_id)
-            if session_before.session_id != session_after.session_id:
+            if (session_before.session_id != session_after.session_id
+                    or session_before.native_resource_manifest_digest
+                    != session_after.native_resource_manifest_digest):
                 raise PersonaWindowUnavailable(
                     "persona native session changed during observation"
                 )
@@ -1915,10 +1973,14 @@ async def start_capture(
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     try:
+        native_binding = await persona_session_binding(persona_id) if persona_id else None
         capture_file = await _begin_owned_capture(
             owner_id=owner_id,
             target_url=target_url,
             persona_id=persona_id,
+            **({"native_binding": native_binding}
+               if native_binding is not None
+               and native_binding.native_resource_manifest is not None else {}),
         )
     except Exception as exc:
         _release_capture_owner(owner_id)

@@ -10,12 +10,15 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
+from core.bounty.h1_native_resources import native_resource_manifest_digest
+from core.foundry.authorization import save_envelope
 from core.foundry.h1_pending_signup_receipt import (
     load_pending_h1_receipt,
     save_pending_h1_receipt,
     save_pending_h1_receipt_from_live_status,
 )
 from core.foundry.h1_staged_signup import h1_signup_recipe_review_token
+from core.foundry.recipe_store import load_recipe, save_recipe
 from core.foundry.signup import SignupJob, SignupJobState, SignupOrchestrator
 from core.foundry.vault import PersonaVault
 from core.server.routers import h1_pending_signup_resume as resume_router
@@ -30,8 +33,29 @@ def _private_foundry(monkeypatch, tmp_path):
     monkeypatch.setenv("SENTINELFORGE_H1_PENDING_STORE", str(tmp_path / "pending"))
 
 
-def _submitted_job():
+def _submitted_job(*, with_resource_manifest=False):
     _, recipe, persona, envelope = _setup()
+    if with_resource_manifest:
+        manifest = {
+            "schema_version": 1, "h1_program_handle": "northerntechhq",
+            "target_origin": ORIGIN, "h1_review_marker": MARKER,
+            "source_url": SIGNUP_URL, "document_sha256": "c" * 64,
+            "resources": [{
+                "url": "https://static.example.test/signup.js",
+                "resource_type": "script", "top_page_url": SIGNUP_URL,
+            }],
+        }
+        digest = native_resource_manifest_digest(manifest)
+        recipe.provenance.update({
+            "native_resource_manifest": manifest,
+            "native_resource_manifest_digest": digest,
+        })
+        save_recipe(recipe)
+        envelope.authorization_basis = " ".join([
+            MARKER, h1_signup_recipe_review_token(recipe), digest,
+        ])
+        envelope.sign()
+        save_envelope(envelope)
     vault = PersonaVault()
     attempt = vault.reserve_h1_signup_attempt(
         persona_id=persona.persona_id,
@@ -199,3 +223,55 @@ async def test_resume_refuses_changed_native_session_before_registration(monkeyp
         )
     assert refused.value.detail == "h1_pending_signup_resume_unavailable"
     assert orch.get_job(job.job_id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed_at", [None, "before", "after"])
+async def test_resume_pins_original_signed_resource_digest(monkeypatch, changed_at):
+    job, vault, _ = _submitted_job(with_resource_manifest=True)
+    save_pending_h1_receipt(job)
+    digest = load_recipe(job.recipe_id).provenance["native_resource_manifest_digest"]
+    orch = SignupOrchestrator(vault=vault)
+    monkeypatch.setattr(resume_router, "get_orchestrator", lambda: orch)
+    monkeypatch.setattr(
+        resume_router, "HackerOneClient",
+        lambda: SimpleNamespace(credential_username=lambda: USERNAME),
+    )
+    monkeypatch.setattr(resume_router, "fetch_h1_active_snapshot", lambda *_a, **_k:
+                        SimpleNamespace(
+                            target_origin=ORIGIN, target_url=SIGNUP_URL,
+                            required_basis_marker=MARKER,
+                            program=SimpleNamespace(policy=""),
+                            admit=lambda _env: SimpleNamespace(allows=lambda _url: True),
+                        ))
+    bindings = 0
+    commands = []
+
+    async def binding(_pending_id):
+        nonlocal bindings
+        bindings += 1
+        change = changed_at == ("before" if bindings == 1 else "after")
+        return SimpleNamespace(
+            session_id=job.native_session_id, current_url=SIGNUP_URL,
+            native_resource_manifest_digest=(
+                "h1_native_resource_sha256:" + "0" * 64 if change else digest
+            ),
+        )
+
+    async def command(payload, timeout):
+        commands.append(payload["command"])
+        return {"form_count": 0}
+
+    monkeypatch.setattr(resume_router, "persona_session_binding", binding)
+    monkeypatch.setattr(resume_router.node_manager, "send_command", command)
+    request = resume_router.H1PendingSignupResumeRequest(job_id=job.job_id)
+    if changed_at is None:
+        result = await resume_router.resume_h1_pending_signup_endpoint(request, True)
+        assert result["state"] == "unverified"
+        assert orch.get_job(job.job_id) is not None
+    else:
+        with pytest.raises(HTTPException) as refused:
+            await resume_router.resume_h1_pending_signup_endpoint(request, True)
+        assert refused.value.detail == "h1_pending_signup_resume_unavailable"
+        assert orch.get_job(job.job_id) is None
+    assert commands == ([] if changed_at == "before" else ["h1_signup_page_diagnostic"])

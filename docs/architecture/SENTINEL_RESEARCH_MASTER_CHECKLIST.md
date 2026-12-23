@@ -226,11 +226,18 @@ The native public signup inspection then identified the next concrete boundary:
 the form's declared application script is on a separate staging asset origin,
 and the existing single-origin resource policy leaves the form blank. No
 Airtable account or external artifact proof is claimed by that observation.
-The [native resource manifest work order](H1_NATIVE_RESOURCE_MANIFEST_WORK_ORDER_2026-12-23.md)
-is the next concrete implementation: resource-only permissions must survive
-signup, login, and capture while leaving navigation and active proof scope
-intact. The entry/link-review controls themselves have now been observed
-successfully against live staging in the background native app.
+The entry/link-review controls themselves were observed successfully against
+live staging in the background native app. The subsequent
+[native resource implementation](H1_NATIVE_RESOURCE_MANIFEST_ACCEPTANCE_2026-12-23.md)
+now carries explicitly signed resource permissions through signup, login,
+manual and automated capture, pending resume, and persona rekey. Real WebKit
+proof covers exact-resource loading, capture restart, and refusal of unreviewed
+URLs, contexts, redirects, and non-resource use. A native-source observer fixes
+the live HTTP/WebKit representation mismatch. The final Airtable inspection
+reviewed four native-declared staging dependencies but still found zero form
+controls; five other declared scripts remain outside current resource scope.
+The live render cause is not established, and the form-readiness condition in
+the [work order](H1_NATIVE_RESOURCE_MANIFEST_WORK_ORDER_2026-12-23.md) remains open.
 
 The separate owned VAL S26 URL-scan acceptance covers secure and vulnerable
 twins, independently clean state, and no-finding reports; that accountless path

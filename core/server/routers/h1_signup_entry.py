@@ -24,7 +24,12 @@ from core.bounty.h1_active_admission import (
 from core.bounty.h1_attribution import required_per_request_header
 from core.bounty.h1_client import HackerOneClient
 from core.bounty.h1_request_pacing import H1RequestPacer
+from core.bounty.h1_native_resources import (
+    exact_native_resource_url, native_resource_manifest_digest,
+    review_native_resource_manifest, validate_native_resource_manifest,
+)
 from core.foundry.authorization import AuthorizationDenied, get_envelope
+from core.foundry.driver_native import GhostNativeDriver
 from core.net.egress import SyncEgressBroker
 from core.net.http_factory import create_sync_client
 from core.server.routers.auth import verify_sensitive_token
@@ -56,7 +61,8 @@ _POLICY_NAMED = "policy_named_signup_url"
 _SCOPE_ROOT = "scope_admitted_origin_root"
 _ROOT_DISCOVERY = "scope_root_discovery_only"
 _DOCUMENTED_DISCOVERY = "scope_documented_entry_discovery_only"
-_DISCOVERY_MODES = frozenset({_ROOT_DISCOVERY, _DOCUMENTED_DISCOVERY})
+_RESOURCE_DISCOVERY = "scope_resource_discovery_only"
+_DISCOVERY_MODES = frozenset({_ROOT_DISCOVERY, _DOCUMENTED_DISCOVERY, _RESOURCE_DISCOVERY})
 _OBSERVED_SIGNUP = "observed_signup_candidate"
 _SIGNUP_PATH = re.compile(
     r"/(?:signup|sign-up|register|registration|create-account)"
@@ -75,6 +81,7 @@ class SignupEntryReviewRequest(BaseModel):
     h1_program_handle: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]*$", max_length=128)
     target_url: str = Field(min_length=8, max_length=2048)
     discovery_only: bool = Field(default=False, strict=True)
+    resource_discovery_only: bool = Field(default=False, strict=True)
     source_observation_ref: str | None = Field(
         default=None, pattern=r"^h1_signup_entry_observation:[0-9a-f]{64}$",
     )
@@ -85,6 +92,22 @@ class SignupEntryObserveRequest(SignupEntryReviewRequest):
     review_ref: str = Field(pattern=r"^h1_signup_entry_review:[0-9a-f]{64}$")
 
 
+class NativeResourceSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    url: str = Field(min_length=8, max_length=2048)
+    resource_type: str = Field(pattern=r"^(script|style-sheet|image|font)$")
+    top_page_url: str = Field(min_length=8, max_length=2048)
+
+
+class SignupResourceReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    h1_program_handle: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]*$", max_length=128)
+    source_observation_ref: str = Field(pattern=r"^h1_signup_entry_observation:[0-9a-f]{64}$")
+    resources: list[NativeResourceSelection] = Field(min_length=1, max_length=32)
+
+
 @dataclass(frozen=True)
 class _EntryObservation:
     handle: str
@@ -92,6 +115,9 @@ class _EntryObservation:
     researcher_identity: str
     review_digest: str
     eligible_signup_urls: tuple[str, ...]
+    source_url: str | None
+    document_sha256: str
+    resource_candidates: tuple[tuple[str, str, str], ...]
     observed_at: float
 
 
@@ -127,9 +153,38 @@ class _EntryLinks(HTMLParser):
         self.admission = admission
         self.candidates: list[tuple[str, str]] = []
         self.eligible_signup_urls: list[str] = []
+        self.resource_declarations: list[tuple[str, str]] = []
+        self.base_href: str | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        # Duplicate attributes have browser-specific first/last-value behavior;
+        # they cannot establish an exact resource declaration for review.
+        if len({name for name, _ in attrs}) != len(attrs):
+            return
         values = dict(attrs)
+        if tag == "base" and self.base_href is None:
+            self.base_href = values.get("href")
+        resource_type = None
+        resource_url = None
+        if tag == "script":
+            resource_type, resource_url = "script", values.get("src")
+        elif tag == "img":
+            resource_type, resource_url = "image", values.get("src")
+        elif tag == "link":
+            rel = (values.get("rel") or "").lower().split()
+            if "stylesheet" in rel:
+                resource_type = "style-sheet"
+            elif "preload" in rel or "modulepreload" in rel:
+                resource_type = {
+                    "script": "script", "style": "style-sheet",
+                    "image": "image", "font": "font",
+                }.get(values.get("as") or ("script" if "modulepreload" in rel else ""))
+            resource_url = values.get("href")
+        if (
+            resource_type is not None and isinstance(resource_url, str)
+            and len(self.resource_declarations) < 128
+        ):
+            self.resource_declarations.append((resource_url, resource_type))
         raw = values.get("action") if tag == "form" else (
             values.get("href") if tag == "a" else None
         )
@@ -147,6 +202,32 @@ class _EntryLinks(HTMLParser):
                     and candidate not in self.eligible_signup_urls
                 ):
                     self.eligible_signup_urls.append(candidate)
+
+
+    def resource_candidates(self) -> list[dict[str, str]]:
+        """Retain exact static declarations; scope eligibility is a later review."""
+
+        try:
+            source = exact_native_resource_url(self.base_url)
+            base = exact_native_resource_url(urljoin(source, self.base_href)) if self.base_href else source
+        except ValueError:
+            return []
+        resources: list[dict[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for raw, kind in self.resource_declarations:
+            try:
+                if not raw or not raw.isascii() or len(raw) > 2048:
+                    continue
+                url = exact_native_resource_url(urljoin(base, raw))
+            except ValueError:
+                continue
+            if canonical_origin(url) == canonical_origin(source) or (url, kind) in seen:
+                continue
+            seen.add((url, kind))
+            resources.append({"url": url, "resource_type": kind, "top_page_url": source})
+            if len(resources) == 32:
+                break
+        return resources
 
 
 def _safe_target_url(url: str) -> str:
@@ -223,7 +304,13 @@ def _review_context(req: SignupEntryReviewRequest) -> tuple[
     if snapshot.target_origin != origin:
         raise ValueError("h1_signup_entry_policy_url_unavailable")
     policy = snapshot.program.policy
-    if req.discovery_only:
+    if req.resource_discovery_only:
+        if req.discovery_only or req.source_observation_ref is not None:
+            raise ValueError("h1_signup_resource_discovery_entry_invalid")
+        # The operator may inspect static dependencies on one exact admitted
+        # page without inferring either registration permission or a signup URL.
+        review_mode = _RESOURCE_DISCOVERY
+    elif req.discovery_only:
         if req.source_observation_ref is not None:
             raise ValueError("h1_signup_entry_discovery_entry_invalid")
         if req.target_url == origin + "/":
@@ -278,6 +365,74 @@ def _review_context(req: SignupEntryReviewRequest) -> tuple[
 
 def _workflow(review_ref: str) -> str:
     return "h1_signup_entry_observation_v1:" + review_ref.rsplit(":", 1)[1]
+
+
+def _authorize_observation(
+    req: SignupEntryObserveRequest, snapshot: H1ActiveSnapshot,
+    username: str, review_ref: str, review_mode: str,
+    *, require_zero_accounts: bool = False,
+) -> H1ActiveAdmission:
+    envelope = get_envelope(req.envelope_id)
+    workflow = _workflow(review_ref)
+    if (
+        req.review_ref != review_ref
+        or envelope is None
+        or envelope.researcher_identity != username
+        or envelope.target_handle != req.h1_program_handle
+        or envelope.authorized_origins != [snapshot.target_origin]
+        or envelope.allowed_workflows != [workflow]
+        or review_ref not in envelope.authorization_basis.split()
+        or snapshot.required_basis_marker not in envelope.authorization_basis.split()
+        or envelope.provisioned_persona_ids_by_origin
+        or envelope.signup_persona_ids_by_origin
+        or envelope.signup_recipe_ids_by_origin
+        or envelope.signup_recipe_ids_by_origin_and_persona
+        or envelope.h1_capture_urls_by_origin_and_persona
+        or (require_zero_accounts or review_mode == _RESOURCE_DISCOVERY)
+        and envelope.max_accounts_per_service != 0
+    ):
+        raise ValueError("h1_signup_entry_envelope_invalid")
+    envelope.authorize_action(target_origin=snapshot.target_origin, workflow=workflow)
+    admission = snapshot.admit(envelope)
+    if not admission.allows(req.target_url):
+        raise ValueError("h1_signup_entry_path_outside_scope")
+    return admission
+
+
+def _retain_observation(
+    snapshot: H1ActiveSnapshot, username: str, review_ref: str,
+    observed: dict[str, object], *, source_kind: str = "http_entry",
+) -> str:
+    """Store a bounded receipt while the route lock is held."""
+
+    eligible_signup_urls = observed["eligible_signup_urls"]
+    observation_ref = stable_hash("h1_signup_entry_observation", {
+        "review_ref": review_ref, "source_kind": source_kind,
+        "document_sha256": observed["document_sha256"],
+        "eligible_signup_urls": eligible_signup_urls,
+        "source_url": observed["source_url"],
+        "resource_candidates": observed["resource_candidates"],
+    })
+    _purge_observations()
+    if observation_ref not in _OBSERVATIONS and len(_OBSERVATIONS) >= _MAX_OBSERVATIONS:
+        oldest = min(_OBSERVATIONS, key=lambda ref: _OBSERVATIONS[ref].observed_at)
+        del _OBSERVATIONS[oldest]
+    _OBSERVATIONS[observation_ref] = _EntryObservation(
+        handle=snapshot.handle, origin=snapshot.target_origin,
+        researcher_identity=username, review_digest=snapshot.review_digest,
+        eligible_signup_urls=tuple(eligible_signup_urls),
+        source_url=observed["source_url"], document_sha256=observed["document_sha256"],
+        resource_candidates=tuple(
+            (item["url"], item["resource_type"], item["top_page_url"])
+            for item in observed["resource_candidates"]
+        ),
+        observed_at=time.monotonic(),
+    )
+    observed["resource_candidates"] = [
+        {**item, "scope_eligible": snapshot.allows_native_resource(item["url"])}
+        for item in observed["resource_candidates"]
+    ]
+    return observation_ref
 
 
 def _safe_candidate(
@@ -413,6 +568,17 @@ def _observe_entry(
                     if len(candidates) >= 8:
                         break
                 result["candidate_urls"] = candidates
+                # Existing entry reads conceal opaque redirect locations and
+                # their query tokens. Only an explicitly reviewed URL or a
+                # query-free recognized account page may expose exact context
+                # for a later resource review.
+                source_parts = urlsplit(current_url)
+                public_source = current_url == target_url or (
+                    not source_parts.query
+                    and _SAFE_PATH.fullmatch(source_parts.path) is not None
+                )
+                result["source_url"] = current_url if public_source else None
+                result["resource_candidates"] = links.resource_candidates() if public_source else []
                 result["eligible_signup_urls"] = links.eligible_signup_urls
                 result["document_sha256"] = hashlib.sha256(body).hexdigest()
                 result["document_bytes"] = len(body)
@@ -469,30 +635,9 @@ async def observe_h1_signup_entry_endpoint(
             snapshot, username, header_name, header_value, review_ref, review_mode = (
                 await asyncio.to_thread(_review_context, req)
             )
-            envelope = get_envelope(req.envelope_id)
-            workflow = _workflow(review_ref)
-            if (
-                req.review_ref != review_ref
-                or envelope is None
-                or envelope.researcher_identity != username
-                or envelope.target_handle != req.h1_program_handle
-                or envelope.authorized_origins != [snapshot.target_origin]
-                or envelope.allowed_workflows != [workflow]
-                or review_ref not in envelope.authorization_basis.split()
-                or snapshot.required_basis_marker not in envelope.authorization_basis.split()
-                or envelope.provisioned_persona_ids_by_origin
-                or envelope.signup_persona_ids_by_origin
-                or envelope.signup_recipe_ids_by_origin
-                or envelope.signup_recipe_ids_by_origin_and_persona
-                or envelope.h1_capture_urls_by_origin_and_persona
-            ):
-                raise ValueError("h1_signup_entry_envelope_invalid")
-            envelope.authorize_action(
-                target_origin=snapshot.target_origin, workflow=workflow,
+            admission = _authorize_observation(
+                req, snapshot, username, review_ref, review_mode,
             )
-            admission = snapshot.admit(envelope)
-            if not admission.allows(req.target_url):
-                raise ValueError("h1_signup_entry_path_outside_scope")
         except (H1ActiveAdmissionError, AuthorizationDenied, ValueError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         try:
@@ -516,21 +661,13 @@ async def observe_h1_signup_entry_endpoint(
         observation_ref = None
         eligible_signup_urls: list[str] = []
         if observed.get("observation_status") == "html_entry_observed":
+            if review_mode == _RESOURCE_DISCOVERY:
+                # Resource inspection cannot mint a reusable signup-link
+                # observation, even if the document contains a signup anchor.
+                observed["eligible_signup_urls"] = []
             eligible_signup_urls = observed["eligible_signup_urls"]
-            observation_ref = stable_hash("h1_signup_entry_observation", {
-                "review_ref": review_ref,
-                "document_sha256": observed["document_sha256"],
-                "eligible_signup_urls": eligible_signup_urls,
-            })
-            _purge_observations()
-            if observation_ref not in _OBSERVATIONS and len(_OBSERVATIONS) >= _MAX_OBSERVATIONS:
-                oldest = min(_OBSERVATIONS, key=lambda ref: _OBSERVATIONS[ref].observed_at)
-                del _OBSERVATIONS[oldest]
-            _OBSERVATIONS[observation_ref] = _EntryObservation(
-                handle=snapshot.handle, origin=snapshot.target_origin,
-                researcher_identity=username, review_digest=snapshot.review_digest,
-                eligible_signup_urls=tuple(eligible_signup_urls),
-                observed_at=time.monotonic(),
+            observation_ref = _retain_observation(
+                snapshot, username, review_ref, observed,
             )
     return {
         "review_ref": review_ref, "review_mode": review_mode, **observed,
@@ -541,7 +678,162 @@ async def observe_h1_signup_entry_endpoint(
     }
 
 
+def _native_resource_snapshot(
+    raw: object, req: SignupEntryObserveRequest, snapshot: H1ActiveSnapshot,
+) -> dict[str, object]:
+    if (
+        type(raw) is not dict or set(raw) != {
+            "source_url", "document_sha256", "document_bytes", "resource_candidates",
+        }
+        or raw["source_url"] != req.target_url
+        or type(raw["document_sha256"]) is not str
+        or re.fullmatch(r"[0-9a-f]{64}", raw["document_sha256"]) is None
+        or type(raw["document_bytes"]) is not int
+        or not 1 <= raw["document_bytes"] <= _BODY_LIMIT
+        or type(raw["resource_candidates"]) is not list
+        or len(raw["resource_candidates"]) > 32
+    ):
+        raise ValueError("h1_native_resource_snapshot_invalid")
+    exact_native_resource_url(raw["source_url"])
+    resources = []
+    if raw["resource_candidates"]:
+        resources = validate_native_resource_manifest({
+            "schema_version": 1, "h1_program_handle": snapshot.handle,
+            "target_origin": snapshot.target_origin,
+            "h1_review_marker": snapshot.required_basis_marker,
+            "source_url": raw["source_url"], "document_sha256": raw["document_sha256"],
+            "resources": raw["resource_candidates"],
+        })["resources"]
+    return {
+        "source_url": raw["source_url"], "document_sha256": raw["document_sha256"],
+        "document_bytes": raw["document_bytes"], "resource_candidates": resources,
+        "eligible_signup_urls": [], "candidate_urls": [],
+    }
+
+
+@router.post("/h1-signup-entry/resources/observe-native")
+async def observe_h1_native_resources_endpoint(
+    req: SignupEntryObserveRequest,
+    _: bool = Depends(verify_sensitive_token),
+) -> dict[str, object]:
+    """Observe the real native representation without field or account actions."""
+
+    async with _LOCK:
+        try:
+            snapshot, username, _, _, review_ref, review_mode = await asyncio.to_thread(
+                _review_context, req,
+            )
+            if review_mode != _RESOURCE_DISCOVERY:
+                raise ValueError("h1_native_resource_review_mode_invalid")
+            _authorize_observation(
+                req, snapshot, username, review_ref, review_mode, require_zero_accounts=True,
+            )
+            if required_per_request_header(snapshot.program.policy, target_url=req.target_url) is not None:
+                raise ValueError("h1_native_per_request_attribution_unavailable")
+        except (H1ActiveAdmissionError, AuthorizationDenied, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        pacer = _PACERS.setdefault(
+            req.h1_program_handle, H1RequestPacer(minimum_interval_seconds=1.0),
+        )
+        await pacer.before_request()
+        driver = None
+        launch = asyncio.create_task(GhostNativeDriver.launch(headless=False))
+        try:
+            try:
+                driver = await asyncio.shield(launch)
+            except asyncio.CancelledError:
+                # A cancelled caller must still recover the launched window so
+                # the finally block can close it before propagating cancellation.
+                driver = await launch
+                raise
+            await driver.restrict_to_origins([snapshot.target_origin], lockdown_mode=True)
+            driver.set_h1_research_username(username)
+            await driver.navigate(req.target_url)
+            await driver.wait_for({"by": "css", "value": "body"}, 10.0)
+            observed = _native_resource_snapshot(
+                await driver.h1_page_resource_snapshot(req.target_url), req, snapshot,
+            )
+            observation_ref = _retain_observation(
+                snapshot, username, review_ref, observed, source_kind="native_dom",
+            )
+            return {
+                "review_ref": review_ref, "review_mode": review_mode, **observed,
+                "observation_status": "native_resources_observed",
+                "observation_ref": observation_ref,
+                "observation_expires_in_seconds": _OBSERVATION_TTL,
+                "account_creation_authority": False,
+                "target_requests_sent": None, "navigation_count": 1,
+                "request_count_kind": "native_main_navigation_only",
+            }
+        except (RuntimeError, ValueError, TimeoutError) as exc:
+            raise HTTPException(status_code=502, detail="h1_native_resource_observation_unavailable") from exc
+        finally:
+            if driver is not None:
+                closing = asyncio.create_task(driver.close())
+                try:
+                    await asyncio.shield(closing)
+                except asyncio.CancelledError:
+                    await closing
+                    raise
+
+
+@router.post("/h1-signup-entry/resources/review")
+async def review_h1_signup_resources_endpoint(
+    req: SignupResourceReviewRequest,
+    _: bool = Depends(verify_sensitive_token),
+) -> dict[str, object]:
+    """Review selected declarations without granting traffic or account actions."""
+
+    async with _LOCK:
+        try:
+            _purge_observations()
+            observation = _OBSERVATIONS.get(req.source_observation_ref)
+            if (
+                observation is None or observation.handle != req.h1_program_handle
+                or observation.source_url is None
+            ):
+                raise ValueError("h1_native_resource_observation_unavailable")
+            client = HackerOneClient()
+            username = client.credential_username()
+            if username != observation.researcher_identity:
+                raise ValueError("h1_native_resource_observation_unavailable")
+            snapshot = await asyncio.to_thread(
+                fetch_h1_active_snapshot, client, handle=req.h1_program_handle,
+                target_url=observation.source_url,
+            )
+            if (
+                snapshot.target_origin != observation.origin
+                or snapshot.review_digest != observation.review_digest
+                or observation.observed_at + _OBSERVATION_TTL <= time.monotonic()
+                or any(
+                    (item.url, item.resource_type, item.top_page_url)
+                    not in observation.resource_candidates for item in req.resources
+                )
+            ):
+                raise ValueError("h1_native_resource_observation_unavailable")
+            manifest = review_native_resource_manifest({
+                "schema_version": 1, "h1_program_handle": snapshot.handle,
+                "target_origin": snapshot.target_origin,
+                "h1_review_marker": snapshot.required_basis_marker,
+                "source_url": observation.source_url,
+                "document_sha256": observation.document_sha256,
+                "resources": [item.model_dump() for item in req.resources],
+            }, snapshot)
+        except (H1ActiveAdmissionError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {
+        "native_resource_manifest": manifest,
+        "native_resource_manifest_digest": native_resource_manifest_digest(manifest),
+        "review_marker": snapshot.required_basis_marker,
+        "target_origin": snapshot.target_origin,
+        "source_observation_ref": req.source_observation_ref,
+        "account_creation_authority": False,
+    }
+
+
 __all__ = [
     "router", "SignupEntryReviewRequest", "SignupEntryObserveRequest",
     "review_h1_signup_entry_endpoint", "observe_h1_signup_entry_endpoint",
+    "SignupResourceReviewRequest", "review_h1_signup_resources_endpoint",
+    "observe_h1_native_resources_endpoint",
 ]

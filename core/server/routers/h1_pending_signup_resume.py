@@ -73,9 +73,11 @@ async def resume_h1_pending_signup_endpoint(
                 raise ValueError("H1 pending signup review changed")
             pending_id = receipt["pending_window_id"]
             session_id = receipt["native_session_id"]
+            resource_digest = recipe.provenance.get("native_resource_manifest_digest")
             before = await persona_session_binding(pending_id)
             if (
                 before.session_id != session_id
+                or getattr(before, "native_resource_manifest_digest", None) != resource_digest
                 or canonical_origin(before.current_url) is None
                 or canonical_origin(before.current_url).as_url()
                 != receipt["target_origin"]
@@ -95,6 +97,7 @@ async def resume_h1_pending_signup_endpoint(
                 not isinstance(observed, dict)
                 or before.session_id != after.session_id
                 or before.current_url != after.current_url
+                or getattr(after, "native_resource_manifest_digest", None) != resource_digest
             ):
                 raise ValueError("H1 pending signup native window changed")
             job = SignupJob(

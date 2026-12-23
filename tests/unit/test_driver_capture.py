@@ -861,6 +861,9 @@ async def test_persona_capture_routes_commands_without_launching_generic_window(
 
     async def send_command(payload, timeout=30.0):
         calls.append((payload, timeout))
+        if payload["command"] == "persona_session_binding":
+            return {"persona_id": SOURCE_PERSONA_ID, "session_id": "manual-session",
+                    "current_url": "https://api.example.test/app"}
         return "ok"
 
     monkeypatch.setattr(driver.node_manager, "send_command", send_command)
@@ -884,9 +887,9 @@ async def test_persona_capture_routes_commands_without_launching_generic_window(
     assert driver.ACTIVE_CAPTURE_PERSONA_ID == SOURCE_PERSONA_ID
     assert driver.ACTIVE_CAPTURE_SESSION_ID
     commands = [payload["command"] for payload, _ in calls]
-    assert commands == ["start_network_capture", "navigate"]
-    assert all(payload["args"]["persona"] == SOURCE_PERSONA_ID for payload, _ in calls)
-    assert calls[0][0]["args"]["capture_session"] == driver.ACTIVE_CAPTURE_SESSION_ID
+    assert commands == ["validate_persona_windows", "persona_session_binding", "start_network_capture", "navigate"]
+    assert all(payload["args"]["persona"] == SOURCE_PERSONA_ID for payload, _ in calls[1:])
+    assert calls[2][0]["args"]["capture_session"] == driver.ACTIVE_CAPTURE_SESSION_ID
 
     stopped = await driver.stop_capture(_=True)
     assert stopped == {
@@ -997,6 +1000,9 @@ async def test_failed_navigation_stops_installed_capture_hook(monkeypatch, tmp_p
         commands.append(payload["command"])
         if payload["command"] == "navigate":
             raise RuntimeError("navigation failed")
+        if payload["command"] == "persona_session_binding":
+            return {"persona_id": SOURCE_PERSONA_ID, "session_id": "manual-session",
+                    "current_url": "https://api.example.test/app"}
         return "ok"
 
     monkeypatch.setattr(driver.node_manager, "send_command", send_command)
@@ -1010,7 +1016,7 @@ async def test_failed_navigation_stops_installed_capture_hook(monkeypatch, tmp_p
         }), _=True)
 
     assert error.value.status_code == 503
-    assert commands == ["start_network_capture", "navigate", "stop_network_capture"]
+    assert commands == ["validate_persona_windows", "persona_session_binding", "start_network_capture", "navigate", "stop_network_capture"]
     assert driver.ACTIVE_CAPTURE_PATH is None
     assert driver.ACTIVE_CAPTURE_PERSONA_ID is None
     assert not list(capture_store.glob("*.jsonl"))
@@ -1045,7 +1051,10 @@ async def test_cancelled_automated_capture_start_removes_raw_file(monkeypatch, t
 async def test_capture_path_is_backend_allocated_and_client_path_is_ignored(
     monkeypatch, tmp_path
 ):
-    async def send_command(_payload, timeout=30.0):
+    async def send_command(payload, timeout=30.0):
+        if payload["command"] == "persona_session_binding":
+            return {"persona_id": SOURCE_PERSONA_ID, "session_id": "manual-session",
+                    "current_url": "https://api.example.test/app"}
         return "ok"
 
     monkeypatch.setattr(driver.node_manager, "send_command", send_command)

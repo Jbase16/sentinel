@@ -1,6 +1,8 @@
 # H1 native resource manifest work order
 
-Status: **next complete implementation boundary; reviewed design, not implemented.**
+Status: **implemented; full Python suite and native enforcement checks passed.
+Airtable's live form-rendering acceptance remains open.** See the
+[implementation and acceptance record](H1_NATIVE_RESOURCE_MANIFEST_ACCEPTANCE_2026-12-23.md).
 This work order follows the verified `7f6b263` entry-discovery implementation
 and the [live staging observation](H1_ENTRY_DISCOVERY_ACCEPTANCE_2026-12-23.md).
 It defines requirements and sequencing; it does not itself authorize target

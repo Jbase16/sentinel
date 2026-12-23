@@ -8017,6 +8017,7 @@ async def start_signup_endpoint(
         touches_krisp_stage_signup,
     )
     from core.foundry.h1_staged_signup import (
+        h1_signup_resource_manifest,
         is_reviewed_h1_signup_recipe,
         requires_h1_signup_review,
     )
@@ -8077,6 +8078,15 @@ async def start_signup_endpoint(
                     detail="h1_native_per_request_attribution_unavailable",
                 )
             admission = current.admit(envelope)
+            resource_manifest = h1_signup_resource_manifest(
+                recipe, current.required_basis_marker, envelope=envelope,
+            )
+            if resource_manifest is not None:
+                from core.bounty.h1_native_resources import (
+                    authorize_native_resource_manifest,
+                )
+
+                authorize_native_resource_manifest(resource_manifest, current, envelope)
         except (H1ActiveAdmissionError, ValueError) as exc:
             raise HTTPException(
                 status_code=409, detail="h1_staged_signup_admission_unavailable"
