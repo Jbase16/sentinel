@@ -466,6 +466,10 @@ private struct H1SignupRecipeEditorSheet: View {
     @State private var recipeName = ""
     @State private var stepsJSON = ""
     @State private var review: FoundryH1SignupEntryReview?
+    @State private var discoveryExpanded = false
+    @State private var discoveryEntryURL: String
+    @State private var discoveryReview: FoundryH1SignupEntryReview?
+    @State private var discoveryObservation: FoundryH1SignupEntryObservation?
     @State private var working = false
     @State private var message: String?
 
@@ -483,6 +487,15 @@ private struct H1SignupRecipeEditorSheet: View {
                 || $0.hasPrefix("h1_review_sha256:")
         } == true
         _programHandle = State(initialValue: h1Basis ? envelope?.targetHandle ?? "" : "")
+        _discoveryEntryURL = State(initialValue:
+            envelope?.authorizedOrigins.count == 1 ? (envelope?.authorizedOrigins.first ?? "") + "/" : ""
+        )
+    }
+
+    private var discoveryInputsMatch: Bool {
+        guard let discoveryReview else { return false }
+        return programHandle.trimmingCharacters(in: .whitespacesAndNewlines) == discoveryReview.targetHandle
+            && discoveryEntryURL.trimmingCharacters(in: .whitespacesAndNewlines) == discoveryReview.targetURL
     }
 
     private var reviewedInputsMatch: Bool {
@@ -494,6 +507,9 @@ private struct H1SignupRecipeEditorSheet: View {
     private var draftIssue: String? {
         guard let review, reviewedInputsMatch else {
             return "Review the current H1 scope for this exact signup URL first."
+        }
+        if !review.permitsRecipeAuthoring {
+            return "Observe and review an exact signup link before authoring a recipe."
         }
         if !review.nativeSignupSupported {
             return "This program requires a header on every target request; the native signup transport cannot guarantee it."
@@ -524,68 +540,160 @@ private struct H1SignupRecipeEditorSheet: View {
                 .foregroundColor(.cyberCyan)
             Text("This saves local instructions only. Signup runs after exact recipe review and a separate signed envelope.")
                 .foregroundColor(.white.opacity(0.7))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        TextField("H1 program handle", text: $programHandle)
+                        TextField("Exact in-scope signup URL", text: $signupURL)
+                    }
+                    .textFieldStyle(.roundedBorder)
+                    if let origin = envelope?.authorizedOrigins.first,
+                       envelope?.authorizedOrigins.count == 1 {
+                        Text("Selected envelope origin: \(origin)")
+                            .foregroundColor(.white.opacity(0.5))
+                    }
+                    Button("Review current H1 scope and researcher identity") {
+                        Task { await fetchReview() }
+                    }
+                    .disabled(working || programHandle.isEmpty || signupURL.isEmpty)
+                    discoveryContent
 
-            HStack {
-                TextField("H1 program handle", text: $programHandle)
-                TextField("Exact in-scope signup URL", text: $signupURL)
-            }
-            .textFieldStyle(.roundedBorder)
-            if let origin = envelope?.authorizedOrigins.first,
-               envelope?.authorizedOrigins.count == 1 {
-                Text("Selected envelope origin: \(origin)")
-                    .foregroundColor(.white.opacity(0.5))
-            }
-            Button("Review current H1 scope and researcher identity") {
-                Task { await fetchReview() }
-            }
-            .disabled(working || programHandle.isEmpty || signupURL.isEmpty)
+                    if let review, reviewedInputsMatch {
+                        Text("Reviewed origin: \(review.targetOrigin)")
+                        Text("H1 researcher: \(review.researcherIdentity)")
+                        Text("Scope marker: \(review.reviewMarker)").textSelection(.enabled)
+                        if !review.nativeSignupSupported {
+                            Text("Native signup unavailable under this program's request attribution rule.")
+                                .foregroundColor(.orange)
+                        }
+                        if let programURL = URL(string: "https://hackerone.com/\(review.targetHandle)") {
+                            Link("Read program scope and conduct", destination: programURL)
+                        }
+                    }
 
-            if let review, reviewedInputsMatch {
-                Text("Reviewed origin: \(review.targetOrigin)")
-                Text("H1 researcher: \(review.researcherIdentity)")
-                Text("Scope marker: \(review.reviewMarker)")
-                    .textSelection(.enabled)
-                if !review.nativeSignupSupported {
-                    Text("Native signup unavailable under this program's request attribution rule.")
-                        .foregroundColor(.orange)
+                    HStack {
+                        TextField("Service workflow, e.g. program_signup", text: $serviceHandle)
+                        TextField("Recipe name", text: $recipeName)
+                    }
+                    .textFieldStyle(.roundedBorder)
+                    Text("Steps JSON: navigate to the reviewed URL, use persona: bindings for owned account fields, and mark exactly one click with account_creation_submit: true. Replace every example selector.")
+                        .foregroundColor(.white.opacity(0.7))
+                    TextEditor(text: $stepsJSON)
+                        .font(.system(size: 11, design: .monospaced))
+                        .frame(height: 230)
+                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.white.opacity(0.2)))
+                    if let issue = draftIssue { Text(issue).foregroundColor(.orange) }
+                    if let message { Text(message).foregroundColor(.orange) }
                 }
-                if let programURL = URL(string: "https://hackerone.com/\(review.targetHandle)") {
-                    Link("Read program scope and conduct", destination: programURL)
-                }
             }
-
             HStack {
-                TextField("Service workflow, e.g. program_signup", text: $serviceHandle)
-                TextField("Recipe name", text: $recipeName)
-            }
-            .textFieldStyle(.roundedBorder)
-            Text("Steps JSON: navigate to the reviewed URL, use persona: bindings for owned account fields, and mark exactly one click with account_creation_submit: true. Replace every example selector.")
-                .foregroundColor(.white.opacity(0.7))
-            TextEditor(text: $stepsJSON)
-                .font(.system(size: 11, design: .monospaced))
-                .frame(minHeight: 230)
-                .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.white.opacity(0.2)))
-
-            if let issue = draftIssue {
-                Text(issue).foregroundColor(.orange)
-            }
-            if let message { Text(message).foregroundColor(.orange) }
-            HStack {
-                Button("Cancel") { dismiss() }
+                Button("Cancel") { dismiss() }.disabled(working)
                 Spacer()
-                Button("Save local recipe") {
-                    Task { await save() }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(working || draftIssue != nil)
+                Button("Save local recipe") { Task { await save() } }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(working || draftIssue != nil)
             }
         }
         .font(.system(size: 11, design: .monospaced))
         .padding(20)
         .frame(width: 760, height: 650)
+        .interactiveDismissDisabled(working)
     }
 
-    @MainActor private func fetchReview() async {
+    private var discoveryContent: some View {
+        DisclosureGroup("Find a signup link on the program's site", isExpanded: $discoveryExpanded) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Use this when the policy does not name a signup URL. Review an in-scope HTTPS origin root or an exact URL documented in the current program policy or eligible asset instructions, then observe its links. This reads at most three pages and creates no account.")
+                TextField("In-scope program entry page URL", text: $discoveryEntryURL)
+                    .textFieldStyle(.roundedBorder)
+                Button("Review program entry page for read-only discovery") {
+                    Task { await fetchDiscoveryReview() }
+                }
+                .disabled(working || programHandle.isEmpty || discoveryEntryURL.isEmpty)
+                if let discoveryReview, discoveryInputsMatch {
+                    Text("Reviewed entry page: \(discoveryReview.targetURL)").textSelection(.enabled)
+                    if let programURL = URL(string: "https://hackerone.com/\(discoveryReview.targetHandle)") {
+                        Link("Read program scope and conduct", destination: programURL)
+                    }
+                    Text("Observe signs a read-only envelope for this exact review and follows only admitted same-origin redirects. The later signup requires a separate reviewed recipe and signed envelope.")
+                    Button("Observe signup links") { Task { await observeDiscovery() } }
+                        .disabled(working)
+                    if let observation = discoveryObservation {
+                        Text("\(observation.targetRequestsSent) request(s) · \(observation.observationStatus)")
+                        if observation.eligibleSignupURLs.isEmpty {
+                            Text("No exact signup link was retained. This observation does not authorize an invented signup URL.")
+                                .foregroundColor(.orange)
+                        } else if let observationRef = observation.observationRef {
+                            ForEach(observation.eligibleSignupURLs, id: \.self) { url in
+                                Button("Review signup link: \(url)") {
+                                    signupURL = url
+                                    Task { await fetchReview(sourceObservationRef: observationRef) }
+                                }.disabled(working)
+                            }
+                        }
+                    }
+                }
+            }.padding(.top, 6)
+        }
+    }
+
+    @MainActor private func fetchDiscoveryReview() async {
+        let handle = programHandle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let entryURL = discoveryEntryURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        working = true
+        message = nil
+        discoveryReview = nil
+        discoveryObservation = nil
+        defer { working = false }
+        do {
+            let result = try await client.reviewH1SignupEntry(
+                programHandle: handle, targetURL: entryURL, discoveryOnly: true
+            )
+            guard programHandle.trimmingCharacters(in: .whitespacesAndNewlines) == handle,
+                  discoveryEntryURL.trimmingCharacters(in: .whitespacesAndNewlines) == entryURL,
+                  result.targetHandle == handle, result.targetURL == entryURL,
+                  result.isDiscoveryOnly,
+                  result.reviewMode == "scope_documented_entry_discovery_only"
+                    || result.targetURL == result.targetOrigin + "/",
+                  result.recipeAuthoringSupported == false, !result.nativeSignupSupported,
+                  result.workflow?.isEmpty == false else {
+                throw FoundryAPIError.decodingFailed("Entry-page discovery review changed or claimed signup authority")
+            }
+            discoveryReview = result
+        } catch { message = error.localizedDescription }
+    }
+
+    @MainActor private func observeDiscovery() async {
+        guard let reviewed = discoveryReview, discoveryInputsMatch,
+              let workflow = reviewed.workflow else { return }
+        working = true
+        message = nil
+        discoveryObservation = nil
+        defer { working = false }
+        do {
+            let signed = try await client.createAuthorizationEnvelope(
+                researcherIdentity: reviewed.researcherIdentity,
+                targetHandle: reviewed.targetHandle,
+                authorizedOrigins: [reviewed.targetOrigin],
+                authorizationBasis: "Reviewed read-only signup-entry discovery \(reviewed.reviewMarker) \(reviewed.reviewRef)",
+                allowedWorkflows: [workflow], disclosureAttestation: true,
+                maxAccountsPerService: 0, ttlDays: 1
+            )
+            let observed = try await client.observeH1SignupEntry(
+                review: reviewed, envelopeId: signed.envelopeId
+            )
+            guard discoveryInputsMatch,
+                  discoveryReview?.reviewRef == reviewed.reviewRef,
+                  observed.reviewRef == reviewed.reviewRef,
+                  observed.reviewMode == reviewed.reviewMode,
+                  observed.eligibleSignupURLs.isEmpty || observed.observationRef?.isEmpty == false else {
+                throw FoundryAPIError.decodingFailed("Signup-link observation changed its reviewed entry page")
+            }
+            discoveryObservation = observed
+        } catch { message = error.localizedDescription }
+    }
+
+    @MainActor private func fetchReview(sourceObservationRef: String? = nil) async {
         let handle = programHandle.trimmingCharacters(in: .whitespacesAndNewlines)
         let url = signupURL.trimmingCharacters(in: .whitespacesAndNewlines)
         working = true
@@ -593,12 +701,19 @@ private struct H1SignupRecipeEditorSheet: View {
         review = nil
         do {
             let result = try await client.reviewH1SignupEntry(
-                programHandle: handle, targetURL: url
+                programHandle: handle, targetURL: url, sourceObservationRef: sourceObservationRef
             )
             guard programHandle.trimmingCharacters(in: .whitespacesAndNewlines) == handle,
                   signupURL.trimmingCharacters(in: .whitespacesAndNewlines) == url,
                   result.targetHandle == handle,
-                  result.targetURL == url else {
+                  result.targetURL == url, result.permitsRecipeAuthoring,
+                  sourceObservationRef == nil || (
+                    discoveryInputsMatch && result.reviewMode == "observed_signup_candidate"
+                        && result.sourceObservationRef == sourceObservationRef
+                        && result.reviewMarker == discoveryReview?.reviewMarker
+                        && discoveryObservation?.observationRef == sourceObservationRef
+                        && discoveryObservation?.eligibleSignupURLs.contains(url) == true
+                  ) else {
                 throw FoundryAPIError.decodingFailed("Signup review changed while loading")
             }
             review = result

@@ -36,11 +36,13 @@ ROOT_POLICY = (
 def _isolated_authorizations(monkeypatch, tmp_path):
     monkeypatch.setenv("SENTINELFORGE_AUTHZ_STORE", str(tmp_path / "authz"))
     entry._PACERS.clear()
+    entry._OBSERVATIONS.clear()
 
 
 def _h1(
     monkeypatch, *, policy: str = POLICY, scope: bool = True,
     scope_domain: str = "entry.example.test", scope_asset_type: str = "Domain",
+    scope_instruction: str = "", out_of_scope: list[H1ScopeElement] | None = None,
 ):
     monkeypatch.setattr(
         HackerOneClient, "credential_username", lambda _self: USERNAME,
@@ -56,9 +58,10 @@ def _h1(
         lambda _self, _handle: H1ScopeDTO(
             HANDLE,
             in_scope=(
-                [H1ScopeElement(scope_domain, scope_asset_type, True, "")]
+                [H1ScopeElement(scope_domain, scope_asset_type, True, scope_instruction)]
                 if scope else []
             ),
+            out_of_scope=out_of_scope or [],
         ),
     )
     monkeypatch.setattr(
@@ -69,13 +72,13 @@ def _h1(
     )
 
 
-def _envelope(review: dict):
+def _envelope(review: dict, *, max_accounts: int = 2):
     return create_envelope(
         researcher_identity=USERNAME, target_handle=HANDLE,
         authorized_origins=[URL.rstrip("/")],
         authorization_basis=f"{review['review_marker']} {review['review_ref']}",
         allowed_workflows=[review["workflow"]],
-        disclosure_attestation=True, max_accounts_per_service=2,
+        disclosure_attestation=True, max_accounts_per_service=max_accounts,
     )
 
 
@@ -533,6 +536,33 @@ async def test_redirect_hop_cap_sends_only_three_requests(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_large_server_rendered_entry_retains_signup_link(monkeypatch):
+    _h1(monkeypatch)
+    review = await entry.review_h1_signup_entry_endpoint(
+        entry.SignupEntryReviewRequest(
+            h1_program_handle=HANDLE, target_url=URL,
+        ), _=True,
+    )
+    envelope = _envelope(review)
+    html = b'<script type="application/json">' + b" " * (256 * 1024)
+    html += b'</script><a href="/signup">Create account</a>'
+    transport = _Transport(_Response(html=html))
+    monkeypatch.setattr(entry, "create_sync_client", lambda **_kw: transport)
+    result = await entry.observe_h1_signup_entry_endpoint(
+        entry.SignupEntryObserveRequest(
+            h1_program_handle=HANDLE, target_url=URL,
+            envelope_id=envelope.envelope_id, review_ref=review["review_ref"],
+        ), _=True,
+    )
+    assert result["observation_status"] == "html_entry_observed"
+    assert result["eligible_signup_urls"] == [URL + "signup"]
+    assert result["document_bytes"] == len(html)
+    assert result["document_sha256"] == hashlib.sha256(html).hexdigest()
+    assert result["account_creation_authority"] is False
+    assert len(transport.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_over_limit_body_is_refused_without_parsing(monkeypatch):
     _h1(monkeypatch)
     review = await entry.review_h1_signup_entry_endpoint(
@@ -562,3 +592,327 @@ def test_routes_are_mounted():
     paths = app.openapi()["paths"]
     assert "/v1/foundry/h1-signup-entry/review" in paths
     assert "/v1/foundry/h1-signup-entry/observe" in paths
+
+
+async def _root_discovery(monkeypatch, *, policy="Test only the in-scope staging service.", html=None):
+    _h1(monkeypatch, policy=policy)
+    request = entry.SignupEntryReviewRequest(
+        h1_program_handle=HANDLE, target_url=URL, discovery_only=True,
+    )
+    review = await entry.review_h1_signup_entry_endpoint(request, _=True)
+    envelope = _envelope(review, max_accounts=0)
+    transport = _Transport(_Response(html=html or b'<a href="/signup">Create an account</a>'))
+    monkeypatch.setattr(entry, "create_sync_client", lambda **_kw: transport)
+    observed = await entry.observe_h1_signup_entry_endpoint(
+        entry.SignupEntryObserveRequest(
+            **request.model_dump(), envelope_id=envelope.envelope_id,
+            review_ref=review["review_ref"],
+        ), _=True,
+    )
+    return review, envelope, observed, transport
+
+
+@pytest.mark.asyncio
+async def test_explicit_root_discovery_retains_exact_links_without_signup_authority(monkeypatch):
+    review, envelope, observed, transport = await _root_discovery(monkeypatch, html=(
+        b'<a href="/signup">Join</a>'
+        b'<a href="/register?invite=secret">Invite</a>'
+        b'<a href="/login">Login</a><a href="/auth">Auth</a>'
+        b'<form action="/registration"></form>'
+        b'<a href="https://elsewhere.test/signup">External</a>'
+    ))
+    assert review["review_mode"] == "scope_root_discovery_only"
+    assert review["recipe_authoring_supported"] is False
+    assert review["native_signup_supported"] is False
+    assert review["native_signup_unavailable_reason"] == "entry_discovery_only"
+    assert envelope.allowed_workflows == [review["workflow"]]
+    assert envelope.max_accounts_per_service == 0
+    assert envelope.signup_persona_ids_by_origin == {}
+    assert observed["account_creation_authority"] is False
+    assert observed["eligible_signup_urls"] == [URL + "signup"]
+    assert observed["observation_ref"].startswith("h1_signup_entry_observation:")
+    assert observed["observation_expires_in_seconds"] == 900
+    assert len(observed["document_sha256"]) == 64
+    assert "secret" not in repr(observed)
+    assert [(call[0], call[1]) for call in transport.calls] == [("GET", URL)]
+
+    selected = await entry.review_h1_signup_entry_endpoint(
+        entry.SignupEntryReviewRequest(
+            h1_program_handle=HANDLE, target_url=URL + "signup",
+            source_observation_ref=observed["observation_ref"],
+        ), _=True,
+    )
+    assert selected["review_mode"] == "observed_signup_candidate"
+    assert selected["recipe_authoring_supported"] is True
+    assert selected["native_signup_supported"] is True
+    assert selected["source_observation_ref"] == observed["observation_ref"]
+    assert selected["review_marker"] == review["review_marker"]
+    assert selected["review_ref"] != review["review_ref"]
+    assert len(transport.calls) == 1  # Candidate review sends no target request.
+    with pytest.raises(HTTPException, match="h1_signup_entry_policy_url_unavailable"):
+        await entry.review_h1_signup_entry_endpoint(
+            entry.SignupEntryReviewRequest(
+                h1_program_handle=HANDLE, target_url=URL + "signup",
+            ), _=True,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [URL.rstrip("/"), URL + "signup", URL + "?next=signup"])
+async def test_explicit_discovery_is_exact_origin_root_only(monkeypatch, target):
+    _h1(monkeypatch, policy="Use only staging.")
+    with pytest.raises(HTTPException):
+        await entry.review_h1_signup_entry_endpoint(
+            entry.SignupEntryReviewRequest(
+                h1_program_handle=HANDLE, target_url=target, discovery_only=True,
+            ), _=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_observed_signup_requires_live_matching_server_receipt(monkeypatch):
+    _, _, observed, transport = await _root_discovery(monkeypatch)
+    ref = observed["observation_ref"]
+    base = dict(h1_program_handle=HANDLE, target_url=URL + "signup", source_observation_ref=ref)
+    for changes in (
+        {"target_url": URL + "register"},
+        {"target_url": URL + "login"},
+        {"source_observation_ref": "h1_signup_entry_observation:" + "0" * 64},
+        {"discovery_only": True},
+    ):
+        with pytest.raises(HTTPException):
+            await entry.review_h1_signup_entry_endpoint(
+                entry.SignupEntryReviewRequest(**(base | changes)), _=True,
+            )
+    _h1(monkeypatch, policy="Test only the in-scope staging service. Policy changed.")
+    with pytest.raises(HTTPException, match="h1_signup_entry_observed_candidate_unavailable"):
+        await entry.review_h1_signup_entry_endpoint(entry.SignupEntryReviewRequest(**base), _=True)
+    _h1(monkeypatch, policy="Test only the in-scope staging service.")
+    monkeypatch.setattr(HackerOneClient, "credential_username", lambda _self: "different_researcher")
+    with pytest.raises(HTTPException, match="h1_signup_entry_observed_candidate_unavailable"):
+        await entry.review_h1_signup_entry_endpoint(entry.SignupEntryReviewRequest(**base), _=True)
+    monkeypatch.setattr(HackerOneClient, "credential_username", lambda _self: USERNAME)
+    retained = entry._OBSERVATIONS[ref]
+    monkeypatch.setattr(entry.time, "monotonic", lambda: retained.observed_at + entry._OBSERVATION_TTL)
+    with pytest.raises(HTTPException, match="h1_signup_entry_observed_candidate_unavailable"):
+        await entry.review_h1_signup_entry_endpoint(entry.SignupEntryReviewRequest(**base), _=True)
+    assert len(transport.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_observed_link_does_not_override_policy_named_signup(monkeypatch):
+    _, _, observed, transport = await _root_discovery(
+        monkeypatch, policy="Sign up at https://entry.example.test/register.",
+    )
+    with pytest.raises(HTTPException, match="h1_signup_entry_observed_candidate_unavailable"):
+        await entry.review_h1_signup_entry_endpoint(
+            entry.SignupEntryReviewRequest(
+                h1_program_handle=HANDLE, target_url=URL + "signup",
+                source_observation_ref=observed["observation_ref"],
+            ), _=True,
+        )
+    assert len(transport.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_discovery_observation_rechecks_scope_and_marker_before_get(monkeypatch):
+    _h1(monkeypatch, policy="Test only the in-scope staging service.")
+    request = entry.SignupEntryReviewRequest(
+        h1_program_handle=HANDLE, target_url=URL, discovery_only=True,
+    )
+    review = await entry.review_h1_signup_entry_endpoint(request, _=True)
+    envelope = _envelope(review)
+    transport = _Transport(_Response(html=b'<a href="/signup">Join</a>'))
+    monkeypatch.setattr(entry, "create_sync_client", lambda **_kw: transport)
+    for policy, scope in (("Updated policy.", True), ("Test only the in-scope staging service.", False)):
+        _h1(monkeypatch, policy=policy, scope=scope)
+        with pytest.raises(HTTPException):
+            await entry.observe_h1_signup_entry_endpoint(
+                entry.SignupEntryObserveRequest(
+                    **request.model_dump(), envelope_id=envelope.envelope_id,
+                    review_ref=review["review_ref"],
+                ), _=True,
+            )
+    assert transport.calls == []
+    assert entry._OBSERVATIONS == {}
+
+
+@pytest.mark.asyncio
+async def test_observed_signup_continues_through_existing_exact_recipe_review(monkeypatch, tmp_path):
+    from core.foundry.h1_staged_signup import is_reviewed_h1_signup_recipe
+    from core.foundry.recipe import SignupRecipe
+    from core.foundry.recipe_store import save_recipe
+    from core.foundry.vault import ResearchPersona
+    from core.server.routers.h1_signup_verification import (
+        H1SignupRecipeReviewRequest, review_h1_signup_recipe_endpoint,
+    )
+
+    monkeypatch.setenv("SENTINELFORGE_RECIPE_STORE", str(tmp_path / "recipes"))
+    _, observation_envelope, observed, transport = await _root_discovery(monkeypatch)
+    selected = await entry.review_h1_signup_entry_endpoint(
+        entry.SignupEntryReviewRequest(
+            h1_program_handle=HANDLE, target_url=URL + "signup",
+            source_observation_ref=observed["observation_ref"],
+        ), _=True,
+    )
+    recipe = SignupRecipe.from_dict({
+        "service_handle": "entry_owned_signup", "name": "Observed signup",
+        "origin": URL.rstrip("/"), "source": "hand-written",
+        "provenance": {
+            "h1_review_marker": selected["review_marker"],
+            "h1_researcher_username": selected["researcher_identity"],
+            "reviewed_url": selected["target_url"],
+            "source_observation_ref": selected["source_observation_ref"],
+        },
+        "steps": [
+            {"kind": "navigate", "url": selected["target_url"]},
+            {"kind": "fill", "selector": {"by": "css", "value": "input[type=email]"},
+             "value_binding": "persona:email", "semantic_key": "email"},
+            {"kind": "click", "selector": {"by": "css", "value": "button[type=submit]"},
+             "metadata": {"account_creation_submit": True}},
+        ],
+    })
+    save_recipe(recipe)
+    reviewed = await review_h1_signup_recipe_endpoint(
+        recipe.recipe_id, H1SignupRecipeReviewRequest(target_handle=HANDLE), _=True,
+    )
+    persona = ResearchPersona("a" * 32, "owned", USERNAME + "+entry@wearehackerone.com")
+    assert not is_reviewed_h1_signup_recipe(
+        recipe, persona, observation_envelope, selected["review_marker"], credential_username=USERNAME,
+    )
+    signup_envelope = create_envelope(
+        researcher_identity=USERNAME, target_handle=HANDLE,
+        authorized_origins=[recipe.origin],
+        authorization_basis=f"{reviewed['review_marker']} {reviewed['recipe_token']}",
+        allowed_workflows=[recipe.service_handle],
+        signup_persona_ids_by_origin={recipe.origin: [persona.persona_id]},
+        signup_recipe_ids_by_origin={recipe.origin: recipe.recipe_id},
+        disclosure_attestation=True, max_accounts_per_service=1,
+    )
+    assert is_reviewed_h1_signup_recipe(
+        recipe, persona, signup_envelope, selected["review_marker"], credential_username=USERNAME,
+    )
+    recipe.provenance["source_observation_ref"] = "h1_signup_entry_observation:" + "0" * 64
+    assert not is_reviewed_h1_signup_recipe(
+        recipe, persona, signup_envelope, selected["review_marker"], credential_username=USERNAME,
+    )
+    assert len(transport.calls) == 1  # Recipe storage/review does not submit an account.
+
+
+@pytest.mark.asyncio
+async def test_exact_signup_link_survives_navigation_and_ineligible_duplicates(monkeypatch):
+    html = (
+        b'<form action="/signup"></form>'
+        b'<a href="/signup?invite=secret">Private invite</a>'
+        + b''.join(f'<a href="/navigation-{index}">Navigation</a>'.encode() for index in range(80))
+        + b'<a href="/signup">Create an account</a>'
+    )
+    _, _, observed, _ = await _root_discovery(monkeypatch, html=html)
+    assert observed["candidate_urls"] == [{
+        "source": "form", "url": URL + "signup", "query_or_fragment_removed": False,
+    }]
+    assert observed["eligible_signup_urls"] == [URL + "signup"]
+    selected = await entry.review_h1_signup_entry_endpoint(
+        entry.SignupEntryReviewRequest(
+            h1_program_handle=HANDLE, target_url=URL + "signup",
+            source_observation_ref=observed["observation_ref"],
+        ), _=True,
+    )
+    assert selected["review_mode"] == "observed_signup_candidate"
+    assert "secret" not in repr(observed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("document_source", ["policy", "eligible_scope_instruction"])
+async def test_documented_entry_discovery_uses_exact_current_url(monkeypatch, document_source):
+    target = URL + "account"
+    documented = f"Account settings entry: {target}."
+    policy = documented if document_source == "policy" else "Test only staging."
+    instruction = documented if document_source == "eligible_scope_instruction" else ""
+    _h1(monkeypatch, policy=policy, scope_instruction=instruction)
+    request = entry.SignupEntryReviewRequest(
+        h1_program_handle=HANDLE, target_url=target, discovery_only=True,
+    )
+    reviewed = await entry.review_h1_signup_entry_endpoint(request, _=True)
+    assert reviewed["review_mode"] == "scope_documented_entry_discovery_only"
+    assert reviewed["target_url"] == target
+    assert reviewed["native_signup_supported"] is False
+    assert reviewed["recipe_authoring_supported"] is False
+    assert reviewed["native_signup_unavailable_reason"] == "entry_discovery_only"
+    envelope = _envelope(reviewed, max_accounts=0)
+    transport = _Transport(_Response(html=b'<a href="/signup">Create an account</a>'))
+    monkeypatch.setattr(entry, "create_sync_client", lambda **_kw: transport)
+    observed = await entry.observe_h1_signup_entry_endpoint(
+        entry.SignupEntryObserveRequest(
+            **request.model_dump(), envelope_id=envelope.envelope_id,
+            review_ref=reviewed["review_ref"],
+        ), _=True,
+    )
+    assert [(call[0], call[1]) for call in transport.calls] == [("GET", target)]
+    assert observed["account_creation_authority"] is False
+    assert observed["eligible_signup_urls"] == [URL + "signup"]
+    candidate = await entry.review_h1_signup_entry_endpoint(
+        entry.SignupEntryReviewRequest(
+            h1_program_handle=HANDLE, target_url=URL + "signup",
+            source_observation_ref=observed["observation_ref"],
+        ), _=True,
+    )
+    assert candidate["review_mode"] == "observed_signup_candidate"
+    assert candidate["source_observation_ref"] == observed["observation_ref"]
+    assert len(transport.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [
+    URL + "account/", URL + "accounts", URL + "account?section=signup",
+    URL + "account.evil", "https://foreign.example.test/account",
+])
+async def test_documented_entry_refuses_unknown_mutated_or_foreign_url(monkeypatch, target):
+    _h1(monkeypatch, policy=(
+        f"Account settings: {URL}account. "
+        "External docs: https://foreign.example.test/account"
+    ))
+    with pytest.raises(HTTPException):
+        await entry.review_h1_signup_entry_endpoint(
+            entry.SignupEntryReviewRequest(
+                h1_program_handle=HANDLE, target_url=target, discovery_only=True,
+            ), _=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_excluded_asset_instruction_cannot_supply_discovery_entry(monkeypatch):
+    target = URL + "account"
+    _h1(monkeypatch, policy="Test only staging.", out_of_scope=[
+        H1ScopeElement("excluded app", "DOWNLOADABLE_EXECUTABLES", False, f"See {target}"),
+    ])
+    with pytest.raises(HTTPException, match="h1_signup_entry_discovery_entry_invalid"):
+        await entry.review_h1_signup_entry_endpoint(
+            entry.SignupEntryReviewRequest(
+                h1_program_handle=HANDLE, target_url=target, discovery_only=True,
+            ), _=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_documented_entry_rechecks_scope_instruction_before_get(monkeypatch):
+    target = URL + "account"
+    _h1(monkeypatch, policy="Test only staging.", scope_instruction=f"Visit {target}")
+    request = entry.SignupEntryReviewRequest(
+        h1_program_handle=HANDLE, target_url=target, discovery_only=True,
+    )
+    review = await entry.review_h1_signup_entry_endpoint(request, _=True)
+    envelope = _envelope(review, max_accounts=0)
+    transport = _Transport(_Response(html=b'<a href="/signup">Join</a>'))
+    monkeypatch.setattr(entry, "create_sync_client", lambda **_kw: transport)
+    for changed in (f"Visit {target} for updated settings.", "Entry URL removed."):
+        _h1(monkeypatch, policy="Test only staging.", scope_instruction=changed)
+        with pytest.raises(HTTPException):
+            await entry.observe_h1_signup_entry_endpoint(
+                entry.SignupEntryObserveRequest(
+                    **request.model_dump(), envelope_id=envelope.envelope_id,
+                    review_ref=review["review_ref"],
+                ), _=True,
+            )
+    assert transport.calls == []
+    assert entry._OBSERVATIONS == {}

@@ -990,6 +990,19 @@ public struct FoundryH1SignupEntryReview: Codable {
     public let reviewMarker: String
     public let reviewRef: String
     public let nativeSignupSupported: Bool
+    public let reviewMode: String?
+    public let workflow: String?
+    public let recipeAuthoringSupported: Bool?
+    public let sourceObservationRef: String?
+
+    public var isDiscoveryOnly: Bool {
+        reviewMode == "scope_root_discovery_only" || reviewMode == "scope_documented_entry_discovery_only"
+    }
+
+    public var permitsRecipeAuthoring: Bool {
+        recipeAuthoringSupported != false && !isDiscoveryOnly
+            && (reviewMode != "observed_signup_candidate" || sourceObservationRef?.isEmpty == false)
+    }
 
     enum CodingKeys: String, CodingKey {
         case targetHandle = "target_handle"
@@ -999,6 +1012,28 @@ public struct FoundryH1SignupEntryReview: Codable {
         case reviewMarker = "review_marker"
         case reviewRef = "review_ref"
         case nativeSignupSupported = "native_signup_supported"
+        case reviewMode = "review_mode"
+        case workflow
+        case recipeAuthoringSupported = "recipe_authoring_supported"
+        case sourceObservationRef = "source_observation_ref"
+    }
+}
+
+public struct FoundryH1SignupEntryObservation: Codable {
+    public let reviewRef: String
+    public let reviewMode: String
+    public let observationRef: String?
+    public let observationStatus: String
+    public let targetRequestsSent: Int
+    public let eligibleSignupURLs: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case reviewRef = "review_ref"
+        case reviewMode = "review_mode"
+        case observationRef = "observation_ref"
+        case observationStatus = "observation_status"
+        case targetRequestsSent = "target_requests_sent"
+        case eligibleSignupURLs = "eligible_signup_urls"
     }
 }
 
@@ -1292,12 +1327,34 @@ public final class FoundryAPIClient {
     }
 
     public func reviewH1SignupEntry(
-        programHandle: String, targetURL: String
+        programHandle: String, targetURL: String,
+        discoveryOnly: Bool = false, sourceObservationRef: String? = nil
     ) async throws -> FoundryH1SignupEntryReview {
-        try await postJSON(
-            "/v1/foundry/h1-signup-entry/review",
-            body: ["h1_program_handle": programHandle, "target_url": targetURL],
+        var body: [String: Any] = [
+            "h1_program_handle": programHandle, "target_url": targetURL,
+        ]
+        if discoveryOnly { body["discovery_only"] = true }
+        if let sourceObservationRef { body["source_observation_ref"] = sourceObservationRef }
+        return try await postJSON(
+            "/v1/foundry/h1-signup-entry/review", body: body,
             as: FoundryH1SignupEntryReview.self
+        )
+    }
+
+    public func observeH1SignupEntry(
+        review: FoundryH1SignupEntryReview, envelopeId: String
+    ) async throws -> FoundryH1SignupEntryObservation {
+        guard review.isDiscoveryOnly,
+              review.recipeAuthoringSupported == false else {
+            throw FoundryAPIError.decodingFailed("A read-only entry-page review is required")
+        }
+        return try await postJSON(
+            "/v1/foundry/h1-signup-entry/observe",
+            body: [
+                "h1_program_handle": review.targetHandle,
+                "target_url": review.targetURL, "discovery_only": true,
+                "review_ref": review.reviewRef, "envelope_id": envelopeId,
+            ], as: FoundryH1SignupEntryObservation.self
         )
     }
 
@@ -1305,18 +1362,25 @@ public final class FoundryAPIClient {
         serviceHandle: String, name: String,
         review: FoundryH1SignupEntryReview, steps: [[String: Any]]
     ) async throws -> FoundryAddedRecipe {
-        try await postJSON(
+        guard review.permitsRecipeAuthoring else {
+            throw FoundryAPIError.decodingFailed("Entry discovery does not authorize a signup recipe")
+        }
+        var provenance = [
+            "h1_review_marker": review.reviewMarker,
+            "h1_researcher_username": review.researcherIdentity,
+            "reviewed_url": review.targetURL,
+        ]
+        if let sourceObservationRef = review.sourceObservationRef {
+            provenance["source_observation_ref"] = sourceObservationRef
+        }
+        return try await postJSON(
             "/v1/foundry/recipes",
             body: ["recipe": [
                 "service_handle": serviceHandle,
                 "name": name,
                 "origin": review.targetOrigin,
                 "source": "hand-written",
-                "provenance": [
-                    "h1_review_marker": review.reviewMarker,
-                    "h1_researcher_username": review.researcherIdentity,
-                    "reviewed_url": review.targetURL,
-                ],
+                "provenance": provenance,
                 "steps": steps,
             ]],
             as: FoundryAddedRecipe.self

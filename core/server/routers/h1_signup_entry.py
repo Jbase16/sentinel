@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 import time
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
@@ -29,7 +31,9 @@ from core.server.routers.auth import verify_sensitive_token
 
 
 router = APIRouter(tags=["foundry"])
-_BODY_LIMIT = 128 * 1024
+# Server-rendered account pages can include sizable inline application data.
+# Bound decoded bytes while allowing ordinary modern signup/login documents.
+_BODY_LIMIT = 2 * 1024 * 1024
 _MAX_REDIRECTS = 2
 _SAFE_PATH = re.compile(
     r"/(?:signup|sign-up|register|registration|create-account|login|sign-in|auth)"
@@ -50,6 +54,16 @@ _ACCOUNT_LIMIT = re.compile(
 )
 _POLICY_NAMED = "policy_named_signup_url"
 _SCOPE_ROOT = "scope_admitted_origin_root"
+_ROOT_DISCOVERY = "scope_root_discovery_only"
+_DOCUMENTED_DISCOVERY = "scope_documented_entry_discovery_only"
+_DISCOVERY_MODES = frozenset({_ROOT_DISCOVERY, _DOCUMENTED_DISCOVERY})
+_OBSERVED_SIGNUP = "observed_signup_candidate"
+_SIGNUP_PATH = re.compile(
+    r"/(?:signup|sign-up|register|registration|create-account)"
+    r"(?:/[A-Za-z-]{1,24})?/?\Z", re.I,
+)
+_OBSERVATION_TTL = 15 * 60
+_MAX_OBSERVATIONS = 16
 _USERNAME = re.compile(r"[A-Za-z0-9_.-]{1,128}\Z")
 _LOCK = asyncio.Lock()
 _PACERS: dict[str, H1RequestPacer] = {}
@@ -60,6 +74,10 @@ class SignupEntryReviewRequest(BaseModel):
 
     h1_program_handle: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]*$", max_length=128)
     target_url: str = Field(min_length=8, max_length=2048)
+    discovery_only: bool = Field(default=False, strict=True)
+    source_observation_ref: str | None = Field(
+        default=None, pattern=r"^h1_signup_entry_observation:[0-9a-f]{64}$",
+    )
 
 
 class SignupEntryObserveRequest(SignupEntryReviewRequest):
@@ -67,20 +85,68 @@ class SignupEntryObserveRequest(SignupEntryReviewRequest):
     review_ref: str = Field(pattern=r"^h1_signup_entry_review:[0-9a-f]{64}$")
 
 
+@dataclass(frozen=True)
+class _EntryObservation:
+    handle: str
+    origin: str
+    researcher_identity: str
+    review_digest: str
+    eligible_signup_urls: tuple[str, ...]
+    observed_at: float
+
+
+_OBSERVATIONS: dict[str, _EntryObservation] = {}
+
+
+def _purge_observations() -> None:
+    now = time.monotonic()
+    for ref, observation in tuple(_OBSERVATIONS.items()):
+        if observation.observed_at + _OBSERVATION_TTL <= now:
+            del _OBSERVATIONS[ref]
+
+
+def _observed_signup_matches(
+    req: SignupEntryReviewRequest, snapshot: H1ActiveSnapshot, username: str,
+) -> bool:
+    observation = _OBSERVATIONS.get(req.source_observation_ref or "")
+    return bool(
+        observation is not None
+        and observation.observed_at + _OBSERVATION_TTL > time.monotonic()
+        and observation.handle == req.h1_program_handle
+        and observation.origin == snapshot.target_origin
+        and observation.researcher_identity == username
+        and observation.review_digest == snapshot.review_digest
+        and req.target_url in observation.eligible_signup_urls
+    )
+
+
 class _EntryLinks(HTMLParser):
-    def __init__(self) -> None:
+    def __init__(self, base_url: str, admission: H1ActiveAdmission) -> None:
         super().__init__(convert_charrefs=True)
+        self.base_url = base_url
+        self.admission = admission
         self.candidates: list[tuple[str, str]] = []
+        self.eligible_signup_urls: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if len(self.candidates) >= 64:
-            return
         values = dict(attrs)
         raw = values.get("action") if tag == "form" else (
             values.get("href") if tag == "a" else None
         )
         if isinstance(raw, str):
-            self.candidates.append((tag, raw))
+            if len(self.candidates) < 64:
+                self.candidates.append((tag, raw))
+            # The complete HTML is already bounded by _BODY_LIMIT. Retain signup
+            # links separately so unrelated navigation and a preceding form
+            # or query-bearing link cannot crowd out an exact signup link.
+            if tag == "a" and len(self.eligible_signup_urls) < 8:
+                candidate, changed = _safe_candidate(self.base_url, raw, self.admission)
+                if (
+                    candidate is not None and not changed
+                    and _SIGNUP_PATH.fullmatch(urlsplit(candidate).path)
+                    and candidate not in self.eligible_signup_urls
+                ):
+                    self.eligible_signup_urls.append(candidate)
 
 
 def _safe_target_url(url: str) -> str:
@@ -130,6 +196,19 @@ def _policy_permits_root_registration(policy: str) -> bool:
     )
 
 
+def _documented_entry_url(snapshot: H1ActiveSnapshot, url: str) -> bool:
+    """Require an exact URL in current conduct or an eligible asset's text."""
+
+    sources = [snapshot.program.policy] + [
+        item.instruction for item in snapshot.dto.in_scope
+        if item.eligible_for_bounty and isinstance(item.instruction, str)
+    ]
+    return any(
+        match.group(0).rstrip(".,;)]}'\"") == url
+        for source in sources for match in _POLICY_URL.finditer(source)
+    )
+
+
 def _review_context(req: SignupEntryReviewRequest) -> tuple[
     H1ActiveSnapshot, str, str, str, str, str,
 ]:
@@ -144,7 +223,27 @@ def _review_context(req: SignupEntryReviewRequest) -> tuple[
     if snapshot.target_origin != origin:
         raise ValueError("h1_signup_entry_policy_url_unavailable")
     policy = snapshot.program.policy
-    if _policy_names_signup_url(policy, req.target_url):
+    if req.discovery_only:
+        if req.source_observation_ref is not None:
+            raise ValueError("h1_signup_entry_discovery_entry_invalid")
+        if req.target_url == origin + "/":
+            review_mode = _ROOT_DISCOVERY
+        elif _documented_entry_url(snapshot, req.target_url):
+            review_mode = _DOCUMENTED_DISCOVERY
+        else:
+            raise ValueError("h1_signup_entry_discovery_entry_invalid")
+        # This is an explicitly reviewed entry read, not an inference that
+        # registration is permitted. Account submission still needs its own
+        # reviewed recipe and separately signed signup envelope.
+    elif req.source_observation_ref is not None:
+        if (
+            not _observed_signup_matches(req, snapshot, username)
+            or _policy_names_any_signup_url(policy)
+            and not _policy_names_signup_url(policy, req.target_url)
+        ):
+            raise ValueError("h1_signup_entry_observed_candidate_unavailable")
+        review_mode = _OBSERVED_SIGNUP
+    elif _policy_names_signup_url(policy, req.target_url):
         review_mode = _POLICY_NAMED
     elif (
         req.target_url == origin + "/"
@@ -169,8 +268,10 @@ def _review_context(req: SignupEntryReviewRequest) -> tuple[
         "attribution_header": header_name,
         "attribution_value": header_value,
     }
-    if review_mode == _SCOPE_ROOT:
+    if review_mode != _POLICY_NAMED:
         review_material["review_mode"] = review_mode
+    if req.source_observation_ref is not None:
+        review_material["source_observation_ref"] = req.source_observation_ref
     review_ref = stable_hash("h1_signup_entry_review", review_material)
     return snapshot, username, header_name, header_value, review_ref, review_mode
 
@@ -293,7 +394,7 @@ def _observe_entry(
                         result["observation_status"] = "body_limit_refused"
                         return result
                     body.extend(chunk)
-                links = _EntryLinks()
+                links = _EntryLinks(current_url, admission)
                 links.feed(body.decode("utf-8", errors="replace"))
                 candidates: list[dict[str, object]] = []
                 seen: set[str] = set()
@@ -312,6 +413,9 @@ def _observe_entry(
                     if len(candidates) >= 8:
                         break
                 result["candidate_urls"] = candidates
+                result["eligible_signup_urls"] = links.eligible_signup_urls
+                result["document_sha256"] = hashlib.sha256(body).hexdigest()
+                result["document_bytes"] = len(body)
                 result["observation_status"] = "html_entry_observed"
                 return result
         raise AssertionError("bounded redirect loop exhausted")
@@ -341,10 +445,13 @@ async def review_h1_signup_entry_endpoint(
         "review_mode": review_mode,
         "workflow": _workflow(review_ref),
         "attribution_header": header_name,
-        "native_signup_supported": required_header is None,
+        "native_signup_supported": required_header is None and review_mode not in _DISCOVERY_MODES,
         "native_signup_unavailable_reason": (
-            "per_request_header_required" if required_header else None
+            "entry_discovery_only" if review_mode in _DISCOVERY_MODES
+            else "per_request_header_required" if required_header else None
         ),
+        "recipe_authoring_supported": review_mode not in _DISCOVERY_MODES,
+        "source_observation_ref": req.source_observation_ref,
         "report_hold": snapshot.report_hold,
     }
 
@@ -406,7 +513,32 @@ async def observe_h1_signup_entry_endpoint(
             # Reserve one quiet interval after the last possible hop before
             # another observation may start for this program.
             await pacer.before_request()
-    return {"review_ref": review_ref, "review_mode": review_mode, **observed}
+        observation_ref = None
+        eligible_signup_urls: list[str] = []
+        if observed.get("observation_status") == "html_entry_observed":
+            eligible_signup_urls = observed["eligible_signup_urls"]
+            observation_ref = stable_hash("h1_signup_entry_observation", {
+                "review_ref": review_ref,
+                "document_sha256": observed["document_sha256"],
+                "eligible_signup_urls": eligible_signup_urls,
+            })
+            _purge_observations()
+            if observation_ref not in _OBSERVATIONS and len(_OBSERVATIONS) >= _MAX_OBSERVATIONS:
+                oldest = min(_OBSERVATIONS, key=lambda ref: _OBSERVATIONS[ref].observed_at)
+                del _OBSERVATIONS[oldest]
+            _OBSERVATIONS[observation_ref] = _EntryObservation(
+                handle=snapshot.handle, origin=snapshot.target_origin,
+                researcher_identity=username, review_digest=snapshot.review_digest,
+                eligible_signup_urls=tuple(eligible_signup_urls),
+                observed_at=time.monotonic(),
+            )
+    return {
+        "review_ref": review_ref, "review_mode": review_mode, **observed,
+        "observation_ref": observation_ref,
+        "eligible_signup_urls": eligible_signup_urls,
+        "observation_expires_in_seconds": _OBSERVATION_TTL if observation_ref else None,
+        "account_creation_authority": False,
+    }
 
 
 __all__ = [

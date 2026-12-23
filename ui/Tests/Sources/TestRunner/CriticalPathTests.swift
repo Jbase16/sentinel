@@ -87,6 +87,110 @@ final class CriticalPathTests: XCTestCase {
         }
     }
 
+    func testH1SignupEntryDiscoveryCannotAuthorRecipeWithoutCandidateReview() async throws {
+        H1SignupEntryCaptureProtocol.reset()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [H1SignupEntryCaptureProtocol.self]
+        let client = FoundryAPIClient(
+            baseURL: try XCTUnwrap(URL(string: "http://localhost:8765")),
+            session: URLSession(configuration: configuration)
+        )
+        let root = try await client.reviewH1SignupEntry(
+            programHandle: "owned_program", targetURL: "https://research.example.test/",
+            discoveryOnly: true
+        )
+        XCTAssertFalse(root.permitsRecipeAuthoring)
+        XCTAssertFalse(root.nativeSignupSupported)
+        do {
+            _ = try await client.addH1SignupRecipe(serviceHandle: "owned_signup", name: "signup", review: root, steps: [])
+            XCTFail("A discovery review must not be saved as a signup recipe")
+        } catch let error as FoundryAPIError {
+            guard case .decodingFailed = error else { return XCTFail("Unexpected error: \(error)") }
+        }
+        XCTAssertEqual(H1SignupEntryCaptureProtocol.capturedJSON().count, 1)
+        var incomplete = H1SignupEntryCaptureProtocol.reviewPayload(
+            targetURL: "https://research.example.test/signup", discovery: false, source: nil
+        )
+        incomplete["review_mode"] = "observed_signup_candidate"
+        let decoded = try JSONDecoder().decode(
+            FoundryH1SignupEntryReview.self, from: JSONSerialization.data(withJSONObject: incomplete)
+        )
+        XCTAssertFalse(decoded.permitsRecipeAuthoring)
+    }
+
+    func testH1SignupDocumentedEntryRemainsReadOnly() async throws {
+        H1SignupEntryCaptureProtocol.reset()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [H1SignupEntryCaptureProtocol.self]
+        let client = FoundryAPIClient(
+            baseURL: try XCTUnwrap(URL(string: "http://localhost:8765")),
+            session: URLSession(configuration: configuration)
+        )
+        let entryURL = "https://research.example.test/testing"
+        let reviewed = try await client.reviewH1SignupEntry(
+            programHandle: "owned_program", targetURL: entryURL, discoveryOnly: true
+        )
+        XCTAssertEqual(reviewed.reviewMode, "scope_documented_entry_discovery_only")
+        XCTAssertTrue(reviewed.isDiscoveryOnly)
+        XCTAssertFalse(reviewed.permitsRecipeAuthoring)
+        let observed = try await client.observeH1SignupEntry(
+            review: reviewed, envelopeId: String(repeating: "a", count: 32)
+        )
+        XCTAssertEqual(observed.reviewMode, reviewed.reviewMode)
+        let bodies = H1SignupEntryCaptureProtocol.capturedJSON()
+        XCTAssertEqual(bodies.count, 2)
+        XCTAssertEqual(bodies[1]["target_url"] as? String, entryURL)
+        XCTAssertEqual(bodies[1]["discovery_only"] as? Bool, true)
+        do {
+            _ = try await client.addH1SignupRecipe(
+                serviceHandle: "owned_signup", name: "signup", review: reviewed, steps: []
+            )
+            XCTFail("A documented-entry observation cannot become a signup recipe")
+        } catch let error as FoundryAPIError {
+            guard case .decodingFailed = error else { return XCTFail("Unexpected error: \(error)") }
+        }
+        XCTAssertEqual(H1SignupEntryCaptureProtocol.capturedJSON().count, 2)
+    }
+
+    func testH1SignupEntryClientPreservesDiscoveryAndRecipeProvenance() async throws {
+        H1SignupEntryCaptureProtocol.reset()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [H1SignupEntryCaptureProtocol.self]
+        let client = FoundryAPIClient(
+            baseURL: try XCTUnwrap(URL(string: "http://localhost:8765")),
+            session: URLSession(configuration: configuration)
+        )
+        let root = try await client.reviewH1SignupEntry(
+            programHandle: "owned_program", targetURL: "https://research.example.test/",
+            discoveryOnly: true
+        )
+        let observed = try await client.observeH1SignupEntry(review: root, envelopeId: String(repeating: "a", count: 32))
+        let source = try XCTUnwrap(observed.observationRef)
+        XCTAssertEqual(observed.eligibleSignupURLs, ["https://research.example.test/signup"])
+        let signup = try await client.reviewH1SignupEntry(
+            programHandle: "owned_program", targetURL: observed.eligibleSignupURLs[0],
+            sourceObservationRef: source
+        )
+        XCTAssertTrue(signup.permitsRecipeAuthoring)
+        _ = try await client.addH1SignupRecipe(serviceHandle: "owned_signup", name: "signup", review: signup, steps: [])
+        let bodies = H1SignupEntryCaptureProtocol.capturedJSON()
+        XCTAssertEqual(bodies[0]["discovery_only"] as? Bool, true)
+        XCTAssertEqual(bodies[1]["review_ref"] as? String, root.reviewRef)
+        XCTAssertEqual(bodies[1]["discovery_only"] as? Bool, true)
+        XCTAssertEqual(bodies[2]["source_observation_ref"] as? String, source)
+        XCTAssertNil(bodies[2]["discovery_only"])
+        let recipe = try XCTUnwrap(bodies[3]["recipe"] as? [String: Any])
+        let provenance = try XCTUnwrap(recipe["provenance"] as? [String: String])
+        XCTAssertEqual(provenance["source_observation_ref"], source)
+        XCTAssertEqual(provenance["h1_review_marker"], signup.reviewMarker)
+        let policyNamed = try await client.reviewH1SignupEntry(
+            programHandle: "owned_program", targetURL: "https://research.example.test/signup"
+        )
+        XCTAssertTrue(policyNamed.permitsRecipeAuthoring)
+        XCTAssertNil(H1SignupEntryCaptureProtocol.capturedJSON().last?["discovery_only"])
+        XCTAssertNil(H1SignupEntryCaptureProtocol.capturedJSON().last?["source_observation_ref"])
+    }
+
     func testGraphEventDecodingAndTypes() throws {
         let data = Data("""
         {"id":"event-123","type":"scan_started","timestamp":1234567890.0,
@@ -1738,6 +1842,97 @@ private final class H1ContinuityCaptureProtocol: URLProtocol {
         }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: responseBody)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+private final class H1SignupEntryCaptureProtocol: URLProtocol {
+    private static let captureLock = NSLock()
+    private static var bodies: [[String: Any]] = []
+
+    static func reset() {
+        captureLock.lock()
+        bodies = []
+        captureLock.unlock()
+    }
+
+    static func capturedJSON() -> [[String: Any]] {
+        captureLock.lock()
+        defer { captureLock.unlock() }
+        return bodies
+    }
+
+    static func reviewPayload(targetURL: String, discovery: Bool, source: String?) -> [String: Any] {
+        var payload: [String: Any] = [
+            "target_handle": "owned_program", "target_url": targetURL,
+            "target_origin": "https://research.example.test",
+            "researcher_identity": "owned_researcher",
+            "review_marker": "h1_active_review_sha256:" + String(repeating: "b", count: 64),
+            "review_ref": "h1_signup_entry_review:" + String(repeating: "c", count: 64),
+            "workflow": "h1_signup_entry_observation_v1:" + String(repeating: "c", count: 64),
+            "native_signup_supported": !discovery, "recipe_authoring_supported": !discovery,
+            "review_mode": discovery
+                ? (targetURL == "https://research.example.test/testing"
+                    ? "scope_documented_entry_discovery_only" : "scope_root_discovery_only")
+                : (source == nil ? "policy_named_signup_url" : "observed_signup_candidate"),
+        ]
+        if let source { payload["source_observation_ref"] = source }
+        return payload
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        var data = request.httpBody
+        if data == nil, let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var collected = Data()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while stream.hasBytesAvailable {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                if count <= 0 { break }
+                collected.append(contentsOf: buffer.prefix(count))
+            }
+            data = collected
+        }
+        guard let url = request.url, let data,
+              let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        Self.captureLock.lock()
+        Self.bodies.append(body)
+        Self.captureLock.unlock()
+        let payload: [String: Any]
+        switch url.path {
+        case "/v1/foundry/h1-signup-entry/review":
+            payload = Self.reviewPayload(
+                targetURL: body["target_url"] as? String ?? "",
+                discovery: body["discovery_only"] as? Bool == true,
+                source: body["source_observation_ref"] as? String
+            )
+        case "/v1/foundry/h1-signup-entry/observe":
+            payload = [
+                "review_ref": body["review_ref"] ?? "",
+                "review_mode": body["target_url"] as? String == "https://research.example.test/testing"
+                    ? "scope_documented_entry_discovery_only" : "scope_root_discovery_only",
+                "observation_ref": "h1_signup_entry_observation:" + String(repeating: "d", count: 64),
+                "observation_status": "html_entry_observed", "target_requests_sent": 1,
+                "eligible_signup_urls": ["https://research.example.test/signup"],
+            ]
+        case "/v1/foundry/recipes":
+            payload = ["recipe_id": String(repeating: "e", count: 32), "service_handle": "owned_signup", "step_count": 0, "required_persona_fields": []]
+        default:
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: payload))
         client?.urlProtocolDidFinishLoading(self)
     }
 
