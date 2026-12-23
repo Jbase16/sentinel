@@ -594,6 +594,144 @@ def test_doppler_reviewed_disjoint_other_url_preserves_scope_and_admits_web(monk
         scope.in_scope.pop()
 
 
+def _airtable_web_client(monkeypatch, *, handle="airtable"):
+    scope = H1ScopeDTO(
+        handle=handle,
+        in_scope=[
+            H1ScopeElement("staging.airtable.com", "URL", True, None),
+            H1ScopeElement("*.staging.airtable.com", "WILDCARD", True, None),
+            H1ScopeElement("api-staging.airtable.com", "URL", True, None),
+        ],
+        out_of_scope=[
+            H1ScopeElement(
+                f"Airtable {platform} app", "OTHER", False,
+                f"The Airtable {platform} app is available for download at: "
+                "https://staging.airtable.com/downloads",
+            )
+            for platform in ("macOS", "Windows")
+        ] + [
+            H1ScopeElement(host, "URL", False, "")
+            for host in (
+                "airtable.com", "dl.airtable.com", "dl.getforma.com",
+                "blog.airtable.com", "support.airtable.com",
+                "guide.airtable.com", "community.airtable.com",
+            )
+        ],
+    )
+    client = _client(
+        monkeypatch, scope=scope,
+        program=H1ProgramSnapshot(handle, "Staging web only; no desktop apps", "open", "a" * 64),
+        exclusions=H1ScopeExclusionsSnapshot(handle, (), "b" * 64),
+    )
+    return client, scope
+
+
+def test_airtable_exact_desktop_exclusions_preserve_web_and_native_boundaries(monkeypatch):
+    from core.bounty.h1_active_admission import _review_digest
+
+    client, scope = _airtable_web_client(monkeypatch)
+    origin = "https://staging.airtable.com"
+    preview = fetch_h1_active_snapshot(client, handle="airtable", target_url=origin + "/")
+    assert preview.dto == scope
+    assert preview.scope.has_unmodeled_exclusions
+    assert [item.source_asset_type for item in preview.scope.assets if " app" in item.asset_identifier] == [
+        "OTHER", "OTHER",
+    ]
+    assert preview.report_prohibitions == ()
+    assert not preview.report_hold
+    assert not preview.automatic_report_eligible
+    assert not preview.automatic_submission_eligible
+    old_marker = "h1_active_review_sha256:" + _review_digest(
+        origin=origin, scope=preview.scope, program=preview.program,
+        exclusions=preview.exclusions, report_prohibitions=(),
+        report_category_exclusions=(),
+    )
+    assert old_marker != preview.required_basis_marker
+    envelope = AuthorizationEnvelope(
+        envelope_id="e" * 32, researcher_identity="owned researcher",
+        target_handle="airtable", authorized_origins=[origin],
+        authorization_basis=f"Reviewed staging web {preview.required_basis_marker}",
+        disclosure_attestation=True, allowed_workflows=["derived_artifact_revocation_v1"],
+    )
+    envelope.sign()
+    admission = preview.admit(envelope)
+    assert admission.allows(origin + "/owned-base/owned-interface")
+    for host in (
+        "airtable.com", "dl.airtable.com", "dl.getforma.com",
+        "blog.airtable.com", "support.airtable.com", "guide.airtable.com",
+        "community.airtable.com",
+    ):
+        assert not admission.allows(f"https://{host}/owned")
+        assert not preview._path_scope.resolve(f"https://{host}/owned").allowed
+    for url in (
+        "airtable://owned", "file:///Applications/Airtable.app",
+        "http://staging.airtable.com/", "https://staging.airtable.com:8443/",
+        "https://third-party.staging.airtable.com/", "https://api-staging.airtable.com/",
+    ):
+        assert not admission.allows(url), url
+    envelope.authorization_basis = f"Reviewed previous compiler {old_marker}"
+    envelope.sign()
+    with pytest.raises(H1ActiveAdmissionError, match="review_not_authorized"):
+        preview.admit(envelope)
+
+
+@pytest.mark.parametrize("index,field,value", [
+    (0, "asset_identifier", "Airtable macOS application"),
+    (1, "asset_identifier", "Airtable Windows app and staging API"),
+    (0, "instruction", "The staging /downloads web path is excluded"),
+    (1, "instruction", "The staging /private web path is excluded"),
+    (0, "instruction", None),
+    (1, "instruction", "Changed instruction"),
+    (0, "asset_type", "API"),
+    (1, "eligible_for_bounty", True),
+])
+def test_airtable_native_app_interpretation_rejects_record_drift(monkeypatch, index, field, value):
+    client, scope = _airtable_web_client(monkeypatch)
+    reviewed = fetch_h1_active_snapshot(
+        client, handle="airtable", target_url="https://staging.airtable.com/",
+    )
+    setattr(scope.out_of_scope[index], field, value)
+    with pytest.raises(H1ActiveAdmissionError, match="unmodeled_scope_exclusion"):
+        recheck_h1_active_snapshot(client, reviewed)
+
+
+@pytest.mark.parametrize("target", [
+    "https://api-staging.airtable.com/", "https://other.staging.airtable.com/",
+    "http://staging.airtable.com/", "https://staging.airtable.com:8443/",
+])
+def test_airtable_native_app_interpretation_is_exact_origin_only(monkeypatch, target):
+    client, _ = _airtable_web_client(monkeypatch)
+    with pytest.raises(H1ActiveAdmissionError, match="unmodeled_scope_exclusion"):
+        fetch_h1_active_snapshot(client, handle="airtable", target_url=target)
+
+
+@pytest.mark.parametrize("extra,reason", [
+    (H1ScopeElement("Unknown service", "OTHER", False, None), "unmodeled_scope_exclusion"),
+    (H1ScopeElement("https://staging.airtable.com/downloads", "URL", False, None),
+     "native_path_scope_unsupported"),
+])
+def test_airtable_app_classification_does_not_drop_other_exclusions(monkeypatch, extra, reason):
+    client, scope = _airtable_web_client(monkeypatch)
+    scope.out_of_scope.append(extra)
+    with pytest.raises(H1ActiveAdmissionError, match=reason):
+        fetch_h1_active_snapshot(client, handle="airtable", target_url="https://staging.airtable.com/")
+
+
+def test_airtable_app_classification_requires_matching_program_and_current_policy(monkeypatch):
+    client, _ = _airtable_web_client(monkeypatch, handle="other-program")
+    with pytest.raises(H1ActiveAdmissionError, match="unmodeled_scope_exclusion"):
+        fetch_h1_active_snapshot(client, handle="other-program", target_url="https://staging.airtable.com/")
+    client, _ = _airtable_web_client(monkeypatch)
+    reviewed = fetch_h1_active_snapshot(
+        client, handle="airtable", target_url="https://staging.airtable.com/",
+    )
+    monkeypatch.setattr(client, "fetch_program_via_api", lambda _handle: H1ProgramSnapshot(
+        "airtable", "Changed policy", "open", "c" * 64,
+    ))
+    with pytest.raises(H1ActiveAdmissionError, match="review_drift"):
+        recheck_h1_active_snapshot(client, reviewed)
+
+
 def test_review_marker_binds_policy_scope_exclusions_and_origin(monkeypatch):
     client = _client(monkeypatch)
     first = fetch_h1_active_snapshot(client, handle=HANDLE, target_url=TARGET)

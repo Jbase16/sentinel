@@ -113,6 +113,38 @@ _REVIEWED_DISJOINT_OTHER_EXCLUSIONS = frozenset({
 })
 
 
+# These exact OTHER records name executable applications, not HTTP resources.
+# The instruction gives their download page; it does not exclude that web
+# page. Interpret them only for the reviewed staging web origin, retaining the
+# original records and binding the native-app classification into its marker.
+_REVIEWED_NATIVE_APP_EXCLUSIONS = frozenset({
+    (
+        "airtable", "https://staging.airtable.com", "OTHER", "Airtable macOS app",
+        "The Airtable macOS app is available for download at: "
+        "https://staging.airtable.com/downloads",
+    ),
+    (
+        "airtable", "https://staging.airtable.com", "OTHER", "Airtable Windows app",
+        "The Airtable Windows app is available for download at: "
+        "https://staging.airtable.com/downloads",
+    ),
+})
+
+
+def _reviewed_native_app_exclusion(
+    dto: H1ScopeDTO, item: object, *, origin: str,
+) -> bool:
+    """Classify only exact reviewed executable exclusions for one web origin."""
+
+    return bool(
+        isinstance(item, H1ScopeElement)
+        and not item.eligible_for_bounty
+        and (
+            dto.handle, origin, item.asset_type, item.asset_identifier, item.instruction
+        ) in _REVIEWED_NATIVE_APP_EXCLUSIONS
+    )
+
+
 def _reviewed_disjoint_other_exclusion(
     dto: H1ScopeDTO, item: object, *, target_host: str,
 ) -> bool:
@@ -210,6 +242,7 @@ def _review_digest(
     report_prohibitions: tuple[H1ReportProhibition, ...],
     report_category_exclusions: tuple[H1ReportCategoryExclusion, ...],
     reviewed_disjoint_other_exclusions: tuple[H1ScopeElement, ...] = (),
+    reviewed_native_app_exclusions: tuple[H1ScopeElement, ...] = (),
 ) -> str:
     material = {
         "schema_version": 4,
@@ -249,6 +282,17 @@ def _review_digest(
                 "instruction": item.instruction,
             }
             for item in reviewed_disjoint_other_exclusions
+        ]
+    if reviewed_native_app_exclusions:
+        material["reviewed_native_app_http_exclusions"] = [
+            {
+                "asset_type": item.asset_type,
+                "asset_identifier": item.asset_identifier,
+                "eligible_for_bounty": item.eligible_for_bounty,
+                "instruction": item.instruction,
+                "interpreted_asset_type": "DOWNLOADABLE_EXECUTABLES",
+            }
+            for item in reviewed_native_app_exclusions
         ]
     return hashlib.sha256(json.dumps(
         material, sort_keys=True, separators=(",", ":"),
@@ -426,11 +470,19 @@ def fetch_h1_active_snapshot(
             dto, item, target_host=origin.host,
         )
     )
+    reviewed_native_app_exclusions = tuple(
+        item for item in dto.out_of_scope
+        if _reviewed_native_app_exclusion(dto, item, origin=origin.as_url())
+    )
     http_dto = H1ScopeDTO(
         handle=dto.handle,
         in_scope=dto.in_scope,
         out_of_scope=[
-            item for item in dto.out_of_scope
+            H1ScopeElement(
+                item.asset_identifier, "DOWNLOADABLE_EXECUTABLES",
+                item.eligible_for_bounty, item.instruction,
+            ) if item in reviewed_native_app_exclusions else item
+            for item in dto.out_of_scope
             if item not in reviewed_disjoint_other_exclusions and not any(
                 item.asset_type == prohibition.source_asset_type
                 and item.asset_identifier == prohibition.asset_identifier
@@ -475,6 +527,7 @@ def fetch_h1_active_snapshot(
             report_prohibitions=report_prohibitions,
             report_category_exclusions=report_category_exclusions,
             reviewed_disjoint_other_exclusions=reviewed_disjoint_other_exclusions,
+            reviewed_native_app_exclusions=reviewed_native_app_exclusions,
         ),
         _path_scope=path_scope,
         _registry=registry,
