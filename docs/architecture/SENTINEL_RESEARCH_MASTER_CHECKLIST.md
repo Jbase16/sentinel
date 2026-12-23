@@ -82,8 +82,10 @@ certify the effect.
       is focused-tested through both secure/no-finding and simulated
       vulnerable/report outcomes. The current scan-lead continuity code retains
       the originating scan through both captures, reviewed profile, one-shot
-      effect, and parent report in hermetic tests. It has no live H1 or native
-      UI walkthrough proof.
+      effect, and parent report in hermetic tests. The later
+      [actual native UI walkthrough](H1_SCAN_BOUND_NATIVE_UI_WALKTHROUGH_2026-12-22.md)
+      proves the operator-control path on frozen `8606367` against the owned
+      vulnerable VAL twin; a complete external H1 lifecycle remains open.
 - [x] Continue the original URL scan through bounded, reviewed owner and peer actions
       when a page load alone produces no artifact. Bind each action and its
       captured request to the original scan, current program scope, native
@@ -103,6 +105,14 @@ certify the effect.
       one original-scan report draft and the secure twin yields none. Both close
       initial cleanup, retain the original zero-candidate scan history, and end
       with a clean lab. This is owned-VAL evidence with a synthetic H1 snapshot.
+- [x] Walk the actual native controls from zero-lead URL scan through guided
+      discovery, verified retirement, exemplar/fresh capture, profile review,
+      bounded effect, cleanup, and original-scan report. The
+      [December 22 walkthrough](H1_SCAN_BOUND_NATIVE_UI_WALKTHROUGH_2026-12-22.md)
+      uses background Accessibility actions on frozen `8606367`, yields one
+      lab report draft, and independently verifies all three cleanup
+      obligations and final lab restoration. Failed setup and a cancelled
+      Standard scan are retained separately from the successful proof.
 - [x] Prove the same export-handle revocation experiment distinguishes a
       vulnerable twin from a secure twin through the owned VAL native path.
 - [x] Refuse wrong actor, wrong artifact, expired or replayed authority, and
@@ -178,32 +188,51 @@ The [H1 URL artifact lineage scan](H1_URL_ARTIFACT_LINEAGE_SCAN_2026-12-04.md)
 exposes a focused-tested **H1 leads** choice in Bug Bounty mode. The entered
 URL routes through a signed, current-H1, two-account native witness and
 returns a private, scan-bound lead manifest and hashed backward-source
-references. The initial scan stops before active proof. A selected lead can
-now enter the
+references. A selected lead can enter the
 [guided exemplar handoff](H1_DERIVED_GUIDED_EXEMPLAR_HANDOFF_2026-12-04.md)
 to recapture a complete candidate and release a separately reviewed profile.
-A hermetic integration test carries that exact lead through a bounded effect,
-cleanup-verified secure/no-finding or vulnerable outcome, canonical child
-finding, and the originating scan's report. A one-use local intent permits
+A completed zero-candidate scan can also retain a separate guided initial lead,
+verify retirement of its initial resource, and continue through that existing
+proof workflow while preserving the original zero-candidate scan history.
+A one-use local intent permits
 receipt-only outcome reconciliation and linking an already promoted child
 after restart without new target traffic. The
-[current-source continuity record](H1_SCAN_BOUND_REPORT_CONTINUITY_2026-12-20.md)
-sets out the proof and restart limit. The macOS scan view offers this
-operator-guided sequence:
-three-source recapture, six secure phases, distinct fresh capture, explicit
-locator selection, separate profile review, one-shot experiment, and
-originating-scan report lookup. That UI source builds for testing; its new
-tests have not executed in native XCTest, and the H1 guided sheet has not yet
-been observed end to end with a scoped live target.
-The active experiment has only hermetic secure/vulnerable proof on current H1
-bytes. The owned VAL S26 URL-scan acceptance passed on this current source
-with secure and vulnerable twins, independently clean state, and no-finding
-reports; that accountless path does not exercise the H1-only guided lineage.
-A current-build Doppler URL scan with two freshly verified owned accounts
-completed as a bounded live no-finding observation. Its two native records
-per principal produced zero artifact candidates, so it did not enter the
-scan-bound guided handoff. A native-UI walkthrough of that handoff and a live
-H1 derived-artifact effect remain open.
+[continuity record](H1_SCAN_BOUND_REPORT_CONTINUITY_2026-12-20.md)
+sets out the implementation and restart limit.
+
+The December 22
+[initial retirement acceptance](H1_SCAN_BOUND_INITIAL_RETIREMENT_ACCEPTANCE_2026-12-22.md)
+records complete background native VAL runs against both a vulnerable-from-start
+twin and a secure twin. Both begin with zero page-load candidates, retain one
+guided initial lead, verify and close its cleanup obligation, and carry the
+same lead through exemplar observations, a distinct fresh capture, signed
+profile review, active proof, cleanup, and original-scan report lookup. The
+vulnerable twin yields one report draft; the secure twin yields none. The
+identified source also passes nine focused native XCTest cases and the full
+Python suite. These are lab-attested native browser and backend paths with a
+synthetic H1 snapshot. The subsequent
+[actual native UI walkthrough](H1_SCAN_BOUND_NATIVE_UI_WALKTHROUGH_2026-12-22.md)
+closes the operator-control boundary on frozen `8606367`: one displayed report
+draft, four completed receipts, all three cleanup obligations verified, and
+independently clean lab state before and after restoration. The full external
+H1 derived-artifact lifecycle remains open. The walkthrough's frozen subject is
+separate from the subsequent Airtable and signup-entry changes.
+
+The [entry discovery acceptance](H1_ENTRY_DISCOVERY_ACCEPTANCE_2026-12-23.md)
+records the completed scope-classification and entry-observation work: 6,455
+Python tests passed, four native client tests passed, and the real Airtable
+staging login page supplied an exact signup link for reviewed recipe authoring.
+The native public signup inspection then identified the next concrete boundary:
+the form's declared application script is on a separate staging asset origin,
+and the existing single-origin resource policy leaves the form blank. No
+Airtable account or external artifact proof is claimed by that observation.
+
+The separate owned VAL S26 URL-scan acceptance covers secure and vulnerable
+twins, independently clean state, and no-finding reports; that accountless path
+does not exercise the H1-only guided lineage. The December 20 Doppler URL scan
+with two freshly verified owned accounts completed as a bounded live no-finding
+observation. Its two native records per principal produced zero artifact
+candidates, so that historical run did not enter the scan-bound guided handoff.
 
 The earlier [locked native attempt](VAL_S24_CURRENT_BUILD_LOCKED_RERUN_2026-12-04.md)
 was superseded by a [current-build renewal](VAL_S24_CURRENT_BUILD_NATIVE_RENEWAL_2026-12-04.md)

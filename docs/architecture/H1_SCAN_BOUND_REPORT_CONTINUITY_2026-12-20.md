@@ -5,6 +5,9 @@ and bounded live H1 no-finding pilot; H1 guided native acceptance was open.**
 Later vulnerable-from-start and secure owned VAL runs, plus a full Python suite
 on the subsequent uncommitted source, are recorded in
 [the native acceptance record](H1_SCAN_BOUND_VAL_NATIVE_ACCEPTANCE_2026-12-20.md).
+The later [actual native UI walkthrough](H1_SCAN_BOUND_NATIVE_UI_WALKTHROUGH_2026-12-22.md)
+closes the operator-control walkthrough on frozen `8606367`; the full external
+H1 derived-artifact lifecycle remains open.
 This record describes the uncommitted
 `codex/authority-conservation` worktree based on `f31aeac`, not a frozen build.
 The applicable discovery strategy is the
@@ -117,14 +120,40 @@ report response. This is a bounded live no-finding pilot. The dashboard pages
 did not expose an actionable derived operation, so this run did not exercise
 the scan-bound guided capture, effect, or parent-child report promotion.
 
-## Open exemplar oracle gap
+## Historical exemplar oracle gap and current resolution
 
-The subsequent owned VAL H1 native acceptance reached the guided and exemplar
-observations but found that the existing secure-exemplar contract refuses a
-vulnerable stale read before a profile can be reviewed. The
+The December 20 owned VAL H1 native acceptance reached the guided and exemplar
+observations but found that the then-existing secure-exemplar contract refused
+a vulnerable stale read before a profile could be reviewed. The
 [vulnerable-exemplar work order](H1_SCAN_BOUND_VULNERABLE_EXEMPLAR_WORK_ORDER_2026-12-20.md)
-defines the separate production path and proof gates needed to carry such a
-lead to the originating scan's report. The later
+defined the separate production path and proof gates needed to carry such a
+lead to the originating scan's report. That day's
 [VAL native acceptance](H1_SCAN_BOUND_VAL_NATIVE_ACCEPTANCE_2026-12-20.md)
 proved a positive parent report only after a ledger-recorded lab transition
-from secure to vulnerable. A vulnerable-from-start target remains unproved.
+from secure to vulnerable; it did not prove a vulnerable-from-start target.
+
+The December 22
+[initial retirement acceptance](H1_SCAN_BOUND_INITIAL_RETIREMENT_ACCEPTANCE_2026-12-22.md)
+supersedes that open lab-proof boundary. Its vulnerable-from-start and secure
+native runs both begin with zero page-load candidates, retain a guided initial
+lead, independently verify retirement of the initial resource, and close the
+durable cleanup obligation. The same lead then completes the existing exemplar,
+fresh-capture, reviewed-profile, active-proof, cleanup, and original-scan report
+path. The vulnerable twin produces one report draft without a twin transition;
+the secure twin produces no finding. Nine focused native XCTest cases also
+passed on the identified build.
+
+These results use real background native browser actions through backend
+orchestration and a synthetic H1 scope confined to the owned VAL. The subsequent
+[actual native UI walkthrough](H1_SCAN_BOUND_NATIVE_UI_WALKTHROUGH_2026-12-22.md)
+on frozen `8606367` separately closes the operator-control boundary. Background
+Accessibility actions carried the zero-lead scan through initial discovery,
+verified retirement, exemplar and fresh capture, explicit profile review,
+experiment, cleanup, and one displayed original-scan report draft. Independent
+receipt, journal, report, source-identity, and lab-state checks passed; the
+isolated app/backend stopped and the previous clean S25 secure lab restored.
+The record separately identifies failed setup and a cancelled Standard scan.
+
+A complete live-program derived-artifact lifecycle remains open. The December
+20 Doppler no-finding observation above remains historical evidence for its
+narrower page-load capture.
