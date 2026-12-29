@@ -1,5 +1,10 @@
 # H1 native resource manifest work order
 
+Follow-up on 2026-12-26: the remaining Airtable rendering condition and the
+subsequent two-account signup/verification path are completed in the
+[Airtable acceptance record](H1_AIRTABLE_SIGNUP_RENDERING_ACCEPTANCE_2026-12-26.md).
+The observations below retain the original checkpoint result.
+
 Status: **implemented; full Python suite and native enforcement checks passed.
 Airtable's live form-rendering acceptance remains open.** See the
 [implementation and acceptance record](H1_NATIVE_RESOURCE_MANIFEST_ACCEPTANCE_2026-12-23.md).

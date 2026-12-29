@@ -963,6 +963,9 @@ private struct SignupVerificationCard: View {
     let job: FoundrySignupJob
     let onUpdated: () async -> Void
 
+    @State private var confirmationURL = ""
+    @State private var reviewedConfirmationURL = ""
+    @State private var confirmationReview: FoundryH1EmailConfirmationReview?
     @State private var identityURL = ""
     @State private var emailPointer = "/email"
     @State private var authMode = "cookie_only"
@@ -978,7 +981,11 @@ private struct SignupVerificationCard: View {
     init(job: FoundrySignupJob, onUpdated: @escaping () async -> Void) {
         self.job = job
         self.onUpdated = onUpdated
-        if job.serviceHandle == "mender_staging_signup" {
+        if let defaults = job.airtableVerificationDefaults {
+            _identityURL = State(initialValue: defaults.url)
+            _emailPointer = State(initialValue: defaults.emailPointer)
+            _authMode = State(initialValue: defaults.authMode)
+        } else if job.serviceHandle == "mender_staging_signup" {
             _identityURL = State(initialValue: MenderStageOwnUserJWTPolicy.ownUserURL)
             _authMode = State(initialValue: MenderStageOwnUserJWTPolicy.authMode)
         } else if job.serviceHandle == "krisp_staging_signup" {
@@ -997,6 +1004,9 @@ private struct SignupVerificationCard: View {
                 }
                 .disabled(working)
             } else {
+                if job.airtableVerificationDefaults != nil {
+                    emailConfirmationControls
+                }
                 Text("Account identity review needed. Choose one scoped profile read.")
                     .foregroundColor(.orange)
                 TextField("Exact own-account identity URL", text: $identityURL)
@@ -1005,7 +1015,10 @@ private struct SignupVerificationCard: View {
                     .textFieldStyle(.roundedBorder)
                 Picker("Identity authentication", selection: $authMode) {
                     Text("Browser cookies").tag("cookie_only")
-                    if job.serviceHandle == "mender_staging_signup" {
+                    if let defaults = job.airtableVerificationDefaults {
+                        Text("Airtable account with confirmed email")
+                            .tag(defaults.authMode)
+                    } else if job.serviceHandle == "mender_staging_signup" {
                         Text("Mender staging JWT in this window")
                             .tag("mender_stage_own_user_jwt")
                     } else if job.serviceHandle == "krisp_staging_signup" {
@@ -1014,6 +1027,10 @@ private struct SignupVerificationCard: View {
                     }
                 }
                 .pickerStyle(.menu)
+                if job.airtableVerificationDefaults != nil {
+                    Text("Confirm this account's email before verifying its identity.")
+                        .foregroundColor(.secondary)
+                }
                 Button("Review identity read") {
                     Task { await prepareReview() }
                 }
@@ -1045,6 +1062,87 @@ private struct SignupVerificationCard: View {
         .padding(8)
         .background(Color.orange.opacity(0.07))
         .cornerRadius(6)
+    }
+
+    private var emailConfirmationControls: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            SecureField("Owned account's email confirmation link", text: $confirmationURL)
+                .textFieldStyle(.roundedBorder)
+                .disabled(working)
+                .onChange(of: confirmationURL) { _ in
+                    confirmationReview = nil
+                    reviewedConfirmationURL = ""
+                }
+            Button("Review confirmation") {
+                Task { await prepareEmailConfirmation() }
+            }
+            .disabled(working || confirmationURL.isEmpty)
+            if let confirmationReview {
+                Text("POST https://staging.airtable.com/auth/verifyEmail")
+                Text("Confirms the email for this owned account.")
+                    .foregroundColor(.secondary)
+                Button("Confirm owned email") {
+                    Task { await confirmEmail(confirmationReview) }
+                }
+                .disabled(working || confirmationURL != reviewedConfirmationURL)
+            }
+        }
+    }
+
+    @MainActor private func prepareEmailConfirmation() async {
+        working = true
+        message = nil
+        confirmationReview = nil
+        reviewedConfirmationURL = ""
+        let link = confirmationURL
+        do {
+            let result = try await client.reviewH1SignupEmailConfirmation(
+                jobId: job.jobId, confirmationURL: link
+            )
+            guard result.personaId == job.personaId, confirmationURL == link else {
+                throw FoundryAPIError.decodingFailed("Owned account confirmation changed")
+            }
+            reviewedConfirmationURL = link
+            confirmationReview = result
+        } catch {
+            message = "Email confirmation review failed. Check the owned account's link and try again."
+        }
+        working = false
+    }
+
+    @MainActor private func confirmEmail(_ reviewed: FoundryH1EmailConfirmationReview) async {
+        guard confirmationURL == reviewedConfirmationURL, !reviewedConfirmationURL.isEmpty,
+              reviewed.personaId == job.personaId else { return }
+        working = true
+        message = nil
+        review = nil
+        let link = reviewedConfirmationURL
+        do {
+            let signed = try await client.createAuthorizationEnvelope(
+                researcherIdentity: reviewed.researcherIdentity,
+                targetHandle: reviewed.targetHandle,
+                authorizedOrigins: [reviewed.targetOrigin],
+                authorizationBasis: "Reviewed H1 owned email confirmation \(reviewed.reviewMarker) \(reviewed.profileRef)",
+                allowedWorkflows: [reviewed.workflow],
+                disclosureAttestation: true,
+                maxAccountsPerService: 0,
+                ttlDays: 1
+            )
+            let result = try await client.confirmH1SignupEmail(
+                jobId: job.jobId, confirmationURL: link,
+                profileRef: reviewed.profileRef, envelopeId: signed.envelopeId
+            )
+            confirmationURL = ""
+            reviewedConfirmationURL = ""
+            confirmationReview = nil
+            message = result.outcome == "already_confirmed"
+                ? "Email is already confirmed. Verify the account identity next."
+                : "Email confirmation submitted. Verify the account identity next."
+            await onUpdated()
+        } catch {
+            message = "Email confirmation could not be completed. The account identity remains unverified."
+        }
+        working = false
     }
 
     @MainActor private func prepareReview() async {
@@ -2353,6 +2451,13 @@ private struct H1ProvisionedLoginSheet: View {
 
 
 private struct H1PageResourceReviewSection: View {
+    private struct ObservedPageContext: Identifiable {
+        let sourceURL: String
+        let observationRef: String
+        let reviewMarker: String
+        let targetOrigin: String
+        var id: String { observationRef }
+    }
     let programHandle: String
     let pageURL: String
     let entryReview: FoundryH1SignupEntryReview?
@@ -2361,13 +2466,16 @@ private struct H1PageResourceReviewSection: View {
     @State private var observation: FoundryH1SignupEntryObservation?
     @State private var selected: Set<String> = []
     @State private var observedReview: FoundryH1SignupEntryReview?
+    @State private var contextPageURL = ""
+    @State private var recentPageContexts: [ObservedPageContext] = []
+    @State private var selectedContextRefs: Set<String> = []
     @State private var working = false
     @State private var message: String?
 
     var body: some View {
         DisclosureGroup("Review page resources", isExpanded: $expanded) {
             VStack(alignment: .leading, spacing: 8) {
-                Text("If the page needs scripts, styles, images, or fonts from another host, observe its declarations and select resources covered by the current program scope. This creates no account.")
+                Text("Observe this page's scripts, styles, images, and fonts, then select the resources it needs. Selecting a resource outside the target scope approves that exact page dependency for loading on this page. It does not authorize navigation or security testing on its host, and creates no account.")
                 Button("Observe this page's resources") { Task { await observe() } }
                     .disabled(working || programHandle.isEmpty || pageURL.isEmpty)
                 if let observation {
@@ -2378,6 +2486,10 @@ private struct H1PageResourceReviewSection: View {
                     } else {
                         Text("Native page observed; request count not measured.")
                     }
+                    Button("Select in-scope startup resources") {
+                        selected.formUnion((observation.resourceCandidates ?? []).filter { $0.isInScopeStartupResource }.map { $0.id })
+                        resourceReview = nil
+                    }.disabled(working)
                     ForEach(observation.resourceCandidates ?? []) { resource in
                         Toggle(isOn: Binding(
                             get: { selected.contains(resource.id) },
@@ -2386,9 +2498,29 @@ private struct H1PageResourceReviewSection: View {
                                 resourceReview = nil
                             }
                         )) {
-                            Text("\(resource.resourceType): \(resource.url)\(resource.scopeEligible ? "" : " — outside reviewed resource scope")")
+                            Text("\(resource.resourceType): \(resource.url)\(resource.scopeEligible ? " — in target scope" : " — approve page dependency only")\(resource.isDeferred ? " — optional deferred import" : "")")
                                 .textSelection(.enabled)
-                        }.disabled(working || !resource.scopeEligible)
+                        }.disabled(working)
+                    }
+                    Text("Additional exact pages")
+                        .font(.headline)
+                    Text("If signup continues on another URL, observe that exact page and select it here to permit the same reviewed resources there.")
+                    TextField("Exact continuation page URL", text: $contextPageURL)
+                        .textFieldStyle(.roundedBorder)
+                        .disabled(working)
+                    Button("Observe additional page") { Task { await observeContext() } }
+                        .disabled(working || contextPageURL.isEmpty || contextPageURL == pageURL)
+                    ForEach(recentPageContexts) { context in
+                        Toggle(isOn: Binding(
+                            get: { selectedContextRefs.contains(context.observationRef) },
+                            set: { value in
+                                if value { selectedContextRefs.insert(context.observationRef) }
+                                else { selectedContextRefs.remove(context.observationRef) }
+                                resourceReview = nil
+                            }
+                        )) {
+                            Text(context.sourceURL).textSelection(.enabled)
+                        }.disabled(working)
                     }
                     Button("Review selected page resources") { Task { await reviewSelection() } }
                         .disabled(working || selected.isEmpty)
@@ -2397,6 +2529,11 @@ private struct H1PageResourceReviewSection: View {
                     Text("Page resources reviewed and bound to this exact page.")
                         .foregroundColor(.green)
                     Text(resourceReview.nativeResourceManifestDigest).textSelection(.enabled)
+                    if resourceReview.moduleObservationWorkflow != nil {
+                        Button("Observe module dependencies") { Task { await observeModules() } }
+                            .disabled(working)
+                        Text("Reads the reviewed scripts and their eligible imports without executing them. Large module graphs can take several minutes; each read is paced and bounded.")
+                    }
                 }
                 if let message { Text(message).foregroundColor(.orange) }
             }.padding(.top, 6)
@@ -2405,18 +2542,23 @@ private struct H1PageResourceReviewSection: View {
         .onChange(of: pageURL) { _ in reset() }
     }
 
-    private func reset() {
+    private func reset(keepingContexts: Bool = false) {
         observation = nil
         observedReview = nil
         resourceReview = nil
         selected = []
         message = nil
+        if !keepingContexts {
+            contextPageURL = ""
+            recentPageContexts = []
+            selectedContextRefs = []
+        }
     }
 
     @MainActor private func observe() async {
         let handle = programHandle
         let page = pageURL
-        reset()
+        reset(keepingContexts: true)
         working = true
         defer { working = false }
         do {
@@ -2451,6 +2593,10 @@ private struct H1PageResourceReviewSection: View {
             }
             observedReview = reviewed
             observation = value
+            recentPageContexts.removeAll {
+                $0.reviewMarker != reviewed.reviewMarker || $0.targetOrigin != reviewed.targetOrigin
+            }
+            selectedContextRefs.formIntersection(recentPageContexts.map { $0.observationRef })
         } catch { message = error.localizedDescription }
     }
 
@@ -2460,6 +2606,8 @@ private struct H1PageResourceReviewSection: View {
         let handle = programHandle
         let page = pageURL
         let selection = selected
+        let contextSelection = selectedContextRefs
+        let contextRefs = recentPageContexts.filter { contextSelection.contains($0.observationRef) }.map { $0.observationRef }
         working = true
         resourceReview = nil
         message = nil
@@ -2467,16 +2615,102 @@ private struct H1PageResourceReviewSection: View {
         do {
             let value = try await FoundryAPIClient.shared.reviewH1PageResources(
                 programHandle: handle, observationRef: ref,
-                resources: (observation.resourceCandidates ?? []).filter { selection.contains($0.id) }
+                resources: (observation.resourceCandidates ?? []).filter { selection.contains($0.id) },
+                approvedPageDependencyIDs: Set((observation.resourceCandidates ?? []).filter {
+                    selection.contains($0.id) && !$0.scopeEligible
+                }.map { $0.id }),
+                additionalContextObservationRefs: contextRefs
             )
             guard programHandle == handle, pageURL == page, selected == selection,
+                  selectedContextRefs == contextSelection,
                   !value.accountCreationAuthority, value.sourceObservationRef == ref,
+                  (value.additionalContextObservationRefs ?? []) == contextRefs,
                   value.reviewMarker == observedReview.reviewMarker,
                   value.targetOrigin == observedReview.targetOrigin,
                   value.manifestValue["source_url"] as? String == page else {
                 throw FoundryAPIError.decodingFailed("Page resource review changed")
             }
             resourceReview = value
+        } catch { message = error.localizedDescription }
+    }
+
+    @MainActor private func observeContext() async {
+        guard let observedReview else { return }
+        let handle = programHandle
+        let primaryPage = pageURL
+        let contextPage = contextPageURL
+        working = true
+        message = nil
+        defer { working = false }
+        do {
+            let client = FoundryAPIClient.shared
+            let reviewed = try await client.reviewH1SignupEntry(
+                programHandle: handle, targetURL: contextPage, resourceDiscoveryOnly: true
+            )
+            guard reviewed.targetHandle == handle, reviewed.targetURL == contextPage,
+                  reviewed.targetOrigin == observedReview.targetOrigin,
+                  reviewed.reviewMarker == observedReview.reviewMarker,
+                  reviewed.isResourceDiscoveryOnly, let workflow = reviewed.workflow else {
+                throw FoundryAPIError.decodingFailed("The additional page must match this program's current origin and review")
+            }
+            let signed = try await client.createAuthorizationEnvelope(
+                researcherIdentity: reviewed.researcherIdentity,
+                targetHandle: handle, authorizedOrigins: [reviewed.targetOrigin],
+                authorizationBasis: "Reviewed exact additional page observation \(reviewed.reviewMarker) \(reviewed.reviewRef)",
+                allowedWorkflows: [workflow], disclosureAttestation: true,
+                maxAccountsPerService: 0, ttlDays: 1
+            )
+            let value = try await client.observeH1PageResources(review: reviewed, envelopeId: signed.envelopeId)
+            guard programHandle == handle, pageURL == primaryPage, contextPageURL == contextPage,
+                  self.observedReview?.reviewMarker == reviewed.reviewMarker,
+                  value.reviewRef == reviewed.reviewRef, value.sourceURL == contextPage,
+                  let reference = value.observationRef else {
+                throw FoundryAPIError.decodingFailed("The observed additional page changed")
+            }
+            recentPageContexts.removeAll { $0.sourceURL == contextPage }
+            recentPageContexts.append(ObservedPageContext(
+                sourceURL: contextPage, observationRef: reference,
+                reviewMarker: reviewed.reviewMarker, targetOrigin: reviewed.targetOrigin
+            ))
+            recentPageContexts = Array(recentPageContexts.suffix(7))
+            selectedContextRefs.formIntersection(recentPageContexts.map { $0.observationRef })
+            resourceReview = nil
+            message = "Additional page observed. Select it above to include its exact URL in the resource review."
+        } catch { message = error.localizedDescription }
+    }
+
+    @MainActor private func observeModules() async {
+        guard let resourceReview, let observedReview,
+              let workflow = resourceReview.moduleObservationWorkflow,
+              observation?.observationRef == resourceReview.sourceObservationRef else { return }
+        let handle = programHandle
+        let page = pageURL
+        working = true
+        message = "Reading the selected scripts' module dependencies…"
+        defer { working = false }
+        do {
+            let client = FoundryAPIClient.shared
+            let signed = try await client.createAuthorizationEnvelope(
+                researcherIdentity: observedReview.researcherIdentity,
+                targetHandle: handle, authorizedOrigins: [resourceReview.targetOrigin],
+                authorizationBasis: "Reviewed module source observation \(resourceReview.reviewMarker) \(resourceReview.sourceObservationRef) \(resourceReview.nativeResourceManifestDigest)",
+                allowedWorkflows: [workflow], disclosureAttestation: true,
+                maxAccountsPerService: 0, ttlDays: 1
+            )
+            let value = try await client.observeH1ModuleResources(
+                programHandle: handle, review: resourceReview, envelopeId: signed.envelopeId
+            )
+            guard programHandle == handle, pageURL == page,
+                  self.resourceReview?.nativeResourceManifestDigest == resourceReview.nativeResourceManifestDigest,
+                  value.reviewRef == observedReview.reviewRef, value.sourceURL == page,
+                  value.observationStatus == "native_module_resources_observed" else {
+                throw FoundryAPIError.decodingFailed("Module observation changed; review the page again")
+            }
+            observation = value
+            self.resourceReview = nil
+            let candidates = Set((value.resourceCandidates ?? []).map { $0.id })
+            selected.formIntersection(candidates)
+            message = "Module dependencies observed. Select and review the resources this page needs."
         } catch { message = error.localizedDescription }
     }
 }

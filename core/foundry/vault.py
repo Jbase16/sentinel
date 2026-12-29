@@ -737,6 +737,7 @@ class PersonaVault:
                 "krisp_stage_user_profile_bearer",
                 "cookie_only_xhr_login_redirect",
                 "doppler_hydration_cookie",
+                "airtable_hydration_cookie",
             }
             or not isinstance(profile_ref, str)
             or re.fullmatch(

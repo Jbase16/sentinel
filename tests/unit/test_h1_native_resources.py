@@ -14,7 +14,8 @@ from core.bounty.h1_client import (
     H1ScopeExclusionsSnapshot, HackerOneClient,
 )
 from core.bounty.h1_native_resources import (
-    authorize_native_resource_manifest, exact_native_resource_url,
+    MAX_NATIVE_RESOURCES, authorize_native_resource_manifest, exact_native_resource_url,
+    exact_native_page_url, native_page_scope_url,
     native_resource_manifest_digest, review_native_resource_manifest,
     validate_native_resource_manifest,
 )
@@ -33,6 +34,28 @@ def _manifest(marker="h1_active_review_sha256:" + "a" * 64):
         "source_url": SOURCE, "document_sha256": "b" * 64,
         "resources": [{"url": RESOURCE, "resource_type": "script", "top_page_url": SOURCE}],
     }
+
+
+def _dependency_manifest(marker="h1_active_review_sha256:" + "a" * 64):
+    manifest = _manifest(marker)
+    manifest["schema_version"] = 2
+    manifest["resources"][0]["permission_basis"] = "h1_scope"
+    manifest["resources"].append({
+        "url": "https://cdn.vendor.com/runtime.js", "resource_type": "script",
+        "top_page_url": SOURCE, "permission_basis": "observed_page_dependency",
+    })
+    return manifest
+
+
+def _context_manifest(marker="h1_active_review_sha256:" + "a" * 64):
+    manifest = _manifest(marker)
+    manifest["schema_version"] = 3
+    manifest["resources"][0]["permission_basis"] = "h1_scope"
+    manifest["page_contexts"] = [
+        {"source_url": SOURCE, "document_sha256": manifest["document_sha256"]},
+        {"source_url": SOURCE + "?email=owned+test@example.test#name_and_password", "document_sha256": "c" * 64},
+    ]
+    return manifest
 
 
 def _snapshot(monkeypatch, *, denied=(), eligible=True):
@@ -121,10 +144,23 @@ def test_duplicate_and_oversized_resource_lists_are_rejected():
     for resources in (
         _manifest()["resources"] * 2,
         [{"url": f"https://static.example.test/{i}.js", "resource_type": "script", "top_page_url": SOURCE}
-         for i in range(33)],
+         for i in range(MAX_NATIVE_RESOURCES + 1)],
     ):
         with pytest.raises(ValueError):
             validate_native_resource_manifest(_manifest() | {"resources": resources})
+
+
+def test_large_exact_module_manifest_keeps_count_and_serialized_byte_bounds():
+    resources = [
+        {"url": f"https://static.example.test/chunk-{i}.js", "resource_type": "script", "top_page_url": SOURCE}
+        for i in range(MAX_NATIVE_RESOURCES)
+    ]
+    manifest = _manifest() | {"resources": resources}
+    assert len(validate_native_resource_manifest(manifest)["resources"]) == 512
+    for item in resources:
+        item["url"] += "?version=" + "a" * 400
+    with pytest.raises(ValueError, match="too_large"):
+        validate_native_resource_manifest(manifest)
 
 
 def test_resource_review_preserves_navigation_and_requires_signed_digest(monkeypatch):
@@ -164,3 +200,205 @@ def test_manifest_policy_program_and_origin_drift_are_rejected(monkeypatch):
     ):
         with pytest.raises(ValueError, match="binding_invalid"):
             review_native_resource_manifest(manifest | change, snapshot)
+
+
+def test_page_dependency_requires_exact_signed_basis_and_never_grants_target_scope(monkeypatch):
+    snapshot = _snapshot(monkeypatch)
+    manifest = _dependency_manifest(snapshot.required_basis_marker)
+    token = native_resource_manifest_digest(manifest)
+    envelope = _envelope(snapshot, token=token)
+    resource = manifest["resources"][1]
+    assert not snapshot.allows_native_resource(resource["url"])
+    assert authorize_native_resource_manifest(manifest, snapshot, envelope) == manifest
+    assert not snapshot.admit(envelope).allows(resource["url"])
+    assert envelope.authorized_origins == [ORIGIN]
+    assert snapshot.admit(envelope).allows(SOURCE)
+    with pytest.raises(ValueError, match="not_authorized"):
+        authorize_native_resource_manifest(manifest, snapshot, _envelope(snapshot))
+    changed = copy.deepcopy(manifest)
+    changed["resources"][1]["url"] += "?v=2"
+    with pytest.raises(ValueError, match="not_authorized"):
+        authorize_native_resource_manifest(changed, snapshot, envelope)
+    changed = copy.deepcopy(manifest)
+    changed["resources"][0]["permission_basis"] = "observed_page_dependency"
+    changed["resources"][0]["url"] = "https://cdn.other.com/styles.css"
+    with pytest.raises(ValueError, match="not_authorized"):
+        authorize_native_resource_manifest(changed, snapshot, envelope)
+
+
+def test_page_dependency_does_not_relax_scope_for_source_or_other_resources(monkeypatch):
+    snapshot = _snapshot(monkeypatch, eligible=False)
+    manifest = _dependency_manifest(snapshot.required_basis_marker)
+    with pytest.raises(ValueError, match="outside_scope"):
+        review_native_resource_manifest(manifest, snapshot)
+    snapshot = _snapshot(monkeypatch)
+    scope_allows = snapshot.allows_native_resource
+    monkeypatch.setattr(type(snapshot), "allows_native_resource", lambda _self, url:
+        url != SOURCE and scope_allows(url))
+    manifest = _dependency_manifest(snapshot.required_basis_marker)
+    with pytest.raises(ValueError, match="outside_scope"):
+        review_native_resource_manifest(manifest, snapshot)
+
+
+@pytest.mark.parametrize("url", [
+    "https://localhost/runtime.js", "https://local/runtime.js",
+    "https://127.0.0.1/runtime.js", "https://192.168.1.5/runtime.js",
+    "https://8.8.8.8/runtime.js", "https://[::1]/runtime.js",
+    "https://cdn.vendor.test/runtime.js", "https://cdn.vendor.local/runtime.js",
+    "https://cdn.vendor.internal/runtime.js", "https://cdn.vendor.onion/runtime.js",
+    "https://cdn.vendor.invalid/runtime.js", "https://cdn.vendor.example/runtime.js",
+    "https://cdn.vendor.com:8443/runtime.js", "https://cdn.123/runtime.js",
+])
+def test_page_dependency_requires_public_dns_name(url):
+    manifest = _dependency_manifest()
+    manifest["resources"][1]["url"] = url
+    with pytest.raises(ValueError, match="dependency_not_public"):
+        validate_native_resource_manifest(manifest)
+
+
+@pytest.mark.parametrize("change", [
+    {"permission_basis": "page_declared"}, {"permission_basis": True},
+    {"permission_basis": None}, {"permission_basis": []}, {"extra": "value"},
+])
+def test_page_dependency_basis_and_shape_are_strict(change):
+    manifest = _dependency_manifest()
+    manifest["resources"][1].update(change)
+    with pytest.raises(ValueError, match="manifest_invalid"):
+        validate_native_resource_manifest(manifest)
+
+
+def test_v2_requires_an_explicit_dependency_and_v1_rejects_permission_fields():
+    manifest = _dependency_manifest()
+    manifest["resources"][1]["permission_basis"] = "h1_scope"
+    with pytest.raises(ValueError, match="manifest_invalid"):
+        validate_native_resource_manifest(manifest)
+    manifest = _manifest()
+    manifest["resources"][0]["permission_basis"] = "observed_page_dependency"
+    with pytest.raises(ValueError, match="manifest_invalid"):
+        validate_native_resource_manifest(manifest)
+
+
+def test_page_dependency_rejects_scope_marker_drift(monkeypatch):
+    snapshot = _snapshot(monkeypatch)
+    manifest = _dependency_manifest(snapshot.required_basis_marker)
+    manifest["h1_review_marker"] = "h1_active_review_sha256:" + "0" * 64
+    with pytest.raises(ValueError, match="binding_invalid"):
+        review_native_resource_manifest(manifest, snapshot)
+
+
+def test_v3_exact_page_contexts_are_signed_without_expanding_resource_urls(monkeypatch):
+    snapshot = _snapshot(monkeypatch)
+    manifest = _context_manifest(snapshot.required_basis_marker)
+    envelope = _envelope(snapshot, token=native_resource_manifest_digest(manifest))
+    assert authorize_native_resource_manifest(manifest, snapshot, envelope) == manifest
+    for field, value in (
+        ("source_url", SOURCE + "?email=other@example.test#name_and_password"),
+        ("document_sha256", "d" * 64),
+    ):
+        changed = copy.deepcopy(manifest)
+        changed["page_contexts"][1][field] = value
+        with pytest.raises(ValueError, match="not_authorized"):
+            authorize_native_resource_manifest(changed, snapshot, envelope)
+    changed = copy.deepcopy(manifest)
+    changed["resources"][0]["url"] += "#name_and_password"
+    with pytest.raises(ValueError, match="resource_url_invalid"):
+        validate_native_resource_manifest(changed)
+    assert exact_native_page_url(manifest["page_contexts"][1]["source_url"]).endswith("#name_and_password")
+    assert native_page_scope_url(manifest["page_contexts"][1]["source_url"]) == SOURCE + "?email=owned+test@example.test"
+
+
+@pytest.mark.parametrize("mutation", ["missing_primary", "wrong_primary_hash", "duplicate", "different_origin", "too_many", "missing_basis", "extra_key"])
+def test_v3_context_shape_and_primary_binding_are_strict(mutation):
+    manifest = _context_manifest()
+    if mutation == "missing_primary":
+        manifest["page_contexts"].reverse()
+    elif mutation == "wrong_primary_hash":
+        manifest["page_contexts"][0]["document_sha256"] = "e" * 64
+    elif mutation == "duplicate":
+        manifest["page_contexts"][1]["source_url"] = SOURCE
+    elif mutation == "different_origin":
+        manifest["page_contexts"][1]["source_url"] = "https://static.example.test/signup#next"
+    elif mutation == "too_many":
+        manifest["page_contexts"] += [{"source_url": SOURCE + f"#step{i}", "document_sha256": "f" * 64} for i in range(7)]
+    elif mutation == "missing_basis":
+        del manifest["resources"][0]["permission_basis"]
+    else:
+        manifest["page_contexts"][1]["allow_all_queries"] = True
+    with pytest.raises(ValueError):
+        validate_native_resource_manifest(manifest)
+
+
+@pytest.mark.parametrize("page", [SOURCE + "#", SOURCE + "#next#other", SOURCE + "#next space", SOURCE + "#next%20step"])
+def test_exact_page_context_rejects_ambiguous_or_unmodeled_forms(page):
+    with pytest.raises(ValueError, match="page_url_invalid"):
+        exact_native_page_url(page)
+
+
+def test_v3_contexts_keep_current_http_path_and_query_scope(monkeypatch):
+    snapshot = _snapshot(monkeypatch)
+    manifest = _context_manifest(snapshot.required_basis_marker)
+    denied = native_page_scope_url(manifest["page_contexts"][1]["source_url"])
+    allows = snapshot.allows_native_resource
+    seen = []
+
+    def current_scope(_self, url):
+        seen.append(url)
+        return url != denied and allows(url)
+
+    monkeypatch.setattr(type(snapshot), "allows_native_resource", current_scope)
+    with pytest.raises(ValueError, match="outside_scope"):
+        review_native_resource_manifest(manifest, snapshot)
+    assert denied in seen
+    assert all("#" not in url for url in seen)
+
+
+def test_page_query_encoded_plus_remains_exact_and_distinct_from_literal_plus(monkeypatch):
+    page = SOURCE + "?email=owned%2Btest@example.test#name_and_password"
+    assert exact_native_page_url(page) == page
+    assert native_page_scope_url(page) == SOURCE + "?email=owned%2Btest@example.test"
+    snapshot = _snapshot(monkeypatch)
+    manifest = _context_manifest(snapshot.required_basis_marker)
+    literal_digest = native_resource_manifest_digest(manifest)
+    manifest["page_contexts"][1]["source_url"] = page
+    assert native_resource_manifest_digest(manifest) != literal_digest
+    envelope = _envelope(snapshot, token=native_resource_manifest_digest(manifest))
+    assert authorize_native_resource_manifest(manifest, snapshot, envelope) == manifest
+    with pytest.raises(ValueError, match="resource_url_invalid"):
+        exact_native_resource_url(page.partition("#")[0])
+    for version in (1, 2):
+        old = _manifest() if version == 1 else _dependency_manifest()
+        old["source_url"] = page.partition("#")[0]
+        with pytest.raises(ValueError, match="resource_url_invalid"):
+            validate_native_resource_manifest(old)
+
+
+@pytest.mark.parametrize("query", [
+    "email=owned%2Btest%40example.test", "name=Owned%20Test",
+    "value=path%2Fpart%26key%3Dvalue%23fragment", "name=%C3%A9", "value=%FF",
+    "value=%5Bitem%5D",
+])
+def test_page_query_canonical_escapes_remain_exact(query):
+    page = SOURCE + "?" + query + "#next"
+    assert exact_native_page_url(page) == page
+    assert native_page_scope_url(page) == SOURCE + "?" + query
+    with pytest.raises(ValueError, match="resource_url_invalid"):
+        exact_native_resource_url(page.partition("#")[0])
+
+
+@pytest.mark.parametrize("page", [
+    SOURCE + "?email=owned%2btest@example.test#next",
+    SOURCE + "?email=owned%252Btest@example.test#next",
+    SOURCE + "?value=%25#next", SOURCE + "?value=%00#next",
+    SOURCE + "?value=%0A#next", SOURCE + "?value=%7F#next",
+    SOURCE + "?value=%#next", SOURCE + "?value=%2#next",
+    SOURCE + "?value=%GG#next", SOURCE + "?value=%c3%A9#next",
+    SOURCE + "?value=raw space#next", SOURCE + "?value=é#next",
+    SOURCE + "?value=[", SOURCE + "?value=]",
+    SOURCE + "?value=[#next", SOURCE + "?value=]#next",
+    SOURCE + "?#next",
+    SOURCE + "%2B?email=owned@example.test#next", SOURCE + "?email=owned@example.test#name%2Bpassword",
+    "https://app%2B.example.test/signup#next",
+])
+def test_page_query_escapes_reject_ambiguous_forms_and_other_url_components(page):
+    with pytest.raises(ValueError, match="page_url_invalid"):
+        exact_native_page_url(page)

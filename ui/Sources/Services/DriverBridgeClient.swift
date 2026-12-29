@@ -391,6 +391,16 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
                         ])
                     }
                     result = try await browser.h1PageResourceSnapshot(expectedPageURL: pageURL)
+                case "h1_page_render_diagnostics":
+                    let browser = try getBrowser()
+                    guard let pageURL = args["page_url"] as? String,
+                          dict["session_id"] as? String == browser.eventSessionId,
+                          !browser.eventSessionId.isEmpty else {
+                        throw NSError(domain: "SND", code: 409, userInfo: [
+                            NSLocalizedDescriptionKey: "Native rendering diagnostic session changed"
+                        ])
+                    }
+                    result = try await browser.h1PageRenderDiagnostics(expectedPageURL: pageURL)
                 case "h1_signup_readiness_snapshot":
                     let browser = try getBrowser()
                     guard let pageURL = args["page_url"] as? String,

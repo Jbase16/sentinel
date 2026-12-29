@@ -1056,7 +1056,20 @@ public struct FoundryH1ResourceCandidate: Codable, Identifiable {
     public let resourceType: String
     public let topPageURL: String
     public let scopeEligible: Bool
+    public let deferred: Bool?
     public var id: String { resourceType + ":" + url }
+    public var isDeferred: Bool { deferred ?? false }
+    public var isInScopeStartupResource: Bool { scopeEligible && !isDeferred }
+    public init(
+        url: String, resourceType: String, topPageURL: String,
+        scopeEligible: Bool, deferred: Bool? = nil
+    ) {
+        self.url = url
+        self.resourceType = resourceType
+        self.topPageURL = topPageURL
+        self.scopeEligible = scopeEligible
+        self.deferred = deferred
+    }
     public var requestValue: [String: String] {
         ["url": url, "resource_type": resourceType, "top_page_url": topPageURL]
     }
@@ -1065,6 +1078,7 @@ public struct FoundryH1ResourceCandidate: Codable, Identifiable {
         case resourceType = "resource_type"
         case topPageURL = "top_page_url"
         case scopeEligible = "scope_eligible"
+        case deferred
     }
 }
 
@@ -1075,6 +1089,8 @@ public struct FoundryH1ResourceReview: Codable {
     public let targetOrigin: String
     public let sourceObservationRef: String
     public let accountCreationAuthority: Bool
+    public let moduleObservationWorkflow: String?
+    public let additionalContextObservationRefs: [String]?
     public var manifestValue: [String: Any] {
         nativeResourceManifest.mapValues { $0.value }
     }
@@ -1085,6 +1101,8 @@ public struct FoundryH1ResourceReview: Codable {
         case targetOrigin = "target_origin"
         case sourceObservationRef = "source_observation_ref"
         case accountCreationAuthority = "account_creation_authority"
+        case moduleObservationWorkflow = "module_observation_workflow"
+        case additionalContextObservationRefs = "additional_context_observation_refs"
     }
 }
 
@@ -1231,6 +1249,13 @@ public struct FoundrySignupJob: Codable, Identifiable {
     public let nativeSessionId: String?
 
     public var id: String { jobId }
+    // Display defaults only; the backend review binds the actual H1 program and origin.
+    public var airtableVerificationDefaults: (url: String, emailPointer: String, authMode: String)? {
+        guard serviceHandle == "airtable-staging-signup" else { return nil }
+        return ("https://staging.airtable.com/",
+                "/resolveLiveappDataPromise/rawUsers/{sessionUserId}/email",
+                "airtable_hydration_cookie")
+    }
 
     enum CodingKeys: String, CodingKey {
         case jobId = "job_id"
@@ -1239,6 +1264,44 @@ public struct FoundrySignupJob: Codable, Identifiable {
         case serviceHandle = "service_handle"
         case state, error
         case nativeSessionId = "native_session_id"
+    }
+}
+
+public struct FoundryH1EmailConfirmationReview: Codable {
+    public let profileRef: String
+    public let workflow: String
+    public let reviewMarker: String
+    public let targetOrigin: String
+    public let targetHandle: String
+    public let researcherIdentity: String
+    public let personaId: String
+    public let pendingWindowId: String
+    public let confirmationEndpoint: String
+
+    enum CodingKeys: String, CodingKey {
+        case profileRef = "profile_ref"
+        case workflow
+        case reviewMarker = "review_marker"
+        case targetOrigin = "target_origin"
+        case targetHandle = "target_handle"
+        case researcherIdentity = "researcher_identity"
+        case personaId = "persona_id"
+        case pendingWindowId = "pending_window_id"
+        case confirmationEndpoint = "confirmation_endpoint"
+    }
+}
+
+public struct FoundryH1EmailConfirmationResult: Codable {
+    public let jobId: String
+    public let outcome: String
+    public let receiptId: String
+    public let accountVerified: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case jobId = "job_id"
+        case outcome
+        case receiptId = "receipt_id"
+        case accountVerified = "account_verified"
     }
 }
 
@@ -1332,8 +1395,11 @@ public final class FoundryAPIClient {
         catch { throw FoundryAPIError.networkError("\(error)") }
     }
 
-    private func postJSON<T: Decodable>(_ path: String, body: [String: Any], as: T.Type) async throws -> T {
+    private func postJSON<T: Decodable>(
+        _ path: String, body: [String: Any], as: T.Type, timeout: TimeInterval? = nil
+    ) async throws -> T {
         var req = authed(path, method: "POST")
+        if let timeout { req.timeoutInterval = timeout }
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         return try await send(req, as: T.self)
@@ -1435,18 +1501,51 @@ public final class FoundryAPIClient {
 
     public func reviewH1PageResources(
         programHandle: String, observationRef: String,
-        resources: [FoundryH1ResourceCandidate]
+        resources: [FoundryH1ResourceCandidate],
+        approvedPageDependencyIDs: Set<String> = [],
+        additionalContextObservationRefs: [String] = []
     ) async throws -> FoundryH1ResourceReview {
-        guard !resources.isEmpty, resources.count <= 32,
-              resources.allSatisfy({ $0.scopeEligible }) else {
-            throw FoundryAPIError.decodingFailed("Select observed resources covered by the program scope")
+        let dependencyIDs = Set(resources.filter { !$0.scopeEligible }.map { $0.id })
+        guard !resources.isEmpty, resources.count <= 512,
+              dependencyIDs == approvedPageDependencyIDs,
+              additionalContextObservationRefs.count <= 7,
+              Set(additionalContextObservationRefs).count == additionalContextObservationRefs.count,
+              !additionalContextObservationRefs.contains(observationRef) else {
+            throw FoundryAPIError.decodingFailed("Explicitly approve each observed page dependency outside the target scope")
+        }
+        let selected = resources.map { resource -> [String: String] in
+            var value = resource.requestValue
+            if !dependencyIDs.isEmpty {
+                value["permission_basis"] = resource.scopeEligible ? "h1_scope" : "observed_page_dependency"
+            }
+            return value
         }
         return try await postJSON(
             "/v1/foundry/h1-signup-entry/resources/review",
             body: ["h1_program_handle": programHandle,
                    "source_observation_ref": observationRef,
-                   "resources": resources.map { $0.requestValue }],
+                   "resources": selected,
+                   "additional_context_observation_refs": additionalContextObservationRefs],
             as: FoundryH1ResourceReview.self
+        )
+    }
+
+    public func observeH1ModuleResources(
+        programHandle: String, review: FoundryH1ResourceReview, envelopeId: String
+    ) async throws -> FoundryH1SignupEntryObservation {
+        guard review.moduleObservationWorkflow != nil,
+              review.manifestValue["h1_program_handle"] as? String == programHandle,
+              !review.accountCreationAuthority else {
+            throw FoundryAPIError.decodingFailed("A native page resource review is required for module observation")
+        }
+        return try await postJSON(
+            "/v1/foundry/h1-signup-entry/resources/observe-modules",
+            body: ["h1_program_handle": programHandle,
+                   "source_observation_ref": review.sourceObservationRef,
+                   "native_resource_manifest": review.manifestValue,
+                   "native_resource_manifest_digest": review.nativeResourceManifestDigest,
+                   "envelope_id": envelopeId],
+            as: FoundryH1SignupEntryObservation.self, timeout: 900
         )
     }
 
@@ -2117,6 +2216,54 @@ public final class FoundryAPIClient {
 
     public func listSignupJobs() async throws -> [FoundrySignupJob] {
         try await send(authed("/v1/foundry/signup"), as: [FoundrySignupJob].self)
+    }
+
+    public func reviewH1SignupEmailConfirmation(
+        jobId: String, confirmationURL: String
+    ) async throws -> FoundryH1EmailConfirmationReview {
+        do {
+            let result = try await postJSON(
+                "/v1/foundry/signup/\(jobId)/email-confirmation-review",
+                body: ["confirmation_url": confirmationURL],
+                as: FoundryH1EmailConfirmationReview.self
+            )
+            guard result.targetHandle == "airtable",
+                  result.targetOrigin == "https://staging.airtable.com",
+                  result.confirmationEndpoint == "https://staging.airtable.com/auth/verifyEmail" else {
+                throw FoundryAPIError.decodingFailed("Email confirmation review changed")
+            }
+            return result
+        } catch FoundryAPIError.httpError(let code, _) {
+            // Server validation bodies can contain the submitted secret link.
+            throw FoundryAPIError.httpError(code: code, message: "Email confirmation review was refused.")
+        } catch {
+            throw FoundryAPIError.networkError("Email confirmation review could not be completed.")
+        }
+    }
+
+    public func confirmH1SignupEmail(
+        jobId: String, confirmationURL: String, profileRef: String, envelopeId: String
+    ) async throws -> FoundryH1EmailConfirmationResult {
+        do {
+            let result = try await postJSON(
+                "/v1/foundry/signup/\(jobId)/confirm-email",
+                body: ["confirmation_url": confirmationURL,
+                       "profile_ref": profileRef, "envelope_id": envelopeId],
+                as: FoundryH1EmailConfirmationResult.self
+            )
+            guard result.jobId == jobId, !result.accountVerified,
+                  ["submitted", "already_confirmed"].contains(result.outcome),
+                  result.receiptId.range(
+                    of: "^h1_email_confirmation_receipt:[0-9a-f]{64}\\z", options: .regularExpression
+                  ) != nil else {
+                throw FoundryAPIError.decodingFailed("Email confirmation result changed")
+            }
+            return result
+        } catch FoundryAPIError.httpError(let code, _) {
+            throw FoundryAPIError.httpError(code: code, message: "Email confirmation was refused.")
+        } catch {
+            throw FoundryAPIError.networkError("Email confirmation could not be completed.")
+        }
     }
 
     public func reviewH1SignupAccount(

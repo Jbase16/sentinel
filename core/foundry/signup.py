@@ -567,7 +567,7 @@ class SignupOrchestrator:
                     raise RuntimeError("H1 active review changed before replay")
                 current.admit(persisted_envelope)
                 from core.bounty.h1_native_resources import (
-                    authorize_native_resource_manifest,
+                    authorize_native_resource_manifest, native_resource_scope_url,
                 )
                 from core.foundry.h1_staged_signup import h1_signup_resource_manifest
 
@@ -703,7 +703,8 @@ class SignupOrchestrator:
                         resource_manifest, current, persisted_envelope,
                     )
                 if any(
-                    not isinstance(step.url, str) or not admission.allows(step.url)
+                    not isinstance(step.url, str)
+                    or not admission.allows(native_resource_scope_url(step.url, resource_manifest))
                     for step in recipe.steps if step.kind is StepKind.NAVIGATE
                 ):
                     raise RuntimeError("H1 signup navigation left scope before submit")

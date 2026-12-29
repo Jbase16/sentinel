@@ -8051,6 +8051,7 @@ async def start_signup_endpoint(
         )
         from core.bounty.h1_attribution import required_per_request_header
         from core.bounty.h1_client import HackerOneClient
+        from core.bounty.h1_native_resources import native_resource_scope_url
         from core.foundry.vault import PersonaVault
 
         persona = PersonaVault().get_persona(req.persona_id)
@@ -8097,7 +8098,7 @@ async def start_signup_endpoint(
                 credential_username=credential_username,
             )
             or not all(
-                admission.allows(step.url)
+                admission.allows(native_resource_scope_url(step.url, resource_manifest))
                 for step in recipe.steps
                 if step.kind is StepKind.NAVIGATE and step.url is not None
             )

@@ -80,8 +80,11 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     private var closeObservers: [() -> Void] = []
     private var didNotifyClose = false
     
-    // For waiting on navigation
-    private var navigationContinuation: CheckedContinuation<Void, Error>?
+    // Delegate callbacks from a superseded click/load must not settle a newer
+    // driver navigation. Keep its WebKit identity paired with the waiter.
+    private var pendingNavigation: (
+        navigation: WKNavigation, continuation: CheckedContinuation<Void, Error>
+    )?
     private var networkCapturePersonaId = ""
     private var networkCaptureSessionId = ""
     private var networkCaptureEnabled = false
@@ -94,6 +97,9 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     private var challengeResourceProfile: String?
     private var challengePageURL: String?
     private var nativeResourceManifest: GhostNativeResourceManifest?
+    private var nativeRenderDiagnosticInstalled = false
+    private var nativeRenderDiagnosticEvents: [[String: String]] = []
+    private var nativeRenderDiagnosticLimitReached = false
     private var challengeResourceDiagnosticCount = 0
     private var krispRecaptchaProbeStarted = false
     private var krispRecaptchaSubframes: [[String: String]] = []
@@ -288,13 +294,19 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     }
     
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        let continuation = navigationContinuation
-        navigationContinuation = nil
+        let continuation = takePendingNavigation(matching: navigation)
         finishOwnedCreationNavigationIfPresent()
         emitRecordedNavigationIfEnabled()
         captureMainFrameIfEnabled {
             continuation?.resume()
         }
+    }
+
+    public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        // A click or form submission can replace the document without invoking
+        // navigate(). Keep the bounded trace scoped to the current document.
+        nativeRenderDiagnosticEvents.removeAll()
+        nativeRenderDiagnosticLimitReached = false
     }
 
     public func webView(
@@ -366,8 +378,18 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
             code: 403,
             userInfo: [NSLocalizedDescriptionKey: message]
         )
-        navigationContinuation?.resume(throwing: error)
-        navigationContinuation = nil
+        let continuation = pendingNavigation?.continuation
+        pendingNavigation = nil
+        continuation?.resume(throwing: error)
+    }
+
+    private func takePendingNavigation(
+        matching navigation: WKNavigation?
+    ) -> CheckedContinuation<Void, Error>? {
+        guard let navigation, let pending = pendingNavigation,
+              pending.navigation === navigation else { return nil }
+        pendingNavigation = nil
+        return pending.continuation
     }
 
     private func isAuthorizedNavigation(_ url: URL) -> Bool {
@@ -434,6 +456,7 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
             }
             if lockdownMode {
                 scanLockdownRequired = true
+                if origins.count == 1 { installNativeRenderDiagnostic() }
             }
             return
         }
@@ -443,11 +466,23 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
         }
         if lockdownMode {
             scanLockdownRequired = true
+            if origins.count == 1 { installNativeRenderDiagnostic() }
         }
         authorizedNavigationOrigins = origins
         challengeResourceProfile = requestedProfile
         challengePageURL = requestedPageURL
         nativeResourceManifest = manifest
+    }
+
+    private func installNativeRenderDiagnostic() {
+        guard !nativeRenderDiagnosticInstalled else { return }
+        nativeRenderDiagnosticInstalled = true
+        let controller = webView.configuration.userContentController
+        controller.add(self, name: "sndNativeRenderDiagnostic")
+        controller.addUserScript(WKUserScript(
+            source: GhostNativeRenderDiagnostic.observerJavascript,
+            injectionTime: .atDocumentStart, forMainFrameOnly: true
+        ))
     }
 
     private func installChallengeResourceDiagnostic() {
@@ -549,13 +584,11 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     }
     
     public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        navigationContinuation?.resume(throwing: error)
-        navigationContinuation = nil
+        takePendingNavigation(matching: navigation)?.resume(throwing: error)
     }
     
     public func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        navigationContinuation?.resume(throwing: error)
-        navigationContinuation = nil
+        takePendingNavigation(matching: navigation)?.resume(throwing: error)
     }
 
     private func captureMainFrameIfEnabled(completion: @escaping () -> Void) {
@@ -683,10 +716,16 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
                 ])
             }
         }
+        guard pendingNavigation == nil else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "A driver navigation is already pending"
+            ])
+        }
         return try await withCheckedThrowingContinuation { continuation in
             self.mainFrameResponseStatus = 0
             self.mainFrameCorrelationId = ""
-            self.navigationContinuation = continuation
+            self.nativeRenderDiagnosticEvents.removeAll()
+            self.nativeRenderDiagnosticLimitReached = false
             var request = URLRequest(url: nsurl)
             if let labCorrelationId {
                 request.setValue(labCorrelationId, forHTTPHeaderField: "X-Lab-Correlation-Id")
@@ -696,7 +735,13 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
                     h1ResearchUsername, forHTTPHeaderField: "X-HackerOne-Research"
                 )
             }
-            webView.load(request)
+            guard let navigation = webView.load(request) else {
+                continuation.resume(throwing: NSError(domain: "SND", code: 503, userInfo: [
+                    NSLocalizedDescriptionKey: "WebKit did not start the requested navigation"
+                ]))
+                return
+            }
+            self.pendingNavigation = (navigation, continuation)
         }
     }
     
@@ -1533,7 +1578,7 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
         guard scanLockdownRequired, authorizedNavigationOrigins.count == 1,
               let initialURL = webView.url,
               initialURL.absoluteString == expectedPageURL,
-              GhostNativeResourceManifest.canonicalURLOrigin(expectedPageURL)
+              GhostNativeResourceManifest.canonicalPageURLOrigin(expectedPageURL)
                 == authorizedNavigationOrigins.first else {
             throw NSError(domain: "SND", code: 409, userInfo: [
                 NSLocalizedDescriptionKey: "Native resource observation requires the exact locked page"
@@ -1550,6 +1595,28 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
         )
     }
 
+    public func h1PageRenderDiagnostics(expectedPageURL: String) async throws -> [String: Any] {
+        guard scanLockdownRequired, nativeRenderDiagnosticInstalled,
+              authorizedNavigationOrigins.count == 1,
+              let initialURL = webView.url, initialURL.absoluteString == expectedPageURL,
+              GhostNativeResourceManifest.canonicalPageURLOrigin(expectedPageURL)
+                == authorizedNavigationOrigins.first else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "Native rendering diagnostic requires the exact locked page"
+            ])
+        }
+        let raw = try await webView.evaluateJavaScript(GhostNativeRenderDiagnostic.snapshotJavascript)
+        guard webView.url == initialURL else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "Native rendering diagnostic page changed"
+            ])
+        }
+        return try GhostNativeRenderDiagnostic.snapshot(
+            raw, expectedPageURL: expectedPageURL, events: nativeRenderDiagnosticEvents,
+            eventLimitReached: nativeRenderDiagnosticLimitReached
+        )
+    }
+
     public func h1SignupReadinessSnapshot(
         expectedPageURL: String
     ) async throws -> [String: Any] {
@@ -1563,7 +1630,7 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
               (
                 challengeResourceProfile == GhostContentRulePolicy.recaptchaV3SignupProfile
                     && challengePageURL == expectedPageURL
-              ) || nativeResourceManifest?.sourceURL == expectedPageURL,
+              ) || nativeResourceManifest?.pageURLs.contains(expectedPageURL) == true,
               scanLockdownRequired else {
             throw NSError(domain: "SND", code: 409, userInfo: [
                 NSLocalizedDescriptionKey: "H1 signup readiness page changed"
@@ -2642,6 +2709,33 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     }
     
     public func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.name == "sndNativeRenderDiagnostic" {
+            let frame = message.frameInfo.securityOrigin
+            guard scanLockdownRequired, authorizedNavigationOrigins.count == 1,
+                  message.frameInfo.isMainFrame, let pageURL = webView.url,
+                  GhostNativeResourceManifest.canonicalPageURLOrigin(pageURL.absoluteString)
+                    == authorizedNavigationOrigins.first,
+                  GhostCaptureOrigin.admitsBridgeFrame(
+                    pageURL: pageURL, frameScheme: frame.protocol,
+                    frameHost: frame.host, framePort: frame.port
+                  ),
+                  let event = GhostNativeRenderDiagnostic.sanitizedEvent(
+                    message.body, expectedPageURL: pageURL.absoluteString
+                  ) else { return }
+            let eventLimit = event["kind"] == "resource"
+                ? GhostNativeRenderDiagnostic.maximumResourceEvents
+                : GhostNativeRenderDiagnostic.maximumRuntimeErrors
+            let eventCount = nativeRenderDiagnosticEvents.filter { $0["kind"] == event["kind"] }.count
+            guard eventCount < eventLimit else {
+                nativeRenderDiagnosticLimitReached = true
+                return
+            }
+            nativeRenderDiagnosticEvents.append(event)
+            if eventCount + 1 == eventLimit {
+                nativeRenderDiagnosticLimitReached = true
+            }
+            return
+        }
         if message.name == "sndChallengeResourceDiagnostic" {
             guard challengeResourceDiagnosticCount < 32,
                   let body = message.body as? [String: String],

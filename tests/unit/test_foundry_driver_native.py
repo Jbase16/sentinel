@@ -358,6 +358,35 @@ def test_h1_signup_readiness_uses_fixed_native_command(monkeypatch):
     }, 5.0)]
 
 
+@pytest.mark.parametrize("snapshot", [{"source_url": "https://owned.example.test/signup"}, None])
+@pytest.mark.parametrize("page", [
+    "https://owned.example.test/signup",
+    "https://owned.example.test/signup?email=owned+test@example.com#name_and_password",
+])
+def test_h1_render_diagnostics_use_fixed_command_and_exact_session(monkeypatch, snapshot, page):
+    from core.foundry.driver_native import GhostNativeDriver
+    from core.server.routers import driver as driver_router
+
+    sent = []
+
+    async def send_command(payload, *, timeout):
+        sent.append((payload, timeout))
+        return snapshot
+
+    monkeypatch.setattr(driver_router.node_manager, "send_command", send_command)
+    native = GhostNativeDriver("render-session")
+    if snapshot is None:
+        with pytest.raises(RuntimeError, match="render diagnostics unavailable"):
+            asyncio.run(native.h1_page_render_diagnostics(page))
+    else:
+        assert asyncio.run(native.h1_page_render_diagnostics(page)) == snapshot
+    payload, timeout = sent[0]
+    assert payload["command"] == "h1_page_render_diagnostics"
+    assert payload["session_id"] == "render-session"
+    assert payload["args"] == {"page_url": page}
+    assert timeout == 10.0
+
+
 def test_reviewed_krisp_profile_reaches_native_bridge_only_under_stage_lockdown(monkeypatch):
     from core.foundry.driver_native import GhostNativeDriver
     from core.foundry.krisp_stage_recipe import (

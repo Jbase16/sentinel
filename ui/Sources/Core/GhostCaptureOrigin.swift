@@ -8,6 +8,7 @@ struct GhostNativeResourceManifest {
     let digest: String
     let targetOrigin: String
     let sourceURL: String
+    let pageURLs: [String]
     let resources: [[String: String]]
 
     init(_ value: [String: Any], digest: String, origins: [String]) throws {
@@ -15,11 +16,11 @@ struct GhostNativeResourceManifest {
             "schema_version", "target_origin", "h1_review_marker", "source_url",
             "document_sha256", "h1_program_handle", "resources",
         ]
-        guard Set(value.keys) == keys,
-              let version = value["schema_version"] as? NSNumber,
+        guard let version = value["schema_version"] as? NSNumber,
               CFGetTypeID(version) != CFBooleanGetTypeID(),
               String(cString: version.objCType) != "d",
-              String(cString: version.objCType) != "f", version.intValue == 1,
+              String(cString: version.objCType) != "f", [1, 2, 3].contains(version.intValue),
+              Set(value.keys) == (version.intValue == 3 ? keys.union(["page_contexts"]) : keys),
               let target = value["target_origin"] as? String,
               origins == [target],
               let source = value["source_url"] as? String,
@@ -31,21 +32,49 @@ struct GhostNativeResourceManifest {
               let document = value["document_sha256"] as? String,
               document.range(of: "^[0-9a-f]{64}\\z", options: .regularExpression) != nil,
               let resources = value["resources"] as? [[String: String]],
-              (1...32).contains(resources.count),
-              let sourceOrigin = Self.canonicalURLOrigin(source),
+              (1...512).contains(resources.count),
+              let sourceOrigin = version.intValue == 3
+                ? Self.canonicalPageURLOrigin(source) : Self.canonicalURLOrigin(source),
               sourceOrigin == target else { throw Self.invalid() }
+        let pageURLs: [String]
+        if version.intValue == 3 {
+            guard let contexts = value["page_contexts"] as? [[String: String]],
+                  (2...8).contains(contexts.count),
+                  contexts.first == ["source_url": source, "document_sha256": document] else {
+                throw Self.invalid()
+            }
+            var seenPages = Set<String>()
+            for context in contexts {
+                guard Set(context.keys) == ["source_url", "document_sha256"],
+                      let page = context["source_url"], Self.canonicalPageURLOrigin(page) == target,
+                      let hash = context["document_sha256"],
+                      hash.range(of: "^[0-9a-f]{64}\\z", options: .regularExpression) != nil,
+                      seenPages.insert(page).inserted else { throw Self.invalid() }
+            }
+            pageURLs = contexts.map { $0["source_url"]! }
+        } else { pageURLs = [source] }
         var seen = Set<String>()
+        let resourceKeys: Set<String> = version.intValue == 1
+            ? ["url", "resource_type", "top_page_url"]
+            : ["url", "resource_type", "top_page_url", "permission_basis"]
         for resource in resources {
-            guard Set(resource.keys) == ["url", "resource_type", "top_page_url"],
+            guard Set(resource.keys) == resourceKeys,
                   let url = resource["url"],
                   let origin = Self.canonicalURLOrigin(url), origin != target,
                   let type = resource["resource_type"],
                   ["script", "style-sheet", "image", "font"].contains(type),
                   resource["top_page_url"] == source,
+                  version.intValue == 1 || ["h1_scope", "observed_page_dependency"]
+                    .contains(resource["permission_basis"] ?? ""),
+                  resource["permission_basis"] != "observed_page_dependency"
+                    || Self.isPublicPageDependency(url),
                   seen.insert(url + "\n" + type + "\n" + source).inserted else {
                 throw Self.invalid()
             }
         }
+        guard version.intValue != 2 || resources.contains(where: {
+            $0["permission_basis"] == "observed_page_dependency"
+        }) else { throw Self.invalid() }
         let encoded = try JSONSerialization.data(
             withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes]
         )
@@ -58,6 +87,7 @@ struct GhostNativeResourceManifest {
         self.digest = digest
         self.targetOrigin = target
         self.sourceURL = source
+        self.pageURLs = pageURLs
         self.resources = resources
     }
 
@@ -79,10 +109,201 @@ struct GhostNativeResourceManifest {
         return "https://\(host)\(port)"
     }
 
+    static func canonicalPageURLOrigin(_ raw: String) -> String? {
+        guard (1...2048).contains(raw.utf8.count) else { return nil }
+        let parts = raw.split(separator: "#", omittingEmptySubsequences: false)
+        guard parts.count <= 2, let base = parts.first else { return nil }
+        let queryParts = base.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let origin = canonicalURLOrigin(String(queryParts[0])),
+              parts.count == 1 || parts[1].range(
+                of: "^[A-Za-z0-9:/?@!$&'()*+,=._~\\[\\]-]+\\z", options: .regularExpression
+              ) != nil,
+              URLComponents(string: raw)?.url?.absoluteString == raw else { return nil }
+        if queryParts.count == 2 {
+            let query = queryParts[1]
+            guard query.range(
+                of: "^[A-Za-z0-9:/?@!$&'()*+,=._~%\\[\\]-]+\\z", options: .regularExpression
+            ) != nil else { return nil }
+            let bytes = Array(query.utf8)
+            func hex(_ byte: UInt8) -> UInt8? {
+                if (48...57).contains(byte) { return byte - 48 }
+                if (65...70).contains(byte) { return byte - 55 }
+                return nil
+            }
+            var index = 0
+            while index < bytes.count {
+                if bytes[index] == 37 {
+                    guard index + 2 < bytes.count,
+                          let high = hex(bytes[index + 1]), let low = hex(bytes[index + 2]) else { return nil }
+                    let decoded = high * 16 + low
+                    guard decoded >= 32, decoded != 127, decoded != 37 else { return nil }
+                    index += 3
+                } else { index += 1 }
+            }
+        }
+        return origin
+    }
+
+    private static func isPublicPageDependency(_ raw: String) -> Bool {
+        guard let url = URLComponents(string: raw), url.port == nil,
+              let host = url.host, host.count <= 253 else { return false }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+        guard labels.count >= 2, let suffix = labels.last,
+              !["localhost", "local", "localdomain", "internal", "test", "invalid",
+                "example", "onion", "home", "lan"].contains(suffix),
+              suffix.range(of: "^[a-z]{2,63}\\z", options: .regularExpression) != nil else { return false }
+        return labels.allSatisfy {
+            $0.range(of: "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\z", options: .regularExpression) != nil
+        }
+    }
+
     private static func invalid() -> NSError {
         NSError(domain: "SND", code: 400, userInfo: [
             NSLocalizedDescriptionKey: "Invalid native resource manifest binding"
         ])
+    }
+}
+
+/// Bounded rendering diagnostics are observations, never resource permission.
+/// Error messages, DOM text, input values, and URL queries are not retained.
+enum GhostNativeRenderDiagnostic {
+    static let maximumResourceEvents = 64
+    static let maximumRuntimeErrors = 16
+    static let maximumEvents = maximumResourceEvents + maximumRuntimeErrors
+    static let observerJavascript = """
+    (() => {
+        const bridge = window.webkit?.messageHandlers?.sndNativeRenderDiagnostic;
+        if (!bridge) return;
+        let resourceCount = 0;
+        let runtimeCount = 0;
+        const post = value => {
+            if (value.kind === 'resource' && resourceCount++ >= 64) return;
+            if (value.kind === 'runtime' && runtimeCount++ >= 16) return;
+            bridge.postMessage({...value, source_url: document.URL});
+        };
+        const dependency = message => {
+            if (/jQuery|\\$ is not defined|variable: \\$/.test(message)) return 'jquery';
+            if (/regeneratorRuntime/.test(message)) return 'regenerator_runtime';
+            if (/ReactDOM/.test(message)) return 'react_dom';
+            if (/React/.test(message)) return 'react';
+            if (/Promise/.test(message)) return 'promise';
+            return 'unknown';
+        };
+        const resource = event => {
+            const element = event.target;
+            let type;
+            if (element instanceof HTMLScriptElement) type = 'script';
+            else if (element instanceof HTMLImageElement) type = 'image';
+            else if (element instanceof HTMLLinkElement && (element.relList.contains('modulepreload') ||
+                (element.relList.contains('preload') && element.as === 'script'))) type = 'script';
+            else if (element instanceof HTMLLinkElement && element.relList.contains('stylesheet'))
+                type = 'style-sheet';
+            else if (element instanceof HTMLLinkElement && element.as === 'font') type = 'font';
+            else return false;
+            const rawURL = element.src || element.href;
+            if (typeof rawURL !== 'string' || rawURL.length === 0) return true;
+            try {
+                const url = new URL(rawURL, document.baseURI);
+                if (url.protocol !== 'https:' || url.username || url.password) return true;
+                post({kind: 'resource', event: event.type, resource_type: type,
+                      url: url.origin + url.pathname});
+            } catch (_) {}
+            return true;
+        };
+        document.addEventListener('load', resource, true);
+        window.addEventListener('error', event => {
+            if (resource(event)) return;
+            const message = typeof event.message === 'string' ? event.message.slice(0, 512) : '';
+            const name = event.error?.name;
+            const categories = {ReferenceError: 'reference_error', TypeError: 'type_error',
+                SyntaxError: 'syntax_error', SecurityError: 'security_error'};
+            post({kind: 'runtime', category: categories[name] || 'runtime_error',
+                  dependency: dependency(message)});
+        }, true);
+        window.addEventListener('unhandledrejection', event => {
+            const message = typeof event.reason?.message === 'string'
+                ? event.reason.message.slice(0, 512) : '';
+            post({kind: 'runtime', category: 'promise_rejection', dependency: dependency(message)});
+        });
+        window.addEventListener('securitypolicyviolation', () => {
+            post({kind: 'runtime', category: 'content_security_policy', dependency: 'unknown'});
+        });
+    })();
+    """
+
+    static let snapshotJavascript = """
+    (() => ({source_url: document.URL, ready_state: document.readyState,
+        form_count: Math.min(document.forms.length, 64),
+        input_count: Math.min(document.querySelectorAll('input').length, 64),
+        globals: {jquery: typeof window.jQuery === 'function',
+            regenerator_runtime: typeof window.regeneratorRuntime === 'object',
+            react: typeof window.React === 'object', react_dom: typeof window.ReactDOM === 'object'}
+    }))();
+    """
+
+    static func sanitizedEvent(_ raw: Any, expectedPageURL: String) -> [String: String]? {
+        guard let value = raw as? [String: String],
+              value["source_url"] == expectedPageURL,
+              GhostNativeResourceManifest.canonicalPageURLOrigin(expectedPageURL) != nil else { return nil }
+        if value["kind"] == "resource" {
+            guard Set(value.keys) == ["source_url", "kind", "event", "url", "resource_type"],
+                  ["load", "error"].contains(value["event"] ?? ""),
+                  ["script", "style-sheet", "image", "font"].contains(value["resource_type"] ?? ""),
+                  let rawURL = value["url"],
+                  GhostNativeResourceManifest.canonicalURLOrigin(rawURL) != nil,
+                  var url = URLComponents(string: rawURL) else { return nil }
+            url.query = nil
+            guard let sanitizedURL = url.string else { return nil }
+            var result = value
+            result["url"] = sanitizedURL
+            return result
+        }
+        guard Set(value.keys) == ["source_url", "kind", "category", "dependency"],
+              value["kind"] == "runtime",
+              ["reference_error", "type_error", "syntax_error", "security_error", "runtime_error",
+               "promise_rejection", "content_security_policy"].contains(value["category"] ?? ""),
+              ["jquery", "regenerator_runtime", "react", "react_dom", "promise", "unknown"]
+                .contains(value["dependency"] ?? "") else { return nil }
+        return value
+    }
+
+    static func snapshot(
+        _ raw: Any?, expectedPageURL: String, events: [[String: String]], eventLimitReached: Bool
+    ) throws -> [String: Any] {
+        guard GhostNativeResourceManifest.canonicalPageURLOrigin(expectedPageURL) != nil,
+              let value = raw as? [String: Any],
+              Set(value.keys) == ["source_url", "ready_state", "form_count", "input_count", "globals"],
+              value["source_url"] as? String == expectedPageURL,
+              let readyState = value["ready_state"] as? String,
+              ["loading", "interactive", "complete"].contains(readyState),
+              let forms = value["form_count"] as? Int, (0...64).contains(forms),
+              let inputs = value["input_count"] as? Int, (0...64).contains(inputs),
+              let globals = value["globals"] as? [String: Bool],
+              Set(globals.keys) == ["jquery", "regenerator_runtime", "react", "react_dom"],
+              events.count <= maximumEvents else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "Native rendering diagnostic changed or exceeded its limit"
+            ])
+        }
+        let retained = events.compactMap { sanitizedEvent($0, expectedPageURL: expectedPageURL) }
+        let resourceEvents = retained.filter { $0["kind"] == "resource" }
+        let runtimeErrors = retained.filter { $0["kind"] == "runtime" }
+        guard resourceEvents.count <= maximumResourceEvents,
+              runtimeErrors.count <= maximumRuntimeErrors else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "Native rendering diagnostic exceeded its event budget"
+            ])
+        }
+        func payload(_ event: [String: String]) -> [String: String] {
+            event.filter { $0.key != "source_url" && $0.key != "kind" }
+        }
+        return [
+            "source_url": expectedPageURL, "ready_state": readyState,
+            "form_count": forms, "input_count": inputs, "globals": globals,
+            "resource_events": resourceEvents.map(payload),
+            "runtime_errors": runtimeErrors.map(payload),
+            "event_limit_reached": eventLimitReached,
+        ]
     }
 }
 
@@ -99,6 +320,8 @@ enum GhostNativeResourceObservation {
             let type;
             if (element.tagName === 'SCRIPT') type = 'script';
             else if (element.tagName === 'IMG') type = 'image';
+            else if (element.relList.contains('modulepreload') ||
+                (element.relList.contains('preload') && element.as === 'script')) type = 'script';
             else if (element.relList.contains('stylesheet')) type = 'style-sheet';
             else if (element.relList.contains('preload') && element.as === 'font') type = 'font';
             else continue;
@@ -112,25 +335,30 @@ enum GhostNativeResourceObservation {
                 if (seen.has(key)) continue;
                 seen.add(key);
                 resources.push({url: resource.href, resource_type: type, top_page_url: document.URL});
-                if (resources.length === 32) break;
+                if (resources.length === 512) break;
             } catch (_) {}
         }
-        return {source_url: document.URL, document: html, resources};
+        const importMapPresent = Array.from(document.querySelectorAll('script[type]'))
+            .some(element => element.type.trim().toLowerCase() === 'importmap');
+        return {source_url: document.URL, document: html, resources,
+                module_import_map_present: importMapPresent};
     })();
     """
 
     static func snapshot(
         _ raw: Any?, expectedPageURL: String, origins: [String]
     ) throws -> [String: Any] {
-        guard let expectedOrigin = GhostNativeResourceManifest.canonicalURLOrigin(expectedPageURL),
+        guard let expectedOrigin = GhostNativeResourceManifest.canonicalPageURLOrigin(expectedPageURL),
               origins == [expectedOrigin],
               let value = raw as? [String: Any],
-              Set(value.keys) == ["source_url", "document", "resources"],
+              Set(value.keys) == ["source_url", "document", "resources", "module_import_map_present"],
               value["source_url"] as? String == expectedPageURL,
               let html = value["document"] as? String,
               html.utf8.count <= 2 * 1024 * 1024,
+              let importMapPresent = value["module_import_map_present"] as? NSNumber,
+              CFGetTypeID(importMapPresent) == CFBooleanGetTypeID(),
               let declared = value["resources"] as? [[String: String]],
-              declared.count <= 32 else {
+              declared.count <= 512 else {
             throw NSError(domain: "SND", code: 409, userInfo: [
                 NSLocalizedDescriptionKey: "Native resource observation changed or exceeded its limit"
             ])
@@ -154,6 +382,7 @@ enum GhostNativeResourceObservation {
             "document_sha256": SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(),
             "document_bytes": data.count,
             "resource_candidates": resources,
+            "module_import_map_present": importMapPresent.boolValue,
         ]
     }
 }
@@ -467,7 +696,9 @@ enum GhostContentRulePolicy {
                         "url-filter": "^" + NSRegularExpression.escapedPattern(for: resource["url"]!) + "$",
                         "url-filter-is-case-sensitive": true,
                         "resource-type": [resource["resource_type"]!],
-                        "if-top-url": ["^" + NSRegularExpression.escapedPattern(for: resource["top_page_url"]!) + "$"],
+                        "if-top-url": manifest.pageURLs.map {
+                            "^" + NSRegularExpression.escapedPattern(for: $0) + "$"
+                        },
                         "top-url-filter-is-case-sensitive": true,
                     ],
                     "action": ["type": "ignore-previous-rules"],

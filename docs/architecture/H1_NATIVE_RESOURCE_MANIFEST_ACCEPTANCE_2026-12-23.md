@@ -1,5 +1,10 @@
 # H1 native resource manifest implementation and acceptance
 
+Follow-up on 2026-12-26: the remaining Airtable rendering condition and the
+subsequent two-account signup/verification path are completed in the
+[Airtable acceptance record](H1_AIRTABLE_SIGNUP_RENDERING_ACCEPTANCE_2026-12-26.md).
+The observations below retain the original checkpoint result.
+
 This record covers the implementation of the
 [native resource manifest work order](H1_NATIVE_RESOURCE_MANIFEST_WORK_ORDER_2026-12-23.md).
 It is separate from the prior owned-VAL derived-artifact proof and does not

@@ -233,11 +233,21 @@ now carries explicitly signed resource permissions through signup, login,
 manual and automated capture, pending resume, and persona rekey. Real WebKit
 proof covers exact-resource loading, capture restart, and refusal of unreviewed
 URLs, contexts, redirects, and non-resource use. A native-source observer fixes
-the live HTTP/WebKit representation mismatch. The final Airtable inspection
-reviewed four native-declared staging dependencies but still found zero form
-controls; five other declared scripts remain outside current resource scope.
-The live render cause is not established, and the form-readiness condition in
-the [work order](H1_NATIVE_RESOURCE_MANIFEST_WORK_ORDER_2026-12-23.md) remains open.
+the live HTTP/WebKit representation mismatch. That checkpoint's zero-control
+Airtable result is superseded by the
+[December 26 signup acceptance](H1_AIRTABLE_SIGNUP_RENDERING_ACCEPTANCE_2026-12-26.md).
+Bounded static-module discovery and exact continuation contexts resolved the
+rendering failure. Both owned accounts completed signup, email confirmation,
+independent identity verification, and backend recovery with valid evidence
+capsules. The signup/form-readiness condition is closed.
+
+The next concrete integration is the authenticated Airtable workflow handoff:
+carry the proven hydration-identity check into the existing guided/proof
+callers, and review resource contexts for the signed-in workspace while
+preserving each account session. Then use the existing paired scan and owned
+resource lifecycle to complete the live-program experiment above. The full
+external derived-artifact lifecycle remains open; signup completion does not
+establish a vulnerability finding or report.
 
 The separate owned VAL S26 URL-scan acceptance covers secure and vulnerable
 twins, independently clean state, and no-finding reports; that accountless path

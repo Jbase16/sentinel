@@ -15,7 +15,10 @@ from local_probe import POLICY, SWIFT, Recorder
 
 
 PAGE = """<!doctype html><meta charset="utf-8"><title>Resource manifest</title>
+<script>throw new ReferenceError('jQuery is not defined');</script>
+<link rel="modulepreload" href="@B@/module-preload.js">
 <script src="@B@/approved.js?version=1"></script>
+<script type="module" src="@B@/module-parent.js"></script>
 <script src="@B@/approved.js?version=2"></script>
 <script src="@B@/Approved.js?version=1"></script>
 <script src="@B@/neighbor.js"></script>
@@ -28,6 +31,7 @@ window.probeComplete = false;
 const loaded = new Promise(resolve => addEventListener('load', resolve, {once:true}));
 const fetched = Promise.allSettled([
   fetch('@B@/approved.js?version=1'),
+  fetch('@B@/module-child.js'),
   new Promise(resolve => {
     const request = new XMLHttpRequest();
     request.onloadend = resolve;
@@ -43,7 +47,19 @@ const fetched = Promise.allSettled([
     setTimeout(resolve, 1000);
   })
 ]);
-Promise.all([loaded, fetched]).then(() => { window.probeComplete = true; });
+Promise.all([loaded, fetched]).then(async () => {
+  document.querySelector('script:not([src])').dispatchEvent(new Event('load'));
+  for (let index = 0; index < 65; index++) {
+    await new Promise(resolve => {
+      const script = document.createElement('script');
+      script.src = '@B@/approved.js?version=1';
+      script.onload = script.onerror = resolve;
+      document.head.appendChild(script);
+    });
+  }
+  setTimeout(() => { throw new ReferenceError('regeneratorRuntime is not defined'); }, 0);
+  setTimeout(() => { window.probeComplete = true; }, 25);
+});
 </script>"""
 
 
@@ -64,6 +80,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             return
+        elif self.path == "/module-parent.js":
+            body = b"import {ready} from './module-child.js'; window.approvedModuleLoaded = ready;"
+            content_type = "application/javascript"
+        elif self.path == "/module-child.js":
+            body = b"export const ready = true;"
+            content_type = "application/javascript"
         else:
             body = b"window.approvedResourceLoaded = true;"
             content_type = "application/javascript"
@@ -118,26 +140,34 @@ def main():
                 print(compiled.stderr, end="", file=sys.stderr)
             if compiled.returncode:
                 return compiled.returncode
-            result = subprocess.run(
-                [str(binary), "--manifest", a.origin, b.origin],
-                capture_output=True, text=True, timeout=60,
-            )
-            print(result.stdout, end="")
-            if result.stderr:
-                print(result.stderr, end="", file=sys.stderr)
+            failed = False
+            for mode in ("--manifest", "--manifest-contexts"):
+                result = subprocess.run(
+                    [str(binary), mode, a.origin, b.origin],
+                    capture_output=True, text=True, timeout=60,
+                )
+                print(result.stdout, end="")
+                if result.stderr:
+                    print(result.stderr, end="", file=sys.stderr)
+                failed = failed or result.returncode != 0
             requests, _ = recorder.snapshot()
             counts = Counter((role, path) for role, path in requests)
             print("REQUESTS", json.dumps(requests), flush=True)
             expected = Counter({
-                ("A", "/manifest/page"): 3,
-                ("A", "/manifest/other"): 1,
-                ("B", "/approved.js?version=1"): 3,
-                ("B", "/redirect.js"): 3,
+                ("A", "/manifest/page"): 6,
+                ("A", "/manifest/page?email=owned%2Bone@example.test"): 4,
+                ("A", "/manifest/page?email=owned%2Btwo@example.test"): 1,
+                ("A", "/manifest/page?email=owned+one@example.test"): 1,
+                ("A", "/manifest/other"): 2,
+                ("B", "/approved.js?version=1"): 594,
+                ("B", "/redirect.js"): 9,
+                ("B", "/module-parent.js"): 9,
+                ("B", "/module-child.js"): 9,
             })
-            if result.returncode or counts != expected:
+            if failed or counts != expected:
                 print("FAIL: native resource load or request boundary differed", flush=True)
                 return 1
-            print("PASS: exact script survived capture/restart; redirect destination, changed URL/type/context, raw requests, socket, and navigation remained blocked", flush=True)
+            print("PASS: exact classic and imported module scripts survived capture/restart; redirect destination, changed URL/type/context, raw requests, socket, and navigation remained blocked", flush=True)
             return 0
     except (OSError, subprocess.SubprocessError) as error:
         print(f"PROBE_ERROR {error}", file=sys.stderr)

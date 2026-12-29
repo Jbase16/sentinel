@@ -106,8 +106,26 @@ def _signup_envelope(context, *, include_digest=True):
     )
 
 
+def _use_page_contexts(context):
+    context.manifest["schema_version"] = 3
+    for resource in context.manifest["resources"]:
+        resource["permission_basis"] = "h1_scope"
+    context.manifest["page_contexts"] = [
+        {"source_url": URL, "document_sha256": context.manifest["document_sha256"]},
+        {"source_url": URL + "?email=" + context.persona.email.replace("+", "%2B") + "#name_and_password",
+         "document_sha256": "d" * 64},
+    ]
+    context.digest = native_resource_manifest_digest(context.manifest)
+    context.recipe.provenance["native_resource_manifest"] = context.manifest
+    context.recipe.provenance["native_resource_manifest_digest"] = context.digest
+    save_recipe(context.recipe)
+
+
 @pytest.mark.asyncio
-async def test_recipe_review_returns_resource_digest_for_separate_signing(context):
+@pytest.mark.parametrize("page_contexts", [False, True])
+async def test_recipe_review_returns_resource_digest_for_separate_signing(context, page_contexts):
+    if page_contexts:
+        _use_page_contexts(context)
     result = await review_h1_signup_recipe_endpoint(
         context.recipe.recipe_id, H1SignupRecipeReviewRequest(target_handle=HANDLE), _=True,
     )
@@ -158,7 +176,25 @@ def test_recipe_gate_requires_both_manifest_digest_and_exact_recipe_token(contex
 
 
 @pytest.mark.asyncio
-async def test_signup_runtime_installs_manifest_before_navigation(context):
+@pytest.mark.parametrize("version", [1, 2, 3])
+async def test_signup_runtime_installs_manifest_before_navigation(context, monkeypatch, version):
+    if version == 3:
+        _use_page_contexts(context)
+        context.recipe.steps.insert(3, RecipeStep(
+            kind=StepKind.NAVIGATE, url=context.manifest["page_contexts"][1]["source_url"],
+        ))
+        save_recipe(context.recipe)
+    elif version == 2:
+        context.manifest["schema_version"] = 2
+        context.manifest["resources"][0]["permission_basis"] = "h1_scope"
+        context.manifest["resources"].append({
+            "url": "https://cdn.vendor.com/runtime.js", "resource_type": "script",
+            "top_page_url": URL, "permission_basis": "observed_page_dependency",
+        })
+        context.digest = native_resource_manifest_digest(context.manifest)
+        context.recipe.provenance["native_resource_manifest"] = context.manifest
+        context.recipe.provenance["native_resource_manifest_digest"] = context.digest
+        save_recipe(context.recipe)
     envelope = _signup_envelope(context)
     drivers = []
 
@@ -178,13 +214,16 @@ async def test_signup_runtime_installs_manifest_before_navigation(context):
         return driver
 
     orchestrator = SignupOrchestrator(driver_factory=factory, vault=context.vault)
-    job = await orchestrator.start(
-        context.recipe.recipe_id, context.persona.persona_id,
-        envelope_id=envelope.envelope_id, native_egress_origin=ORIGIN,
-        h1_credential_username=USERNAME,
-        reviewed_objects=(context.recipe, context.persona, envelope, context.snapshot.required_basis_marker),
+    monkeypatch.setattr("core.foundry.signup.get_orchestrator", lambda: orchestrator)
+    reviewed = await review_h1_signup_recipe_endpoint(
+        context.recipe.recipe_id, H1SignupRecipeReviewRequest(target_handle=HANDLE), _=True,
     )
-    result = await orchestrator.wait_for_job(job.job_id)
+    assert reviewed["recipe_token"] == h1_signup_recipe_review_token(context.recipe)
+    job = await start_signup_endpoint(StartSignupRequest(
+        recipe_id=context.recipe.recipe_id, persona_id=context.persona.persona_id,
+        envelope_id=envelope.envelope_id,
+    ), _=True)
+    result = await orchestrator.wait_for_job(job["job_id"])
     assert result.state is SignupJobState.UNVERIFIED
     assert drivers[0].calls[0] == {
         "op": "restrict", "origins": [ORIGIN], "lockdown_mode": True,
@@ -192,6 +231,11 @@ async def test_signup_runtime_installs_manifest_before_navigation(context):
         "native_resource_manifest_digest": context.digest,
     }
     assert any(item["op"] == "navigate" for item in drivers[0].calls)
+    if version == 3:
+        assert any(
+            item["op"] == "navigate" and item["url"] == context.manifest["page_contexts"][1]["source_url"]
+            for item in drivers[0].calls
+        )
     assert drivers[0].calls[-1] == {"op": "retain", "pending": True}
 
 
@@ -221,7 +265,10 @@ async def test_signup_rechecks_resource_scope_before_reserving_attempt_or_launch
 
 
 @pytest.mark.asyncio
-async def test_manifest_readiness_observes_form_without_signup(context, monkeypatch):
+@pytest.mark.parametrize("page_contexts", [False, True])
+async def test_manifest_readiness_observes_form_without_signup(context, monkeypatch, page_contexts):
+    if page_contexts:
+        _use_page_contexts(context)
     envelope = create_envelope(
         researcher_identity=USERNAME, target_handle=HANDLE, authorized_origins=[ORIGIN],
         authorization_basis=" ".join([
@@ -277,7 +324,10 @@ async def test_manifest_readiness_observes_form_without_signup(context, monkeypa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("signed", [True, False])
-async def test_provisioned_login_manifest_is_bound_before_navigation(context, monkeypatch, signed):
+@pytest.mark.parametrize("page_contexts", [False, True])
+async def test_provisioned_login_manifest_is_bound_before_navigation(context, monkeypatch, signed, page_contexts):
+    if page_contexts:
+        _use_page_contexts(context)
     req = login.ProvisionedLoginReviewRequest(
         h1_program_handle=HANDLE, persona_id=context.persona.persona_id,
         login_url=URL, identity_url=ORIGIN + "/api/me", email_pointer="/email",
@@ -372,3 +422,58 @@ async def test_provisioned_login_manifest_digest_changes_review_and_rejects_drif
     req.native_resource_manifest["resources"][0]["url"] += "2"
     with pytest.raises(HTTPException, match="binding_invalid"):
         await login.review_provisioned_login(req, _=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation", ["context_url", "context_document", "primary_navigation"])
+async def test_signup_page_context_drift_refuses_before_dispatch(context, monkeypatch, mutation):
+    _use_page_contexts(context)
+    envelope = _signup_envelope(context)
+    if mutation == "context_url":
+        context.manifest["page_contexts"][1]["source_url"] = URL + "?email=other@example.test#name_and_password"
+    elif mutation == "context_document":
+        context.manifest["page_contexts"][1]["document_sha256"] = "e" * 64
+    else:
+        context.recipe.steps[0].url = context.manifest["page_contexts"][1]["source_url"]
+    save_recipe(context.recipe)
+    monkeypatch.setattr(
+        "core.foundry.signup.get_orchestrator",
+        lambda: pytest.fail("changed page context reached signup dispatch"),
+    )
+    with pytest.raises(HTTPException) as refused:
+        await start_signup_endpoint(StartSignupRequest(
+            recipe_id=context.recipe.recipe_id, persona_id=context.persona.persona_id,
+            envelope_id=envelope.envelope_id,
+        ), _=True)
+    assert refused.value.status_code == 409
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation", ["query", "fragment", "unselected", "unsigned"])
+async def test_signup_continuation_requires_exact_signed_context(context, monkeypatch, mutation):
+    _use_page_contexts(context)
+    continuation = context.manifest["page_contexts"][1]["source_url"]
+    if mutation == "query":
+        continuation = continuation.replace("%2Balice", "%2Bother")
+    elif mutation == "fragment":
+        continuation = continuation.replace("#name_and_password", "#other")
+    elif mutation == "unselected":
+        continuation = ORIGIN + "/other#name_and_password"
+    context.recipe.steps.insert(3, RecipeStep(kind=StepKind.NAVIGATE, url=continuation))
+    save_recipe(context.recipe)
+    envelope = _signup_envelope(context, include_digest=mutation != "unsigned")
+    monkeypatch.setattr(
+        "core.foundry.signup.get_orchestrator",
+        lambda: pytest.fail("unreviewed continuation reached signup dispatch"),
+    )
+    if mutation != "unsigned":
+        with pytest.raises(HTTPException, match="navigation_unreviewed"):
+            await review_h1_signup_recipe_endpoint(
+                context.recipe.recipe_id, H1SignupRecipeReviewRequest(target_handle=HANDLE), _=True,
+            )
+    with pytest.raises(HTTPException) as refused:
+        await start_signup_endpoint(StartSignupRequest(
+            recipe_id=context.recipe.recipe_id, persona_id=context.persona.persona_id,
+            envelope_id=envelope.envelope_id,
+        ), _=True)
+    assert refused.value.status_code == 409

@@ -210,6 +210,19 @@ class GhostNativeDriver:
             raise RuntimeError("native H1 page resource snapshot unavailable")
         return result
 
+    async def h1_page_render_diagnostics(
+        self, expected_page_url: str,
+    ) -> Dict[str, Any]:
+        """Read bounded load events and error categories, without page values."""
+
+        result = await self._send(
+            "h1_page_render_diagnostics", {"page_url": expected_page_url},
+            timeout=10.0,
+        )
+        if not isinstance(result, dict):
+            raise RuntimeError("native H1 page render diagnostics unavailable")
+        return result
+
     async def start_krisp_signup_wire_diagnostic(self) -> None:
         result = await self._send("start_krisp_signup_wire_diagnostic", timeout=5.0)
         if result != {"hook_ready": True}:

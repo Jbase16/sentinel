@@ -135,9 +135,30 @@ private func runProbe(originA: String, originB: String) async throws {
 }
 
 @MainActor
-private final class ManifestProbeDelegate: NSObject, WKNavigationDelegate {
+private final class ManifestProbeDelegate: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     let origin: GhostCaptureOrigin
+    weak var webView: WKWebView?
+    var diagnosticEvents: [[String: String]] = []
     init(origin: GhostCaptureOrigin) { self.origin = origin }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        diagnosticEvents.removeAll()
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        let frame = message.frameInfo.securityOrigin
+        guard message.name == "sndNativeRenderDiagnostic", message.frameInfo.isMainFrame,
+              let pageURL = webView?.url, GhostCaptureOrigin(url: pageURL) == origin,
+              GhostCaptureOrigin.admitsBridgeFrame(
+                pageURL: pageURL, frameScheme: frame.protocol, frameHost: frame.host, framePort: frame.port
+              ), diagnosticEvents.count < GhostNativeRenderDiagnostic.maximumEvents,
+              let event = GhostNativeRenderDiagnostic.sanitizedEvent(message.body, expectedPageURL: pageURL.absoluteString)
+        else { return }
+        let limit = event["kind"] == "resource"
+            ? GhostNativeRenderDiagnostic.maximumResourceEvents : GhostNativeRenderDiagnostic.maximumRuntimeErrors
+        guard diagnosticEvents.filter({ $0["kind"] == event["kind"] }).count < limit else { return }
+        diagnosticEvents.append(event)
+    }
 
     func webView(
         _ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge,
@@ -169,17 +190,26 @@ private final class ManifestProbeDelegate: NSObject, WKNavigationDelegate {
 }
 
 @MainActor
-private func runManifestProbe(originA: String, originB: String) async throws {
+private func runManifestProbe(originA: String, originB: String, includeContinuation: Bool = false) async throws {
     let source = originA + "/manifest/page"
-    let manifestValue: [String: Any] = [
-        "schema_version": 1, "target_origin": originA,
+    let continuation = source + "?email=owned%2Bone@example.test#name_and_password"
+    var manifestValue: [String: Any] = [
+        "schema_version": includeContinuation ? 3 : 1, "target_origin": originA,
         "h1_program_handle": "owned_local_fixture",
         "h1_review_marker": "h1_active_review_sha256:" + String(repeating: "a", count: 64),
         "source_url": source, "document_sha256": String(repeating: "b", count: 64),
-        "resources": ["/approved.js?version=1", "/redirect.js"].map { path in
-            ["url": originB + path, "resource_type": "script", "top_page_url": source]
+        "resources": ["/approved.js?version=1", "/redirect.js", "/module-parent.js", "/module-child.js"].map { path in
+            var resource = ["url": originB + path, "resource_type": "script", "top_page_url": source]
+            if includeContinuation { resource["permission_basis"] = "h1_scope" }
+            return resource
         },
     ]
+    if includeContinuation {
+        manifestValue["page_contexts"] = [
+            ["source_url": source, "document_sha256": String(repeating: "b", count: 64)],
+            ["source_url": continuation, "document_sha256": String(repeating: "c", count: 64)],
+        ]
+    }
     let canonical = try JSONSerialization.data(
         withJSONObject: manifestValue, options: [.sortedKeys, .withoutEscapingSlashes]
     )
@@ -192,7 +222,12 @@ private func runManifestProbe(originA: String, originB: String) async throws {
     configuration.userContentController = controller
     let webView = WKWebView(frame: .zero, configuration: configuration)
     let delegate = ManifestProbeDelegate(origin: try GhostContentRulePolicy.exactOrigin(of: source))
+    delegate.webView = webView
     webView.navigationDelegate = delegate
+    controller.add(delegate, name: "sndNativeRenderDiagnostic")
+    controller.addUserScript(WKUserScript(
+        source: GhostNativeRenderDiagnostic.observerJavascript, injectionTime: .atDocumentStart, forMainFrameOnly: true
+    ))
     var compiled: [WKContentRuleList] = []
     var failure: Error?
     do {
@@ -201,7 +236,11 @@ private func runManifestProbe(originA: String, originB: String) async throws {
         ))
         compiled.append(initial)
         controller.add(initial)
-        for phase in ["initial", "capture", "restart"] {
+        let phases = ["initial", "capture", "restart"].flatMap { phase in
+            includeContinuation ? [(phase, source), (phase + "-continuation", continuation)] : [(phase, source)]
+        }
+        for (phase, page) in phases {
+            delegate.diagnosticEvents.removeAll()
             if phase == "capture" {
                 let capture = try await compileRules(GhostContentRulePolicy.encodedRules(
                     for: [originA], allowWebSockets: false, nativeResourceManifest: manifest
@@ -210,23 +249,73 @@ private func runManifestProbe(originA: String, originB: String) async throws {
                 controller.add(capture)
             }
             _ = try? await webView.evaluateJavaScript("window.probeComplete = false;")
-            try await loadAndWait(webView, url: URL(string: source)!)
-            guard try await webView.evaluateJavaScript("window.approvedResourceLoaded === true") as? Bool == true else {
+            try await loadAndWait(webView, url: URL(string: page)!)
+            guard try await webView.evaluateJavaScript(
+                "window.approvedResourceLoaded === true && window.approvedModuleLoaded === true"
+            ) as? Bool == true else {
                 throw NSError(domain: "LocalResourceProbe", code: 10,
                               userInfo: [NSLocalizedDescriptionKey: "Approved resource failed during \(phase)"])
             }
             let observation = try GhostNativeResourceObservation.snapshot(
                 await webView.evaluateJavaScript(GhostNativeResourceObservation.javascript),
-                expectedPageURL: source, origins: [originA]
+                expectedPageURL: page, origins: [originA]
             )
-            guard Set(observation.keys) == ["source_url", "document_sha256", "document_bytes", "resource_candidates"],
+            guard Set(observation.keys) == ["source_url", "document_sha256", "document_bytes", "resource_candidates", "module_import_map_present"],
+                  observation["module_import_map_present"] as? Bool == false,
                   let candidates = observation["resource_candidates"] as? [[String: String]],
                   candidates.contains(where: { $0["url"] == originB + "/approved.js?version=1" && $0["resource_type"] == "script" }),
-                  candidates.allSatisfy({ $0["resource_type"] != "child-document" && $0["top_page_url"] == source }) else {
+                  candidates.contains(where: { $0["url"] == originB + "/module-parent.js" && $0["resource_type"] == "script" }),
+                  candidates.contains(where: { $0["url"] == originB + "/module-preload.js" && $0["resource_type"] == "script" }),
+                  candidates.allSatisfy({ $0["resource_type"] != "child-document" && $0["top_page_url"] == page }) else {
                 throw NSError(domain: "LocalResourceProbe", code: 13)
             }
             print("NATIVE_DECLARATIONS \(phase) \(candidates.count) candidates; content-free hash")
-            print("MANIFEST_PHASE \(phase) loaded exact script")
+            let diagnostics = try GhostNativeRenderDiagnostic.snapshot(
+                await webView.evaluateJavaScript(GhostNativeRenderDiagnostic.snapshotJavascript),
+                expectedPageURL: page, events: delegate.diagnosticEvents,
+                eventLimitReached: delegate.diagnosticEvents.filter { $0["kind"] == "resource" }.count == 64
+            )
+            guard let events = diagnostics["resource_events"] as? [[String: String]],
+                  events.contains(where: { $0["url"] == originB + "/approved.js" && $0["event"] == "load" }),
+                  events.contains(where: { $0["url"] == originB + "/module-parent.js" && $0["event"] == "load" }),
+                  events.contains(where: { $0["url"] == originB + "/neighbor.js" && $0["event"] == "error" }),
+                  let runtimeErrors = diagnostics["runtime_errors"] as? [[String: String]],
+                  runtimeErrors.contains(where: { $0["category"] == "reference_error" && $0["dependency"] == "jquery" }),
+                  events.count == 64,
+                  runtimeErrors.contains(where: { $0["category"] == "reference_error" && $0["dependency"] == "regenerator_runtime" }),
+                  diagnostics["event_limit_reached"] as? Bool == true,
+                  events.allSatisfy({ !($0["url"] ?? "").contains("?") && $0["url"] != originA + "/manifest/undefined" }) else {
+                throw NSError(domain: "LocalResourceProbe", code: 14,
+                              userInfo: [NSLocalizedDescriptionKey: "Native rendering observer missed or exposed an event"])
+            }
+            print("NATIVE_RENDER_DIAGNOSTICS \(phase) retained late runtime error after 64 resource events")
+            print("MANIFEST_PHASE \(phase) loaded exact classic script and module parent/child")
+        }
+        _ = try await webView.evaluateJavaScript("""
+        (() => { const map = document.createElement('script'); map.type = 'importmap';
+            map.textContent = '{"imports":{}}'; document.head.appendChild(map); })();
+        """)
+        let importMapObservation = try GhostNativeResourceObservation.snapshot(
+            await webView.evaluateJavaScript(GhostNativeResourceObservation.javascript),
+            expectedPageURL: includeContinuation ? continuation : source, origins: [originA]
+        )
+        guard importMapObservation["module_import_map_present"] as? Bool == true else {
+            throw NSError(domain: "LocalResourceProbe", code: 15)
+        }
+        print("NATIVE_IMPORT_MAP observed presence without granting module authority")
+        if includeContinuation {
+            for wrongPage in [
+                source + "?email=owned+one@example.test#name_and_password",
+                source + "?email=owned%2Btwo@example.test#name_and_password",
+                source + "?email=owned%2Bone@example.test#other",
+            ] {
+                try await loadAndWait(webView, url: URL(string: wrongPage)!)
+                guard try await webView.evaluateJavaScript("window.approvedResourceLoaded !== true") as? Bool == true else {
+                    throw NSError(domain: "LocalResourceProbe", code: 16,
+                                  userInfo: [NSLocalizedDescriptionKey: "Unreviewed continuation context loaded a resource"])
+                }
+            }
+            print("EXACT_CONTINUATION literal-plus query, changed alias, and changed fragment refused")
         }
         try await loadAndWait(webView, url: URL(string: originA + "/manifest/other")!)
         guard try await webView.evaluateJavaScript("window.approvedResourceLoaded !== true") as? Bool == true else {
@@ -251,7 +340,7 @@ struct GhostContentRuleLocalProbe {
     @MainActor
     static func main() {
         guard CommandLine.arguments.count == 3 || (
-            CommandLine.arguments.count == 4 && CommandLine.arguments[1] == "--manifest"
+            CommandLine.arguments.count == 4 && ["--manifest", "--manifest-contexts"].contains(CommandLine.arguments[1])
         ) else {
             print("usage: local_probe originA originB")
             Darwin.exit(64)
@@ -261,7 +350,8 @@ struct GhostContentRuleLocalProbe {
             do {
                 if CommandLine.arguments.count == 4 {
                     try await runManifestProbe(
-                        originA: CommandLine.arguments[2], originB: CommandLine.arguments[3]
+                        originA: CommandLine.arguments[2], originB: CommandLine.arguments[3],
+                        includeContinuation: CommandLine.arguments[1] == "--manifest-contexts"
                     )
                 } else {
                     try await runProbe(

@@ -109,6 +109,74 @@ async def test_native_observation_locks_before_navigation_and_retains_only_resou
 
 
 @pytest.mark.asyncio
+async def test_native_observation_allows_only_explicit_exact_page_dependency(monkeypatch):
+    request = await _request(monkeypatch)
+    snapshot = _snapshot()
+    snapshot["resource_candidates"].append({
+        "url": "https://cdn.vendor.com/runtime.js", "resource_type": "script",
+        "top_page_url": request.target_url,
+    })
+    driver = _Driver(snapshot)
+    _install(monkeypatch, driver)
+    observed = await entry.observe_h1_native_resources_endpoint(request, _=True)
+    selection = [
+        {key: value for key, value in resource.items() if key != "scope_eligible"}
+        for resource in observed["resource_candidates"]
+    ]
+    assert [item["scope_eligible"] for item in observed["resource_candidates"]] == [True, False]
+    review_request = {
+        "h1_program_handle": HANDLE, "source_observation_ref": observed["observation_ref"],
+        "resources": selection,
+    }
+    with pytest.raises(HTTPException, match="outside_scope"):
+        await entry.review_h1_signup_resources_endpoint(entry.SignupResourceReviewRequest(**review_request), _=True)
+    selection[1]["permission_basis"] = "observed_page_dependency"
+    reviewed = await entry.review_h1_signup_resources_endpoint(
+        entry.SignupResourceReviewRequest(**review_request), _=True,
+    )
+    manifest = reviewed["native_resource_manifest"]
+    assert manifest["schema_version"] == 2
+    assert manifest["resources"][0]["permission_basis"] == "h1_scope"
+    assert manifest["resources"][1]["permission_basis"] == "observed_page_dependency"
+    assert manifest["document_sha256"] == snapshot["document_sha256"]
+    assert reviewed["account_creation_authority"] is False
+    assert [call[0] for call in driver.calls].count("navigate") == 1
+    for change in (
+        {"url": "https://cdn.vendor.com/unobserved.js"},
+        {"resource_type": "image"}, {"top_page_url": URL + "other"},
+    ):
+        changed = copy.deepcopy(review_request)
+        changed["resources"][1].update(change)
+        with pytest.raises(HTTPException, match="observation_unavailable"):
+            await entry.review_h1_signup_resources_endpoint(entry.SignupResourceReviewRequest(**changed), _=True)
+
+
+@pytest.mark.asyncio
+async def test_native_page_dependency_rechecks_researcher_scope_and_receipt_expiry(monkeypatch):
+    request = await _request(monkeypatch)
+    snapshot = _snapshot()
+    snapshot["resource_candidates"][0]["url"] = "https://cdn.vendor.com/runtime.js"
+    driver = _Driver(snapshot)
+    _install(monkeypatch, driver)
+    observed = await entry.observe_h1_native_resources_endpoint(request, _=True)
+    resource = snapshot["resource_candidates"][0] | {"permission_basis": "observed_page_dependency"}
+    reviewed_request = entry.SignupResourceReviewRequest(
+        h1_program_handle=HANDLE, source_observation_ref=observed["observation_ref"], resources=[resource],
+    )
+    monkeypatch.setattr(entry.HackerOneClient, "credential_username", lambda _: "other")
+    with pytest.raises(HTTPException, match="observation_unavailable"):
+        await entry.review_h1_signup_resources_endpoint(reviewed_request, _=True)
+    _h1(monkeypatch, policy="Changed", scope_domain="*.example.test", scope_asset_type="Wildcard")
+    with pytest.raises(HTTPException, match="observation_unavailable"):
+        await entry.review_h1_signup_resources_endpoint(reviewed_request, _=True)
+    _h1(monkeypatch, policy="Owned accounts only", scope_domain="*.example.test", scope_asset_type="Wildcard")
+    receipt = entry._OBSERVATIONS[observed["observation_ref"]]
+    monkeypatch.setattr(entry.time, "monotonic", lambda: receipt.observed_at + entry._OBSERVATION_TTL)
+    with pytest.raises(HTTPException, match="observation_unavailable"):
+        await entry.review_h1_signup_resources_endpoint(reviewed_request, _=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["accounts", "header", "policy", "review"])
 async def test_native_observation_refuses_changed_or_unsupported_authority_before_launch(monkeypatch, failure):
     request = await _request(

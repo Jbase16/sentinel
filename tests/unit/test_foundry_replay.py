@@ -21,7 +21,6 @@ Coverage:
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 import pytest
@@ -339,6 +338,82 @@ class TestChallenges:
 
 
 class TestRecordedNavigationTransitions:
+    @pytest.mark.parametrize("page_contexts, transition, expected_state", [
+        (True, "exact", ReplayState.COMPLETED),
+        (True, "delayed", ReplayState.COMPLETED),
+        (True, "query", ReplayState.FAILED),
+        (True, "fragment", ReplayState.FAILED),
+        (True, "initial", ReplayState.FAILED),
+        (False, "query", ReplayState.COMPLETED),
+    ])
+    def test_selected_resource_context_waits_for_exact_navigation(
+        self, page_contexts, transition, expected_state,
+    ):
+        from core.bounty.h1_native_resources import native_resource_manifest_digest
+
+        origin = "https://app.example.test"
+        source = origin + "/signup"
+        destination = source + "?email=alice%2Bresearch@example.test#name_and_password"
+        actual = {
+            "exact": destination, "delayed": destination,
+            "query": destination.replace("%2Bresearch", "%2Bother"),
+            "fragment": destination.replace("#name_and_password", "#other"),
+            "initial": source,
+        }[transition]
+
+        class TransitionDriver(MockDriver):
+            reads = 0
+
+            async def click(self, selector):
+                await super().click(selector)
+                self._url = actual
+
+            async def current_url(self):
+                self.reads += 1
+                if transition == "delayed" and self.reads == 1:
+                    return source
+                return self._url
+
+        recipe = SignupRecipe(
+            service_handle="resource_signup", name="exact signup transition", origin=origin,
+            steps=[
+                RecipeStep(kind=StepKind.NAVIGATE, url=source),
+                RecipeStep(kind=StepKind.CLICK, selector={"by": "css", "value": "button"}),
+                RecipeStep(kind=StepKind.NAVIGATE, url=destination,
+                           metadata={"navigation_role": "observe"}, timeout_s=0.2 if transition == "delayed" else 0.01),
+            ],
+        )
+        if page_contexts:
+            marker = "h1_active_review_sha256:" + "a" * 64
+            manifest = {
+                "schema_version": 3, "target_origin": origin,
+                "h1_program_handle": "resource_pilot", "h1_review_marker": marker,
+                "source_url": source, "document_sha256": "b" * 64,
+                "resources": [{"url": "https://static.example.test/signup.js", "resource_type": "script",
+                               "top_page_url": source, "permission_basis": "h1_scope"}],
+                "page_contexts": [
+                    {"source_url": source, "document_sha256": "b" * 64},
+                    {"source_url": destination, "document_sha256": "c" * 64},
+                ],
+            }
+            recipe.provenance = {
+                "h1_review_marker": marker,
+                "native_resource_manifest": manifest,
+                "native_resource_manifest_digest": native_resource_manifest_digest(manifest),
+            }
+        native = TransitionDriver()
+        outcome = _run(RecipeReplayer(native).run(
+            recipe, _persona(), challenge_handler=_never_called_handler,
+        ))
+        assert outcome.state is expected_state
+        assert [call for call in native.calls if call["op"] == "navigate"] == [
+            {"op": "navigate", "url": source},
+        ]
+        if transition == "delayed":
+            assert native.reads == 2
+        if expected_state is ReplayState.FAILED:
+            assert "preceding click" in outcome.error
+
     def test_click_caused_navigation_is_observed_without_duplicate_traffic(self):
         class TransitionDriver(MockDriver):
             async def click(self, selector):

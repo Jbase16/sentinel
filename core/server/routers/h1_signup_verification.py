@@ -33,6 +33,14 @@ from core.cortex.execution_policy import (
 )
 from core.foundry.authorization import get_envelope
 from core.foundry.driver_native import GhostNativeDriver
+from core.foundry.h1_airtable_anonymous import (
+    AIRTABLE_ANONYMOUS_BODY, AIRTABLE_ANONYMOUS_BODY_SHA256,
+    AIRTABLE_ANONYMOUS_REDIRECT, AIRTABLE_ANONYMOUS_TRANSPORT, AIRTABLE_IDENTITY_URL,
+    AirtableAnonymousControl, airtable_anonymous_headers, fetch_airtable_anonymous_control,
+)
+from core.foundry.h1_airtable_identity import (
+    MAX_AIRTABLE_IDENTITY_BYTES, airtable_hydration_identity,
+)
 from core.foundry.h1_doppler_identity import doppler_hydration_email
 from core.foundry.h1_staged_signup import MENDER_STAGE_OWN_USER_URL
 from core.foundry.h1_staged_signup import (
@@ -72,6 +80,7 @@ _PACERS: dict[str, H1RequestPacer] = {}
 _KRISP_IDENTITY_URL = f"{KRISP_API_ORIGIN}/v2/user/profile/2"
 _DOPPLER_IDENTITY_ORIGIN = "https://dashboard.doppler.com"
 _DOPPLER_EMAIL_POINTER = "/DOPPLER_CONFIG/hydrationContext/user/email"
+_AIRTABLE_EMAIL_POINTER = "/resolveLiveappDataPromise/rawUsers/{sessionUserId}/email"
 _DOPPLER_OWN_WORKSPACE_PATH = re.compile(
     r"/workplace/[0-9a-f]{20}/getting-started\Z"
 )
@@ -88,6 +97,7 @@ class AccountVerificationRequest(BaseModel):
         "krisp_stage_user_profile_bearer",
         "cookie_only_xhr_login_redirect",
         "doppler_hydration_cookie",
+        "airtable_hydration_cookie",
     ] = "cookie_only"
 
 
@@ -186,9 +196,19 @@ async def review_h1_signup_recipe_endpoint(
             recipe, current.required_basis_marker,
         )
         if resource_manifest is not None:
-            from core.bounty.h1_native_resources import review_native_resource_manifest
+            from core.bounty.h1_native_resources import (
+                native_resource_scope_url, review_native_resource_manifest,
+            )
 
             review_native_resource_manifest(resource_manifest, current)
+            if resource_manifest["schema_version"] == 3 and any(
+                step.kind is StepKind.NAVIGATE
+                and not current.allows_native_resource(
+                    native_resource_scope_url(step.url, resource_manifest),
+                )
+                for step in recipe.steps
+            ):
+                raise ValueError("h1_signup_recipe_navigation_unreviewed")
         if recipe.service_handle == "krisp_staging_signup":
             from core.foundry.krisp_stage_recipe import (
                 API_ORIGIN,
@@ -739,6 +759,7 @@ def _review(
                 "cookie_only", "mender_stage_own_user_jwt",
                 "cookie_only_xhr_login_redirect",
                 "doppler_hydration_cookie",
+                "airtable_hydration_cookie",
             }
             or auth_mode == "mender_stage_own_user_jwt"
             and (identity_url != MENDER_STAGE_OWN_USER_URL or email_pointer != "/email")
@@ -754,6 +775,13 @@ def _review(
             urlsplit(identity_url).path
         ) is None
         or email_pointer != _DOPPLER_EMAIL_POINTER
+    ):
+        raise ValueError("h1_account_verification_auth_mode_invalid")
+    if auth_mode == "airtable_hydration_cookie" and (
+        job.h1_target_handle != "airtable"
+        or job.h1_target_origin != "https://staging.airtable.com"
+        or identity_url != AIRTABLE_IDENTITY_URL
+        or email_pointer != _AIRTABLE_EMAIL_POINTER
     ):
         raise ValueError("h1_account_verification_auth_mode_invalid")
     original = get_envelope(job.envelope_id or "")
@@ -851,13 +879,27 @@ def _review(
         "email_pointer": email_pointer,
         "auth_mode": auth_mode,
         "authentication_differential": (
-            "same_session_anonymous_denied_then_bearer_authenticated"
+            "credential_free_httpx_exact_redirect_then_bound_native_cookie_hydration"
+            if auth_mode == "airtable_hydration_cookie"
+            else "same_session_anonymous_denied_then_bearer_authenticated"
             if krisp else "same_session_xhr_login_redirect_then_authenticated"
             if auth_mode in {
                 "cookie_only_xhr_login_redirect", "doppler_hydration_cookie",
             }
             else "same_session_cookie_omit_denied_then_authenticated"
         ),
+        **({"airtable_identity_contract": {
+            "anonymous_transport": AIRTABLE_ANONYMOUS_TRANSPORT,
+            "authenticated_transport": "session_bound_native_cookie",
+            "request_headers": airtable_anonymous_headers(credential_username),
+            "anonymous_status": 301, "anonymous_location": AIRTABLE_ANONYMOUS_REDIRECT,
+            "anonymous_content_type": "text/plain",
+            "anonymous_body_bytes": len(AIRTABLE_ANONYMOUS_BODY),
+            "anonymous_body_sha256": AIRTABLE_ANONYMOUS_BODY_SHA256,
+            "authenticated_content_type": "text/html",
+            "authenticated_max_bytes": MAX_AIRTABLE_IDENTITY_BYTES,
+            "require_email_verified": True,
+        }} if auth_mode == "airtable_hydration_cookie" else {}),
         "review_marker": current.required_basis_marker,
     })
     return profile_ref, current, persona, credential_username
@@ -999,6 +1041,8 @@ async def verify_h1_signup_account_endpoint(
                 or verification.h1_capture_urls_by_origin_and_persona
                 or current.required_basis_marker not in verification.authorization_basis.split()
                 or profile_ref not in verification.authorization_basis.split()
+                or req.auth_mode == "airtable_hydration_cookie"
+                and verification.max_accounts_per_service != 0
             ):
                 raise ValueError("h1_account_verification_envelope_invalid")
             verification.authorize_action(
@@ -1037,22 +1081,71 @@ async def verify_h1_signup_account_endpoint(
         )
         response_truncated = False
         response_content_type = ""
+        airtable_control: AirtableAnonymousControl | None = None
+        is_airtable = req.auth_mode == "airtable_hydration_cookie"
+
+        def authorize_airtable_request() -> None:
+            retained = get_envelope(req.envelope_id)
+            if retained is None or retained.to_dict() != verification.to_dict():
+                raise ValueError("h1_account_verification_envelope_changed")
+            retained.authorize_action(target_origin=current.target_origin, workflow=workflow)
+            if not scope_filter(req.identity_url):
+                raise ValueError("h1_account_verification_path_outside_scope")
+
+        async def check_airtable_binding() -> None:
+            authorize_airtable_request()
+            observed = await persona_session_binding(job.pending_window_id or "")
+            if (
+                observed.session_id != binding.session_id
+                or observed.current_url != binding.current_url
+                or getattr(observed, "native_resource_manifest_digest", None)
+                != getattr(binding, "native_resource_manifest_digest", None)
+            ):
+                raise ValueError("h1_account_pending_window_changed")
+            authorize_airtable_request()
 
         async def raw_send(method: str, url: str, body: Any, **kw: Any) -> tuple[int, Any]:
-            nonlocal response_truncated, response_content_type
+            nonlocal response_truncated, response_content_type, airtable_control, verified_admission
             omit_credentials = kw.get("omit_credentials") is True
+            if is_airtable:
+                fresh_client = HackerOneClient()
+                if fresh_client.credential_username() != credential_username:
+                    raise ValueError("h1_signup_researcher_identity_changed")
+                fresh = await asyncio.to_thread(
+                    fetch_h1_active_snapshot, fresh_client,
+                    handle=job.h1_target_handle or "", target_url=req.identity_url,
+                )
+                if (fresh.required_basis_marker != current.required_basis_marker
+                        or fresh.target_origin != current.target_origin
+                        or fresh.target_url != req.identity_url
+                        or required_per_request_header(fresh.program.policy, target_url=req.identity_url) is not None):
+                    raise ValueError("h1_account_verification_scope_changed")
+                verified_admission = fresh.admit(verification)
+                await check_airtable_binding()
             if job.h1_submit_at is not None:
                 remaining = job.h1_submit_at + 1.0 - time.time()
                 if remaining > 0:
                     await asyncio.sleep(remaining)
             await pacer.before_request()
+            if is_airtable:
+                await check_airtable_binding()
+                if omit_credentials:
+                    airtable_control = await fetch_airtable_anonymous_control(
+                        researcher_username=credential_username,
+                        authorize_request=authorize_airtable_request,
+                    )
+                    await check_airtable_binding()
+                    response_truncated = airtable_control.body_truncated
+                    response_content_type = airtable_control.content_type or ""
+                    return airtable_control.status, airtable_control.normalized()
             native = await transport.send_bound(
                 job.pending_window_id or "",
                 job.native_session_id or "",
                 ReplayRequest(
                     method=method, url=url, body=body,
                     headers=kw.get("headers", {}),
-                    max_response_chars=(1024 if omit_credentials else 32768),
+                    max_response_chars=(MAX_AIRTABLE_IDENTITY_BYTES if is_airtable
+                                        else 1024 if omit_credentials else 32768),
                     redirect_mode="manual",
                 ),
                 **({"mender_stage_own_user_jwt": True}
@@ -1068,11 +1161,14 @@ async def verify_h1_signup_account_endpoint(
                 "anonymous_cookie_omit" if omit_credentials else (
                     "cookie_only" if req.auth_mode in {
                         "cookie_only_xhr_login_redirect", "doppler_hydration_cookie",
+                        "airtable_hydration_cookie",
                     }
                     else req.auth_mode
                 )
             ):
                 raise ValueError("native account verification auth mode changed")
+            if is_airtable:
+                await check_airtable_binding()
             response_truncated = native.response.body_truncated
             response_content_type = next(
                 (value for key, value in native.response.headers.items()
@@ -1130,7 +1226,13 @@ async def verify_h1_signup_account_endpoint(
             )
         except Exception as exc:
             raise HTTPException(status_code=409, detail="h1_account_identity_unavailable") from exc
-        if req.auth_mode in {
+        if is_airtable:
+            anonymous_denied = (
+                airtable_control is not None and airtable_control.is_expected()
+                and anonymous_status == airtable_control.status
+                and anonymous_body == airtable_control.normalized()
+            )
+        elif req.auth_mode in {
             "cookie_only_xhr_login_redirect", "doppler_hydration_cookie",
         }:
             anonymous_denied = (
@@ -1157,10 +1259,14 @@ async def verify_h1_signup_account_endpoint(
             or status != 200
             or response_truncated
             or not isinstance(body, str)
-            or len(body) > 32768
+            or len(body) > (MAX_AIRTABLE_IDENTITY_BYTES if is_airtable else 32768)
+            or is_airtable and len(body.encode("utf-8")) > MAX_AIRTABLE_IDENTITY_BYTES
         ):
             raise HTTPException(status_code=409, detail="h1_account_identity_unavailable")
-        if req.auth_mode == "doppler_hydration_cookie":
+        if is_airtable:
+            identity = airtable_hydration_identity(body) if response_content_type == "text/html" else None
+            selected = identity.email if identity is not None and identity.is_email_verified else None
+        elif req.auth_mode == "doppler_hydration_cookie":
             selected = (
                 doppler_hydration_email(body)
                 if response_content_type == "text/html" else None
@@ -1172,6 +1278,11 @@ async def verify_h1_signup_account_endpoint(
             persona.email.strip().casefold().encode("utf-8"),
         ):
             raise HTTPException(status_code=409, detail="h1_account_identity_mismatch")
+        if is_airtable:
+            try:
+                await check_airtable_binding()
+            except Exception as exc:
+                raise HTTPException(status_code=409, detail="h1_account_identity_unavailable") from exc
         provenance_root = provenance.root()
         identity_body_hash = body_hash(body)
         vault = get_orchestrator()._vault or PersonaVault()
@@ -1190,6 +1301,8 @@ async def verify_h1_signup_account_endpoint(
             "native_session_id": job.native_session_id,
             "identity_body_hash": identity_body_hash,
             "anonymous_control_status": anonymous_status,
+            **({"anonymous_control": airtable_control.normalized()}
+               if is_airtable and airtable_control is not None else {}),
             "provenance_root": provenance_root,
             "capsule_id": capsule_id,
             "capsule_sha256": capsule_sha256,

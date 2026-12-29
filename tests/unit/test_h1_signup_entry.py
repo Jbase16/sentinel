@@ -593,6 +593,7 @@ def test_routes_are_mounted():
     assert "/v1/foundry/h1-signup-entry/review" in paths
     assert "/v1/foundry/h1-signup-entry/observe" in paths
     assert "/v1/foundry/h1-signup-entry/resources/review" in paths
+    assert "/v1/foundry/h1-signup-entry/resources/observe-modules" in paths
 
 
 async def _root_discovery(monkeypatch, *, policy="Test only the in-scope staging service.", html=None):
@@ -659,6 +660,9 @@ async def test_resource_declarations_require_current_scope_review_without_target
     external = observed["resource_candidates"][1].copy()
     external.pop("scope_eligible")
     with pytest.raises(HTTPException, match="outside_scope"):
+        await entry.review_h1_signup_resources_endpoint(_resource_request(observed, [external]), _=True)
+    external["permission_basis"] = "observed_page_dependency"
+    with pytest.raises(HTTPException, match="dependency_requires_native_observation"):
         await entry.review_h1_signup_resources_endpoint(_resource_request(observed, [external]), _=True)
     assert len(transport.calls) == 1
 

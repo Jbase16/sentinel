@@ -22,6 +22,10 @@ from core.replay.persistence import CapsuleLoader
 from core.safety.provenance import body_hash
 
 from .authorization import get_envelope
+from .h1_airtable_anonymous import (
+    AIRTABLE_ANONYMOUS_BODY, AIRTABLE_ANONYMOUS_BODY_SHA256,
+    AIRTABLE_ANONYMOUS_REDIRECT, AIRTABLE_IDENTITY_URL, AirtableAnonymousControl,
+)
 from .h1_staged_signup import (
     h1_signup_recipe_review_token,
     is_reviewed_h1_signup_recipe,
@@ -37,6 +41,7 @@ _AUTH_MODES = frozenset({
     "cookie_only", "mender_stage_own_user_jwt",
     "krisp_stage_user_profile_bearer",
     "cookie_only_xhr_login_redirect", "doppler_hydration_cookie",
+    "airtable_hydration_cookie",
 })
 _PENDING_FIELDS = frozenset({
     "version", "job_id", "attempt_id", "recipe_id", "persona_id",
@@ -214,6 +219,23 @@ def _validated_receipt(
     manifest = CapsuleLoader.load(
         _vault_dir() / "h1_identity_capsules" / f"{capsule_id}.capsule"
     )
+    airtable_control = None
+    if status.get("account_verification_auth_mode") == "airtable_hydration_cookie":
+        airtable_control = AirtableAnonymousControl(
+            status=301, location=AIRTABLE_ANONYMOUS_REDIRECT, content_type="text/plain",
+            body_bytes=len(AIRTABLE_ANONYMOUS_BODY), body_sha256=AIRTABLE_ANONYMOUS_BODY_SHA256,
+            body_truncated=False,
+        ).normalized()
+        if (
+            pending["target_handle"] != "airtable"
+            or identity_url != AIRTABLE_IDENTITY_URL
+            or email_pointer != "/resolveLiveappDataPromise/rawUsers/{sessionUserId}/email"
+            or manifest.config.get("auth_mode") != "airtable_hydration_cookie"
+            or manifest.config.get("profile_ref") != profile_ref
+            or len(manifest.blocks) != 3
+            or manifest.blocks[1].payload.get("response_body_hash") != body_hash(airtable_control)
+        ):
+            raise ValueError("H1 verified Airtable identity proof changed")
     if (
         len(manifest.blocks) != 3
         or any(block.payload.get("method") != "GET"
@@ -226,7 +248,7 @@ def _validated_receipt(
             or block.payload.get("actor_persona_id") != persona.persona_id
             for block in manifest.blocks[1:]
         )
-        or manifest.blocks[1].payload.get("status") not in {200, 401, 403}
+        or manifest.blocks[1].payload.get("status") not in ({301} if airtable_control else {200, 401, 403})
         or manifest.blocks[2].payload.get("status") != 200
     ):
         raise ValueError("H1 verified identity proof changed")
@@ -238,6 +260,7 @@ def _validated_receipt(
         "native_session_id": pending["native_session_id"],
         "identity_body_hash": manifest.blocks[2].payload.get("response_body_hash"),
         "anonymous_control_status": manifest.blocks[1].payload.get("status"),
+        **({"anonymous_control": airtable_control} if airtable_control else {}),
         "provenance_root": root,
         "capsule_id": capsule_id,
         "capsule_sha256": capsule_sha,

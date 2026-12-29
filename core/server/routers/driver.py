@@ -896,14 +896,16 @@ async def _begin_owned_capture(
         from core.bounty.h1_active_admission import fetch_h1_active_snapshot
         from core.bounty.h1_client import HackerOneClient
         from core.bounty.h1_native_resources import (
-            native_resource_manifest_digest, review_native_resource_manifest,
+            native_resource_manifest_digest, native_resource_scope_url,
+            review_native_resource_manifest,
         )
         manifest = native_binding.native_resource_manifest
         if native_binding.persona_id != persona_id:
             raise PersonaWindowUnavailable("capture native resource persona changed")
+        scope_target_url = native_resource_scope_url(target_url, manifest)
         snapshot = await asyncio.to_thread(
             fetch_h1_active_snapshot, HackerOneClient(),
-            handle=manifest["h1_program_handle"], target_url=target_url,
+            handle=manifest["h1_program_handle"], target_url=scope_target_url,
         )
         reviewed = review_native_resource_manifest(manifest, snapshot)
         digest = native_resource_manifest_digest(reviewed)

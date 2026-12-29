@@ -397,8 +397,20 @@ class RecipeReplayer:
                 )
             )
             if observes_click_transition:
+                exact_url = False
+                resource_manifest = recipe.provenance.get("native_resource_manifest")
+                if type(resource_manifest) is dict and resource_manifest.get("schema_version") == 3:
+                    from core.foundry.h1_staged_signup import h1_signup_resource_manifest
+
+                    resource_manifest = h1_signup_resource_manifest(
+                        recipe, recipe.provenance.get("h1_review_marker"),
+                    )
+                    exact_url = step.url in {
+                        page["source_url"] for page in resource_manifest["page_contexts"]
+                    }
                 await self._wait_for_recorded_navigation(
                     step.url, timeout_s=step.timeout_s, step_index=index,
+                    exact_url=exact_url,
                 )
             else:
                 await self._driver.navigate(step.url)
@@ -483,13 +495,18 @@ class RecipeReplayer:
 
     async def _wait_for_recorded_navigation(
         self, expected_url: str, *, timeout_s: float, step_index: int,
+        exact_url: bool = False,
     ) -> None:
         """Wait for a click-caused transition instead of issuing duplicate traffic."""
         deadline = time.monotonic() + timeout_s
         expected_boundary = _challenge_boundary(expected_url)
         actual_url = await self._driver.current_url()
         while time.monotonic() < deadline:
-            if _challenge_boundary(actual_url) == expected_boundary:
+            matches = (
+                actual_url == expected_url if exact_url
+                else _challenge_boundary(actual_url) == expected_boundary
+            )
+            if matches:
                 return
             await asyncio.sleep(0.05)
             actual_url = await self._driver.current_url()
