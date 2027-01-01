@@ -73,6 +73,7 @@ public struct BountyFindingReport: Decodable, Identifiable {
 /// Top-level response from GET /v1/scans/bounty-report.
 public struct BountyReportResponse: Decodable {
     public let sessionId: String?
+    public let canonicalRevision: String?
     public let target: String?
     public let count: Int
     public let markdown: String       // Full combined Markdown document
@@ -81,11 +82,13 @@ public struct BountyReportResponse: Decodable {
     enum CodingKeys: String, CodingKey {
         case count, markdown, reports, target
         case sessionId = "session_id"
+        case canonicalRevision = "canonical_revision"
     }
 
     // Explicit init so we can construct empty responses (e.g. HTTP 204)
-    public init(sessionId: String?, target: String?, count: Int, markdown: String, reports: [BountyFindingReport]) {
+    public init(sessionId: String?, target: String?, count: Int, markdown: String, reports: [BountyFindingReport], canonicalRevision: String? = nil) {
         self.sessionId = sessionId
+        self.canonicalRevision = canonicalRevision
         self.target = target
         self.count = count
         self.markdown = markdown
@@ -96,6 +99,7 @@ public struct BountyReportResponse: Decodable {
 // MARK: - Sentinel Results
 
 public struct SentinelResults: Decodable {
+    public let canonicalRevision: String?
     public let scan: ScanSummary?
     public let summary: ResultsSummary?
     public let findings: [FindingDTO]?
@@ -109,6 +113,7 @@ public struct SentinelResults: Decodable {
 
     enum CodingKeys: String, CodingKey {
         case scan, summary, findings, issues, killchain, logs, evidence
+        case canonicalRevision = "canonical_revision"
         case phaseResults = "phase_results"
         case behavioralOneClick = "behavioral_one_click"
         case crossPrincipalElection = "cross_principal_election"

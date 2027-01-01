@@ -2003,6 +2003,7 @@ async def test_h1_share_url_scan_calls_registered_attempt_and_surfaces_no_findin
         ),
     )
     results = await get_scan_results()
+    assert results["canonical_revision"] == read_model.revision
     assert results["findings"] == []
     assert results["behavioral_one_click"] == summary
     assert results["summary"]["counts"]["findings"] == 0

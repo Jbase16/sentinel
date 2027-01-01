@@ -167,6 +167,15 @@ struct ReportView: View {
                 appState.refreshBountyReport()
             }
         }
+        .onChange(of: appState.activeScanSessionID) { _, _ in
+            selectedFindingId = nil
+        }
+        .onChange(of: appState.apiResults?.scan?.sessionId) { _, sessionID in
+            if sessionID != nil { appState.refreshBountyReport() }
+        }
+        .onChange(of: appState.apiResults?.canonicalRevision) { _, revision in
+            if revision != nil { appState.refreshBountyReport() }
+        }
     }
 }
 

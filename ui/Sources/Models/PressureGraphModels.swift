@@ -7,6 +7,71 @@
 
 import Foundation
 
+struct GraphSnapshotIdentity: Equatable {
+    let sessionID: String
+    let graphHash: String
+    let evidenceRevision: String
+
+    init(_ snapshot: PressureGraphDTO) {
+        sessionID = snapshot.sessionId
+        graphHash = snapshot.graphHash
+        evidenceRevision = snapshot.evidenceRevision
+    }
+}
+
+/// Rejects responses from superseded requests, sessions, and evidence snapshots.
+struct GraphSnapshotFreshness {
+    struct Refresh: Equatable {
+        let id = UUID()
+        let sessionID: String
+        let contextGeneration: UInt
+    }
+
+    struct Binding: Equatable {
+        let identity: GraphSnapshotIdentity
+        let epoch = UUID()
+    }
+
+    private var latestRefresh: Refresh?
+    private(set) var binding: Binding?
+
+    mutating func beginRefresh(sessionID: String, contextGeneration: UInt) -> Refresh {
+        let request = Refresh(sessionID: sessionID, contextGeneration: contextGeneration)
+        latestRefresh = request
+        return request
+    }
+
+    func accepts(_ request: Refresh, sessionID: String?, contextGeneration: UInt) -> Bool {
+        latestRefresh == request && request.sessionID == sessionID
+            && request.contextGeneration == contextGeneration
+    }
+
+    mutating func accept(
+        _ snapshot: PressureGraphDTO, for request: Refresh,
+        sessionID: String?, contextGeneration: UInt, expectedEvidenceRevision: String? = nil
+    ) -> Bool {
+        guard accepts(request, sessionID: sessionID, contextGeneration: contextGeneration),
+            snapshot.sessionId == request.sessionID,
+            expectedEvidenceRevision == nil || snapshot.evidenceRevision == expectedEvidenceRevision
+        else { return false }
+        let identity = GraphSnapshotIdentity(snapshot)
+        if binding?.identity != identity {
+            binding = Binding(identity: identity)
+        }
+        return true
+    }
+
+    func isCurrent(_ candidate: Binding?, sessionID: String?) -> Bool {
+        guard let candidate else { return false }
+        return binding == candidate && candidate.identity.sessionID == sessionID
+    }
+
+    mutating func invalidate() {
+        latestRefresh = nil
+        binding = nil
+    }
+}
+
 public struct PressureGraphDTO: Decodable, Sendable {
     public let sessionId: String
     public let evidenceRevision: String

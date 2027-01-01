@@ -148,6 +148,8 @@ class ReportGenerateResponse(BaseModel):
     candidate_digest: str
     render_digest: str
     canonical_revision: str
+    source_session_id: str
+    source_revision: str
     reproduction_kind: str
     replayable: bool
     lineage_digest: str
@@ -253,6 +255,8 @@ async def generate_report(
         candidate_digest=candidate.candidate_digest,
         render_digest=rendered.render_digest,
         canonical_revision=candidate.canonical_revision,
+        source_session_id=read_model.session_id,
+        source_revision=read_model.revision,
         reproduction_kind=payload["reproduction_kind"],
         replayable=payload["replayable"],
         lineage_digest=payload["lineage_digest"],

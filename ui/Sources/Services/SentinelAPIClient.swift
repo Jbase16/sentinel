@@ -268,6 +268,7 @@ public struct SentinelAPIClient: Sendable {
     /// Backend may return 202 (Accepted) OR 200 (OK) with a JSON body:
     ///   {"session_id":"...","status":"started"}
     /// Both are success.
+    @discardableResult
     public func startScan(
         target: String,
         modules: [String] = [],
@@ -285,9 +286,9 @@ public struct SentinelAPIClient: Sendable {
         behavioralOneClick: BehavioralOneClickProfile? = nil,
         accountFlow: Bool = false
     )
-        async throws
+        async throws -> String
     {
-        guard let url = URL(string: "/v1/scans/start", relativeTo: baseURL) else { return }
+        guard let url = URL(string: "/v1/scans/start", relativeTo: baseURL) else { throw APIError.badStatus }
         var request = authenticatedRequest(url: url, method: "POST")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
@@ -312,7 +313,11 @@ public struct SentinelAPIClient: Sendable {
 
         // ✅ Accept BOTH 200 and 202 as success.
         if http.statusCode == 200 || http.statusCode == 202 {
-            return
+            let body = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            guard let sessionID = body?["session_id"] as? String, !sessionID.isEmpty else {
+                throw APIError.badStatus
+            }
+            return sessionID
         }
 
         // Everything else: log body for debugging.
@@ -704,23 +709,34 @@ public struct SentinelAPIClient: Sendable {
 
     /// Approve a pending action
     public func approveAction(id: String) async throws {
-        guard let url = URL(string: "/v1/actions/\(id)/approve", relativeTo: baseURL) else {
-            return
-        }
-        let request = authenticatedRequest(url: url, method: "POST")
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw Self.parseAPIError(data: data, response: response)
-        }
+        try await submitActionDecision(id: id, approve: true)
     }
 
     /// Deny a pending action
     public func denyAction(id: String) async throws {
-        guard let url = URL(string: "/v1/actions/\(id)/deny", relativeTo: baseURL) else { return }
+        try await submitActionDecision(id: id, approve: false)
+    }
+
+    private func submitActionDecision(id: String, approve: Bool) async throws {
+        let decision = approve ? "approve" : "deny"
+        guard let url = URL(string: "/v1/ai/actions/\(id)/\(decision)", relativeTo: baseURL) else {
+            throw APIError.badStatus
+        }
         let request = authenticatedRequest(url: url, method: "POST")
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             throw Self.parseAPIError(data: data, response: response)
+        }
+        struct DecisionResponse: Decodable {
+            let status: String
+            let action_id: String
+        }
+        let result = try JSONDecoder().decode(DecisionResponse.self, from: data)
+        guard result.action_id == id, result.status == (approve ? "approved" : "denied") else {
+            throw APIError.serverError(
+                code: "ACTION_DECISION_MISMATCH",
+                message: "The server did not confirm this action decision. The action remains pending."
+            )
         }
     }
 

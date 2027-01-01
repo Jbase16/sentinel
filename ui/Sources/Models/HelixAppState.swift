@@ -84,6 +84,23 @@ public class HelixAppState: ObservableObject {
     @Published var latestPressureGraph: PressureGraphDTO? = nil
     @Published var showDecisionLayerInGraph: Bool = false
     @Published var hideLowSignalGraphNodes: Bool = true
+    private var graphFreshness = GraphSnapshotFreshness()
+    private var graphAnalysisBinding: GraphSnapshotFreshness.Binding?
+    private var graphInsightBindings: [String: GraphSnapshotFreshness.Binding] = [:]
+    private var graphAnalysisRequestID: UUID?
+    private var graphInsightRequestIDs: [String: UUID] = [:]
+
+    var currentGraphAnalysis: TopologyResponse? {
+        graphFreshness.isCurrent(graphAnalysisBinding, sessionID: activeScanSessionID)
+            ? graphAnalysis : nil
+    }
+
+    func currentGraphInsights(for nodeID: String) -> [InsightClaim] {
+        guard graphFreshness.isCurrent(
+            graphInsightBindings[nodeID], sessionID: activeScanSessionID
+        ) else { return [] }
+        return insightsByNode[nodeID] ?? []
+    }
 
     // MARK: - Replay State (Time Travel)
     @Published var allEvents: [GraphEvent] = []  // The Tape
@@ -95,12 +112,22 @@ public class HelixAppState: ObservableObject {
 
     @Published var apiLogs: [String] = []  // Buffered logs from Python core
     @Published var apiResults: SentinelResults?  // Latest scan snapshot
+    @Published private(set) var activeScanSessionID: String?
+    private(set) var scanContextGeneration: UInt = 0
+    private var awaitingScanSession = false
+    private var statusRequestGeneration: UInt = 0
+    private var resultsRequestGeneration: UInt = 0
+    private var reportRequestGeneration: UInt = 0
+    private var bountyRequestGeneration: UInt = 0
+    private var pocRequestGenerations: [String: UUID] = [:]
     @Published var engineStatus: EngineStatus?
     @Published var aiStatus: AIStatus?
     @Published var availableModels: [String] = ModelRouter.defaultCandidates
     @Published var preferredModel: String = ModelRouter.defaultPreferredModel
     @Published var autoRoutingEnabled: Bool = true
     @Published var pendingActions: [PendingAction] = []
+    @Published private(set) var actionRequestsInFlight: Set<String> = []
+    @Published private(set) var actionErrors: [String: String] = [:]
     @Published var isGhostActive: Bool = false
     @Published var ghostPort: Int? = nil
 
@@ -128,6 +155,32 @@ public class HelixAppState: ObservableObject {
     @Published var bountyMinSeverity: String = "LOW"
     @Published var bountyPlatform: String = "hackerone"
 
+    /// All investigation views share this session boundary. An older async
+    /// response must never repopulate a newly selected investigation.
+    func selectScanSession(_ sessionID: String?, force: Bool = false) {
+        let sessionID = sessionID.flatMap { $0.isEmpty ? nil : $0 }
+        guard force || activeScanSessionID != sessionID else { return }
+        scanContextGeneration &+= 1
+        activeScanSessionID = sessionID
+        apiResults = nil
+        engineStatus = nil
+        invalidateReports()
+        invalidateGraphState()
+    }
+
+    func invalidateReports() {
+        reportRequestGeneration &+= 1
+        bountyRequestGeneration &+= 1
+        pocRequestGenerations.removeAll()
+        activeReportMarkdown = ""
+        activeReportMeta = nil
+        activePoCByFindingId.removeAll()
+        bountyReport = nil
+        bountyReportError = nil
+        bountyReportIsLoading = false
+        reportContent.removeAll()
+    }
+
     // MARK: - Scope State (P3)
     /// Lines of scope rules entered in the UI (e.g. "*.example.com", "!staging.example.com")
     @Published var scopeRules: [String] = []
@@ -139,11 +192,11 @@ public class HelixAppState: ObservableObject {
 
     private let llm: LLMService
 
-    init(llm: LLMService) {
+    init(llm: LLMService, apiClient: SentinelAPIClient = SentinelAPIClient()) {
         self.llm = llm
 
         // Initialize Services
-        self.apiClient = SentinelAPIClient()
+        self.apiClient = apiClient
         self.cortexStream = CortexStream()
         self.ptyClient = PTYClient()
         self.cortexClient = CortexClient()
@@ -204,6 +257,10 @@ public class HelixAppState: ObservableObject {
                     // Update scan-running state from the authoritative scan lifecycle events.
                     switch event.eventType {
                     case .scanStarted:
+                        // SSE can replay historical scan_id events. Resolve the
+                        // current session from status rather than selecting a
+                        // replayed event's investigation.
+                        self.refreshStatus()
                         self.decisions.removeAll()  // Clear old decisions
                         self.isScanRunning = true
                         self.scanStartTime = Date(timeIntervalSince1970: event.timestamp)
@@ -410,40 +467,76 @@ public class HelixAppState: ObservableObject {
 
     /// Pull the latest Pressure Graph snapshot.
     func refreshGraph() {
+        guard let sessionID = activeScanSessionID else {
+            invalidateGraphState()
+            return
+        }
+        let request = graphFreshness.beginRefresh(
+            sessionID: sessionID, contextGeneration: scanContextGeneration
+        )
         Task {
             do {
-                if let graph = try await apiClient.fetchGraph() {
-                    print(
-                        "[AppState] Graph refreshed: \(graph.count.nodes) nodes, \(graph.count.edges) edges"
-                    )
-                    await MainActor.run {
-                        self.latestPressureGraph = graph
-                    }
-                    cortexStream.updateFromPressureGraph(
-                        graph,
-                        includeDecisionLayer: self.showDecisionLayerInGraph,
-                        hideLowSignalNodes: self.hideLowSignalGraphNodes
-                    )
-                } else {
-                    // 204 No Content is normal during scan initialization
-                    // Session may not be fully created yet
-                    print(
-                        "[AppState] Graph refresh returned nil (204 No Content - session not ready yet)"
-                    )
-                    await MainActor.run {
-                        self.latestPressureGraph = nil
-                    }
+                let graph = try await apiClient.fetchGraph()
+                guard graphFreshness.accepts(
+                    request, sessionID: activeScanSessionID,
+                    contextGeneration: scanContextGeneration
+                ) else { return }
+                guard let graph else {
+                    invalidateGraphState()
+                    return
                 }
+                // Results may have advanced while this graph request was in flight.
+                let expectedEvidenceRevision = apiResults?.scan?.sessionId == sessionID
+                    ? apiResults?.canonicalRevision : nil
+                let previousBinding = graphFreshness.binding
+                guard graphFreshness.accept(
+                    graph, for: request, sessionID: activeScanSessionID,
+                    contextGeneration: scanContextGeneration,
+                    expectedEvidenceRevision: expectedEvidenceRevision
+                ) else {
+                    invalidateGraphState()
+                    return
+                }
+                if previousBinding != graphFreshness.binding {
+                    invalidateGraphAnalysis()
+                }
+                latestPressureGraph = graph
+                cortexStream.updateFromPressureGraph(
+                    graph,
+                    includeDecisionLayer: showDecisionLayerInGraph,
+                    hideLowSignalNodes: hideLowSignalGraphNodes
+                )
             } catch {
-                // Don't log errors as warnings during scan startup
-                // The session initialization race condition is expected
-                print("[AppState] Graph refresh failed (expected during scan startup): \(error)")
+                guard graphFreshness.accepts(
+                    request, sessionID: activeScanSessionID,
+                    contextGeneration: scanContextGeneration
+                ) else { return }
+                invalidateGraphState()
+                print("[AppState] Graph snapshot unavailable: \(error)")
             }
         }
     }
 
+    private func invalidateGraphAnalysis() {
+        graphAnalysisRequestID = nil
+        graphInsightRequestIDs.removeAll()
+        graphAnalysisBinding = nil
+        graphInsightBindings.removeAll()
+        graphAnalysis = nil
+        insightsByNode.removeAll()
+    }
+
+    func invalidateGraphState() {
+        graphFreshness.invalidate()
+        invalidateGraphAnalysis()
+        latestPressureGraph = nil
+        cortexStream.reset()
+    }
+
     func applyGraphLayerVisibility() {
-        guard let graph = latestPressureGraph else {
+        guard let graph = latestPressureGraph,
+            graphFreshness.isCurrent(graphFreshness.binding, sessionID: activeScanSessionID)
+        else {
             self.refreshGraph()
             return
         }
@@ -511,20 +604,31 @@ public class HelixAppState: ObservableObject {
 
     /// Function approveAction.
     func approveAction(_ action: PendingAction) {
-        Task {
-            try? await apiClient.approveAction(id: action.id)
-            await MainActor.run {
-                self.pendingActions.removeAll { $0.id == action.id }
-            }
-        }
+        submitActionDecision(action, approve: true)
     }
 
     /// Function denyAction.
     func denyAction(_ action: PendingAction) {
+        submitActionDecision(action, approve: false)
+    }
+
+    private func submitActionDecision(_ action: PendingAction, approve: Bool) {
+        guard pendingActions.contains(where: { $0.id == action.id }),
+              actionRequestsInFlight.insert(action.id).inserted else { return }
+        actionErrors.removeValue(forKey: action.id)
         Task {
-            try? await apiClient.denyAction(id: action.id)
-            await MainActor.run {
-                self.pendingActions.removeAll { $0.id == action.id }
+            defer { actionRequestsInFlight.remove(action.id) }
+            do {
+                if approve {
+                    try await apiClient.approveAction(id: action.id)
+                } else {
+                    try await apiClient.denyAction(id: action.id)
+                }
+                pendingActions.removeAll { $0.id == action.id }
+                actionErrors.removeValue(forKey: action.id)
+            } catch {
+                let decision = approve ? "approve" : "deny"
+                actionErrors[action.id] = "Could not \(decision) action: \(error.localizedDescription)"
             }
         }
     }
@@ -549,21 +653,26 @@ public class HelixAppState: ObservableObject {
 
     /// Refresh backend connection status.
     func refreshStatus() {
+        statusRequestGeneration &+= 1
+        let request = statusRequestGeneration
+        let context = scanContextGeneration
         Task {
             do {
                 let status = try await apiClient.fetchStatus()
-                await MainActor.run {
-                    self.engineStatus = status
-                    self.aiStatus = status?.ai
-                    // Lifecycle events provide immediate transitions, while the
-                    // backend snapshot repairs stale or incomplete event replay.
-                    if let status {
-                        self.isScanRunning = status.scanRunning
-                        if !status.scanRunning {
-                            self.scanStartTime = nil
-                        }
+                guard request == statusRequestGeneration,
+                      context == scanContextGeneration, !awaitingScanSession else { return }
+                self.aiStatus = status?.ai
+                if let status {
+                    if let sessionID = status.scanState?.sessionId,
+                       sessionID != activeScanSessionID {
+                        selectScanSession(sessionID)
+                        refreshResults()
+                        refreshGraph()
                     }
+                    self.isScanRunning = status.scanRunning
+                    if !status.scanRunning { self.scanStartTime = nil }
                 }
+                self.engineStatus = status
             } catch {
                 print("[AppState] Status refresh failed: \(error)")
             }
@@ -585,38 +694,36 @@ public class HelixAppState: ObservableObject {
         }
     }
 
-    /// Refresh scan findings/results.
+    /// Refresh only the current investigation. Request order and context
+    /// generation fence responses from earlier scans, including empty scans.
     func refreshResults() {
+        resultsRequestGeneration &+= 1
+        let request = resultsRequestGeneration
+        let context = scanContextGeneration
         Task {
             do {
-                if let results = try await apiClient.fetchResults() {
-                    await MainActor.run {
-                        // Defensive merge: Don't overwrite existing findings with empty/incomplete data
-                        // during an active scan. This prevents findings from disappearing when the
-                        // backend returns a partial snapshot.
-                        let currentFindingsCount = self.apiResults?.findings?.count ?? 0
-                        let newFindingsCount = results.findings?.count ?? 0
-
-                        // Only update if:
-                        // 1. We have no current results yet, OR
-                        // 2. New results have > 0 findings (always accept non-empty data), OR
-                        // 3. New results have >= findings count (never go backwards), OR
-                        // 4. Scan is not running (allow full replacement when scan is complete)
-                        let shouldUpdate =
-                            self.apiResults == nil
-                            || newFindingsCount > 0  // NEW: Always accept non-zero findings
-                            || newFindingsCount >= currentFindingsCount
-                            || !self.isScanRunning
-
-                        if shouldUpdate {
-                            self.apiResults = results
-                            print("[AppState] Results updated: \(newFindingsCount) findings")
-                        } else {
-                            print(
-                                "[AppState] Ignoring empty results: current=\(currentFindingsCount), new=\(newFindingsCount)"
-                            )
-                        }
-                    }
+                let results = try await apiClient.fetchResults()
+                guard request == resultsRequestGeneration,
+                      context == scanContextGeneration, !awaitingScanSession else { return }
+                guard let results, let sessionID = results.scan?.sessionId,
+                      !sessionID.isEmpty else {
+                    apiResults = nil
+                    invalidateReports()
+                    invalidateGraphState()
+                    return
+                }
+                if activeScanSessionID == nil {
+                    selectScanSession(sessionID)
+                    refreshStatus()
+                }
+                guard sessionID == activeScanSessionID else { return }
+                let changed = apiResults?.canonicalRevision != results.canonicalRevision
+                    || apiResults?.findings != results.findings
+                apiResults = results
+                if changed {
+                    invalidateReports()
+                    invalidateGraphState()
+                    refreshGraph()
                 }
             } catch {
                 print("[AppState] Results refresh failed: \(error)")
@@ -810,16 +917,7 @@ public class HelixAppState: ObservableObject {
     }
 
     private func currentChatSessionID() -> String? {
-        if let sessionID = apiResults?.scan?.sessionId, !sessionID.isEmpty {
-            return sessionID
-        }
-        if let sessionID = engineStatus?.scanState?.sessionId, !sessionID.isEmpty {
-            return sessionID
-        }
-        if let sessionID = latestPressureGraph?.sessionId, !sessionID.isEmpty {
-            return sessionID
-        }
-        return nil
+        awaitingScanSession ? nil : activeScanSessionID
     }
 
     /// Function startScan.
@@ -842,10 +940,13 @@ public class HelixAppState: ObservableObject {
     ) {
         print("[AppState] startScan invoked target=\(target) mode=\(mode.rawValue)")
         scanStartError = nil
+        guard !awaitingScanSession else { return }
+        awaitingScanSession = true
+        selectScanSession(nil, force: true)
         Task {
             do {
                 print("[AppState] About to call apiClient.startScan...")
-                try await apiClient.startScan(
+                let sessionID = try await apiClient.startScan(
                     target: target,
                     modules: modules,
                     mode: mode.rawValue,
@@ -862,6 +963,11 @@ public class HelixAppState: ObservableObject {
                     behavioralOneClick: behavioralOneClick,
                     accountFlow: accountFlow
                 )
+                awaitingScanSession = false
+                selectScanSession(sessionID)
+                refreshStatus()
+                refreshResults()
+                refreshGraph()
                 print("[AppState] apiClient.startScan succeeded")
 
                 // Auto-open target if Ghost Protocol is active
@@ -876,6 +982,9 @@ public class HelixAppState: ObservableObject {
                     }
                 }
             } catch {
+                awaitingScanSession = false
+                refreshStatus()
+                refreshResults()
                 scanStartError = error.localizedDescription
                 print("[AppState] Failed to start scan")
                 print("  error type: \(type(of: error))")
@@ -1013,12 +1122,17 @@ public class HelixAppState: ObservableObject {
     }
 
     func fetchAnalysis() {
+        guard let snapshot = latestPressureGraph,
+            let binding = graphFreshness.binding,
+            graphFreshness.isCurrent(binding, sessionID: activeScanSessionID)
+        else {
+            refreshGraph()
+            return
+        }
+        let contextGeneration = scanContextGeneration
+        let requestID = UUID()
+        graphAnalysisRequestID = requestID
         Task {
-            guard let snapshot = self.latestPressureGraph else {
-                self.refreshGraph()
-                return
-            }
-
             let graphDTO = self.canonicalGraphData(from: snapshot)
             let entryNodes = snapshot.entryNodes ?? []
             let criticalNodes = snapshot.criticalAssets ?? []
@@ -1030,12 +1144,14 @@ public class HelixAppState: ObservableObject {
                     criticalAssets: criticalNodes
                 )
 
-                await MainActor.run {
-                    self.graphAnalysis = analysis
-                    print(
-                        "[Analysis] Received topology: \(analysis.critical_paths?.count ?? 0) critical-path candidates"
-                    )
-                }
+                guard graphAnalysisRequestID == requestID,
+                    scanContextGeneration == contextGeneration,
+                    graphFreshness.isCurrent(binding, sessionID: activeScanSessionID)
+                else { return }
+                // The analyzer hashes its normalized input, not the canonical snapshot.
+                // Retain the exact source binding independently of that response hash.
+                graphAnalysisBinding = binding
+                graphAnalysis = analysis
             } catch {
                 print("[Analysis] Topology fetch failed: \(error)")
             }
@@ -1044,12 +1160,16 @@ public class HelixAppState: ObservableObject {
 
     func fetchInsights(for nodeID: String) {
         guard let snapshot = latestPressureGraph,
+            let binding = graphFreshness.binding,
+            graphFreshness.isCurrent(binding, sessionID: activeScanSessionID),
             snapshot.nodes.contains(where: { $0.id == nodeID })
         else {
             print("[Analysis] Skipping insight fetch - Node is absent from the canonical snapshot.")
             return
         }
-
+        let contextGeneration = scanContextGeneration
+        let requestID = UUID()
+        graphInsightRequestIDs[nodeID] = requestID
         Task {
             let graphDTO = self.canonicalGraphData(from: snapshot)
 
@@ -1062,10 +1182,13 @@ public class HelixAppState: ObservableObject {
                     type: "cluster_summary"  // Default type
                 )
 
-                await MainActor.run {
-                    self.insightsByNode[nodeID] = response.insights
-                    print("[Analysis] Received \(response.insights.count) insights for \(nodeID)")
-                }
+                guard graphInsightRequestIDs[nodeID] == requestID,
+                    scanContextGeneration == contextGeneration,
+                    graphFreshness.isCurrent(binding, sessionID: activeScanSessionID),
+                    response.graph_hash == snapshot.graphHash
+                else { return }
+                graphInsightBindings[nodeID] = binding
+                insightsByNode[nodeID] = response.insights
             } catch {
                 print("[Analysis] Insights fetch failed: \(error)")
             }
@@ -1084,6 +1207,8 @@ struct PendingAction: Identifiable, Decodable {
 }
 
 struct ReportGenerateResponse: Decodable {
+    let source_session_id: String
+    let source_revision: String
     let report_id: String
     let created_at: String?
     let candidate_digest: String
@@ -1115,76 +1240,56 @@ extension HelixAppState {
         format: String = "markdown",
         findingId: String? = nil
     ) async {
-        guard let sessionID = currentChatSessionID() else {
-            await MainActor.run {
-                self.activeReportMeta = nil
-                self.activeReportMarkdown = "Report generation requires an active scan session."
-            }
-            return
-        }
-
+        guard let sessionID = currentChatSessionID() else { return }
+        reportRequestGeneration &+= 1
+        let request = reportRequestGeneration
+        let context = scanContextGeneration
+        let revision = apiResults?.canonicalRevision
+        activeReportMeta = nil
+        activeReportMarkdown = ""
         do {
             let decoded = try await apiClient.generateReport(
-                target: target,
-                scope: scope,
-                format: format,
-                includeAttackPaths: true,
-                maxPaths: 5,
-                sessionId: sessionID,
-                findingId: findingId
+                target: target, scope: scope, format: format,
+                includeAttackPaths: true, maxPaths: 5,
+                sessionId: sessionID, findingId: findingId
             )
-            await MainActor.run {
-                self.activeReportMeta = decoded
-                self.activeReportMarkdown =
-                    (decoded.format.lowercased() == "markdown") ? decoded.content : decoded.content
-            }
+            guard context == scanContextGeneration, sessionID == activeScanSessionID,
+                  request == reportRequestGeneration else { return }
+            guard decoded.source_session_id == sessionID,
+                  revision == nil || decoded.source_revision == revision else { throw APIError.badStatus }
+            activeReportMeta = decoded
+            activeReportMarkdown = decoded.content
         } catch {
-            print("[Report] Generation failed: \(error)")
-            await MainActor.run {
-                self.activeReportMeta = nil
-                self.activeReportMarkdown =
-                    "Report generation failed: \(error.localizedDescription)"
-            }
+            guard context == scanContextGeneration, sessionID == activeScanSessionID,
+                  request == reportRequestGeneration else { return }
+            activeReportMeta = nil
+            activeReportMarkdown = "Report generation failed: \(error.localizedDescription)"
         }
     }
 
     func fetchPoC(findingId: String) async {
-        guard let sessionID = currentChatSessionID() else {
-            await MainActor.run {
-                self.activePoCByFindingId[findingId] = PoCResponse(
-                    finding_id: findingId,
-                    title: "PoC unavailable",
-                    risk: "unknown",
-                    safe: false,
-                    commands: [],
-                    notes: ["PoC generation requires an active scan session."],
-                    created_at: ""
-                )
-            }
-            return
-        }
-
+        guard let sessionID = currentChatSessionID(),
+              apiResults?.scan?.sessionId == sessionID,
+              apiResults?.findings?.contains(where: { $0.id == findingId }) == true
+        else { return }
+        let request = UUID()
+        let context = scanContextGeneration
+        pocRequestGenerations[findingId] = request
+        activePoCByFindingId.removeValue(forKey: findingId)
         do {
-            let decoded = try await apiClient.fetchPoC(
-                findingId: findingId,
-                sessionId: sessionID
-            )
-            await MainActor.run {
-                self.activePoCByFindingId[findingId] = decoded
-            }
+            let decoded = try await apiClient.fetchPoC(findingId: findingId, sessionId: sessionID)
+            guard context == scanContextGeneration, sessionID == activeScanSessionID,
+                  pocRequestGenerations[findingId] == request else { return }
+            guard decoded.finding_id == findingId else { throw APIError.badStatus }
+            activePoCByFindingId[findingId] = decoded
         } catch {
-            print("[PoC] Fetch failed: \(error)")
-            await MainActor.run {
-                self.activePoCByFindingId[findingId] = PoCResponse(
-                    finding_id: findingId,
-                    title: "PoC unavailable",
-                    risk: "unknown",
-                    safe: false,
-                    commands: [],
-                    notes: ["Failed to fetch PoC: \(error.localizedDescription)"],
-                    created_at: ""
-                )
-            }
+            guard context == scanContextGeneration, sessionID == activeScanSessionID,
+                  pocRequestGenerations[findingId] == request else { return }
+            activePoCByFindingId[findingId] = PoCResponse(
+                finding_id: findingId, title: "PoC unavailable", risk: "unknown",
+                safe: false, commands: [],
+                notes: ["Failed to fetch PoC: \(error.localizedDescription)"], created_at: ""
+            )
         }
     }
 
@@ -1192,35 +1297,43 @@ extension HelixAppState {
 
     /// Fetch the bounty report for the active/most-recent scan.
     func refreshBountyReport() {
-        bountyReportIsLoading = true
-        bountyReportError = nil
-
-        let sessionId = apiResults?.scan?.sessionId ?? engineStatus?.scanState?.sessionId
+        guard let sessionID = currentChatSessionID() else {
+            bountyReport = nil
+            bountyReportIsLoading = false
+            return
+        }
+        bountyRequestGeneration &+= 1
+        let request = bountyRequestGeneration
+        let context = scanContextGeneration
         let minSev = bountyMinSeverity
         let platform = bountyPlatform
-
+        let revision = apiResults?.canonicalRevision
+        bountyReport = nil
+        bountyReportIsLoading = true
+        bountyReportError = nil
         Task {
             do {
                 let result = try await apiClient.fetchBountyReport(
-                    sessionId: sessionId,
-                    minSeverity: minSev,
-                    format: "markdown",
-                    platform: platform
+                    sessionId: sessionID, minSeverity: minSev,
+                    format: "markdown", platform: platform
                 )
-                await MainActor.run {
-                    self.bountyReport = result
-                    self.bountyReportIsLoading = false
-                    print("[BountyReport] Fetched \(result.count) reports")
-                }
+                guard context == scanContextGeneration, sessionID == activeScanSessionID,
+                      request == bountyRequestGeneration,
+                      minSev == bountyMinSeverity, platform == bountyPlatform else { return }
+                guard result.sessionId == sessionID,
+                      revision == nil || result.canonicalRevision == revision else { throw APIError.badStatus }
+                bountyReport = result
+                bountyReportIsLoading = false
             } catch {
-                await MainActor.run {
-                    self.bountyReportError = error.localizedDescription
-                    self.bountyReportIsLoading = false
-                    print("[BountyReport] Fetch failed: \(error)")
-                }
+                guard context == scanContextGeneration, sessionID == activeScanSessionID,
+                      request == bountyRequestGeneration,
+                      minSev == bountyMinSeverity, platform == bountyPlatform else { return }
+                bountyReportError = error.localizedDescription
+                bountyReportIsLoading = false
             }
         }
     }
+
 }
 
 // MARK: - TEMPORARY CONSOLIDATION: CortexClient

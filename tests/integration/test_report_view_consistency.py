@@ -127,7 +127,9 @@ class _FakeDB:
 
 
 class _FakeCanonicalReadModel:
-    def __init__(self, findings: List[Dict[str, Any]]) -> None:
+    def __init__(self, session_id: str, findings: List[Dict[str, Any]]) -> None:
+        self.session_id = session_id
+        self.revision = f"canonical_session_read_model:{session_id}"
         self._findings = findings
 
     def finding_views(self) -> List[Dict[str, Any]]:
@@ -146,6 +148,7 @@ class TestEndpointSessionScoping:
         def load_read_model(requested_session_id):
             fake_db.canonical_read_calls.append(requested_session_id)
             return _FakeCanonicalReadModel(
+                requested_session_id,
                 fake_db._sessions.get(requested_session_id, [])
             )
         monkeypatch.setattr(
@@ -164,7 +167,7 @@ class TestEndpointSessionScoping:
         }
         candidate = SimpleNamespace(
             candidate_digest="submission_candidate:" + "a" * 64,
-            canonical_revision="canonical_session_read_model:" + "b" * 64,
+            canonical_revision="candidate_canonical_revision:" + "b" * 64,
             finding_id=selected["id"],
             target_url=selected["target"],
         )
@@ -206,6 +209,9 @@ class TestEndpointSessionScoping:
         resp = await self._call(fake, monkeypatch, "sess-A")
         # Endpoint pulled the canonical revision for the requested session.
         assert fake.canonical_read_calls == ["sess-A"]
+        assert resp.source_session_id == "sess-A"
+        assert resp.source_revision == "canonical_session_read_model:sess-A"
+        assert resp.source_revision != resp.canonical_revision
         assert resp.claims["title"] == "Missing Security Header"
         assert "content-security-policy absent" in resp.content
 

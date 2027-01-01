@@ -128,8 +128,6 @@ struct MainWindowView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                    // Time Travel Scrubber
-                    SentinelTimelineView()
                 }
             }
         }
@@ -260,8 +258,8 @@ struct BackendStatusBadge: View {
     }
 }
 
-// MARK: - TEMPORARY CONSOLIDATION: SentinelTimelineView
-// Moved here because Xcode project target membership for 'TimeTravel/TimelineView.swift' is likely broken.
+// MARK: - Unmounted legacy timeline
+// Retained while replay is incomplete; the production window exposes the live Audit Feed.
 
 struct SentinelTimelineView: View {
     @EnvironmentObject var appState: HelixAppState

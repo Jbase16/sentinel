@@ -86,6 +86,10 @@ def test_cortex_and_ai_reports_share_candidate_and_ai_cannot_add_claims(
     ))
 
     assert cortex_response.candidate_digest == expected.candidate_digest
+    assert cortex_response.source_session_id == read_model.session_id
+    assert cortex_response.source_revision == read_model.revision
+    assert cortex_response.canonical_revision == expected.canonical_revision
+    assert cortex_response.source_revision != cortex_response.canonical_revision
     assert ai_response["candidate_digest"] == expected.candidate_digest
     assert cortex_response.claims == ai_response["claims"]
     assert cortex_response.claims == expected.to_dict()["claims"]
@@ -109,6 +113,46 @@ def test_cortex_and_ai_reports_share_candidate_and_ai_cannot_add_claims(
     assert section["candidate_digest"] == expected.candidate_digest
     assert section["claims"] == expected.to_dict()["claims"]
     assert "Remote code execution" not in section["content"]
+
+
+def test_cortex_report_source_revision_tracks_session_without_changing_candidate(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    from core.identity.http_observation import record_http_observation
+    from core.server.routers import cortex
+    from tests.unit.test_ocb_s19_candidate_assembly import (
+        _deny_target_requests, _wire_surfaces,
+    )
+
+    proof = _family_r(tmp_path, monkeypatch)
+    _select_captures(proof)
+    origin = _wire_surfaces(proof, monkeypatch)
+    _deny_target_requests(monkeypatch)
+    request = cortex.ReportGenerateRequest(
+        target=origin, session_id=proof.session_id, finding_id=proof.finding_id,
+    )
+    before_model = proof.read_model()
+    before = asyncio.run(cortex.generate_report(request, graph_analyzer=SimpleNamespace()))
+
+    # New evidence changes the real session projection without changing this
+    # finding's retained proof. Candidate identity must remain stable while the
+    # response names the exact newer source snapshot used by the endpoint.
+    record_http_observation(
+        proof.ledger(), source="verify_console",
+        identity=before_model.observations[0].identity,
+        method="GET", url=f"{origin}/health", response_status=200,
+        raw_evidence={"response_status": 200, "response_body": "healthy"},
+    )
+    after_model = proof.read_model()
+    after = asyncio.run(cortex.generate_report(request, graph_analyzer=SimpleNamespace()))
+
+    assert before_model.revision != after_model.revision
+    assert before.source_session_id == after.source_session_id == proof.session_id
+    assert before.source_revision == before_model.revision
+    assert after.source_revision == after_model.revision
+    assert before.candidate_digest == after.candidate_digest
+    assert before.canonical_revision == after.canonical_revision
+    assert before.content == after.content
 
 
 def test_response_only_verify_evidence_cannot_be_relabelled_as_a_request_recipe(

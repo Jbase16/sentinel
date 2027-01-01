@@ -86,6 +86,20 @@ struct ActionCard: View {
             Text("Target: \(action.target ?? "Unknown")")
                 .font(.caption)
                 .foregroundColor(.secondary)
+
+            if let error = appState.actionErrors[action.id] {
+                Text(error)
+                    .font(.caption)
+                    .foregroundColor(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if appState.actionRequestsInFlight.contains(action.id) {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("Sending decision…").font(.caption)
+                }
+            }
             
             HStack {
                 Button(action: { appState.denyAction(action) }) {
@@ -102,6 +116,7 @@ struct ActionCard: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.green)
             }
+            .disabled(appState.actionRequestsInFlight.contains(action.id))
         }
         .padding()
         .frame(width: 280)

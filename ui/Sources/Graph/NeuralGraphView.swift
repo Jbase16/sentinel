@@ -250,7 +250,7 @@ struct InteractiveGraphContainer: View {
             NeuralGraphView(
                 nodes: appState.cortexStream.nodes,
                 edges: appState.cortexStream.edges,
-                analysis: appState.graphAnalysis,
+                analysis: appState.currentGraphAnalysis,
                 selectedNodeId: $selectedNodeId,
                 selectedNodePoint: $selectedOverlayPos,
                 labels: $labels
@@ -278,6 +278,15 @@ struct InteractiveGraphContainer: View {
                     appState.fetchInsights(for: id)
                 }
             }
+            .onChange(of: appState.latestPressureGraph.map { GraphSnapshotIdentity($0) }) { _, _ in
+                selectedNodeId = nil
+                selectedOverlayPos = nil
+                labels = []
+                if !appState.isScanRunning, appState.latestPressureGraph != nil {
+                    appState.fetchAnalysis()
+                }
+            }
+            .onAppear { appState.fetchAnalysis() }
             .onChange(of: appState.isScanRunning) {
                 if !appState.isScanRunning {
                     // Refresh Analysis when scan completes
@@ -297,7 +306,7 @@ struct InteractiveGraphContainer: View {
             // OVERLAY LAYER
             if let id = selectedNodeId, let pos = selectedOverlayPos {
                 let selectedNode = appState.cortexStream.nodes.first { $0.id == id }
-                let insights = appState.insightsByNode[id] ?? []
+                let insights = appState.currentGraphInsights(for: id)
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text(id)

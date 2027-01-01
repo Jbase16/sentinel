@@ -4829,6 +4829,7 @@ async def get_scan_results():
         )
 
     result = {
+        "canonical_revision": read_model.revision,
         "scan": {
             "target": scan_state.get("target"),
             "modules": scan_state.get("modules") or [],

@@ -48,6 +48,15 @@ struct BountyReportView: View {
             // ── Right pane: selected finding detail ──
             detailPane
         }
+        .onChange(of: appState.activeScanSessionID) { _, _ in
+            selectedFindingId = nil
+        }
+        .onChange(of: appState.bountyMinSeverity) { _, _ in
+            appState.refreshBountyReport()
+        }
+        .onChange(of: appState.bountyPlatform) { _, _ in
+            appState.refreshBountyReport()
+        }
     }
 
     // MARK: - Control Bar

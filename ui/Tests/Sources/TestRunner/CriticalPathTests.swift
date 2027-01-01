@@ -3258,7 +3258,7 @@ private final class ScanStartCaptureProtocol: URLProtocol {
             return
         }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data("{}".utf8))
+        client?.urlProtocol(self, didLoad: Data(#"{"session_id":"scan-fixture","status":"started"}"#.utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
 
