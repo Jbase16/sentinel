@@ -277,7 +277,7 @@ def _retained_parent_current(plan: AccountFlowPlan, parent: AuthorizationEnvelop
 
 async def _reuse_retained_resources(
     plan: AccountFlowPlan, persona_id: str, parent: AuthorizationEnvelope,
-) -> bool:
+) -> str | None:
     """Prove an existing window under its own resource context, without replay.
 
     Signup and login pages can have different recorded resource manifests. An
@@ -299,12 +299,12 @@ async def _reuse_retained_resources(
     try:
         binding = await persona_session_binding(persona_id)
     except PersonaWindowUnavailable:
-        return False
+        return None
     _retained_parent_current(plan, parent)
     manifest = getattr(binding, "native_resource_manifest", None)
     digest = getattr(binding, "native_resource_manifest_digest", None)
     if digest == plan.profile.native_resource_manifest_digest:
-        return False  # The ordinary recorded-login recovery already owns this case.
+        return None  # The ordinary recorded-login recovery already owns this case.
     if canonical_origin(binding.current_url) != canonical_origin(plan.profile.origin):
         raise AccountFlowError("h1_account_flow_retained_origin_changed")
     if manifest is None:
@@ -349,7 +349,7 @@ async def _reuse_retained_resources(
             raise AccountFlowError("h1_account_flow_authority_changed")
         if result.get("state") != "verified":
             raise AccountFlowError("h1_account_flow_login_not_verified")
-        return True
+        return binding.session_id
     except HTTPException as exc:
         if exc.detail != "h1_provisioned_login_session_expired":
             raise
@@ -374,7 +374,7 @@ async def _reuse_retained_resources(
     await close_retained_persona_window(persona_id, binding.session_id)
     login._SESSIONS.pop(retained["session_ref"], None)
     _retained_parent_current(plan, parent)
-    return False
+    return None
 
 
 async def _login(plan: AccountFlowPlan, persona_id: str, parent: AuthorizationEnvelope) -> dict:
@@ -387,8 +387,10 @@ async def _login(plan: AccountFlowPlan, persona_id: str, parent: AuthorizationEn
     recipe = load_recipe(profile.login_recipe_id)
     if recipe is None:
         raise AccountFlowError("h1_account_flow_login_recipe_unavailable")
-    if await _reuse_retained_resources(plan, persona_id, parent):
-        return {"persona_id": persona_id, "source": "reused", "state": "verified"}
+    retained_session = await _reuse_retained_resources(plan, persona_id, parent)
+    if retained_session is not None:
+        return {"persona_id": persona_id, "source": "reused", "state": "verified",
+                "_native_session_id": retained_session}
     request = ProvisionedLoginReviewRequest(
         h1_program_handle=profile.program_handle, persona_id=persona_id,
         login_url=recipe.steps[0].url, identity_url=profile.identity_url,
@@ -417,7 +419,10 @@ async def _login(plan: AccountFlowPlan, persona_id: str, parent: AuthorizationEn
     _retained_parent_current(plan, parent)
     if result.get("state") != "verified":
         raise AccountFlowError("h1_account_flow_login_not_verified")
-    return {"persona_id": persona_id, "source": "reused", "state": "verified"}
+    from core.server.routers.h1_provisioned_login import _session
+
+    return {"persona_id": persona_id, "source": "reused", "state": "verified",
+            "_native_session_id": _session(result["session_ref"]).native_session_id}
 
 
 async def _signup(plan: AccountFlowPlan, persona_id: str, parent: AuthorizationEnvelope) -> dict:
@@ -533,10 +538,13 @@ async def _signup(plan: AccountFlowPlan, persona_id: str, parent: AuthorizationE
     )
     if result.get("state") != "verified":
         raise AccountFlowError("h1_account_flow_signup_not_verified")
-    return {"persona_id": persona_id, "source": "created", "state": "verified"}
+    return {"persona_id": persona_id, "source": "created", "state": "verified",
+            "_native_session_id": job.native_session_id}
 
 
-async def execute_account_flow(plan: AccountFlowPlan) -> dict[str, Any]:
+async def execute_account_flow(
+    plan: AccountFlowPlan, *, session_bindings: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Prepare both owned worlds before any scan/election work can execute."""
     async with _LOCK:
         current_profile = load_target_account_profile(
@@ -593,7 +601,17 @@ async def execute_account_flow(plan: AccountFlowPlan) -> dict[str, Any]:
                 != plan.profile
             ):
                 raise AccountFlowError("h1_account_flow_authority_or_profile_changed")
+            native_session_id = result.pop("_native_session_id", None)
+            if session_bindings is not None:
+                if not isinstance(native_session_id, str) or not native_session_id:
+                    raise AccountFlowError("h1_account_flow_verified_session_unavailable")
+                session_bindings[persona_id] = native_session_id
             accounts.append(result)
+        if session_bindings is not None and (
+            set(session_bindings) != set(plan.persona_ids)
+            or len(set(session_bindings.values())) != len(plan.persona_ids)
+        ):
+            raise AccountFlowError("h1_account_flow_verified_sessions_not_distinct")
         return {
             "status": "ready", "program_handle": plan.profile.program_handle,
             "origin": plan.profile.origin, "accounts": accounts,

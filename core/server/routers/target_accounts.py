@@ -32,6 +32,7 @@ class TargetAccountProfileRequest(BaseModel):
     provided_persona_ids: list[str] = Field(default_factory=list, max_length=3)
     allow_signup: bool = False
     max_accounts: int = Field(2, ge=1, le=3)
+    research_mode: Literal["h1_derived_artifact_capture"] | None = None
 
 
 @router.post("/target-account-profiles")

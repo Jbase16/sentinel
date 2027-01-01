@@ -473,6 +473,17 @@ handoff. This closes the new coordinator's native VAL account gate; unfamiliar
 site-flow learning and fresh external HackerOne API evidence remain separate
 claims.
 
+The subsequent [account-to-research/report acceptance](H1_ACCOUNT_RESEARCH_REPORT_ACCEPTANCE_2027-01-01.md)
+connects that coordinator to the existing H1 derived-artifact workflow when the
+saved target profile selects it. Both native VAL twins created fresh verified
+accounts, retained the same pair through guided capture and proof, verified
+cleanup, and returned the outcome through the original URL scan: one canonical
+draft report for the vulnerable twin, zero for the secure twin. Native handoffs
+carry the acquired account context into the existing research sheets. This is
+lab-attested guided composition; the harness supplies the operator actions and
+synthetic H1 scope. Full report continuation after reuse/recovery and autonomous
+unfamiliar-site workflow discovery are not claimed by these two cases.
+
 The [owned VAL S25 native experiment](VAL_S25_ONE_USE_EXPERIMENT_NATIVE_2026-12-04.md)
 now demonstrates the separate one-use path: a captured first read, ten governed
 control/replay/cleanup actions, independent receipts on both twins, and one

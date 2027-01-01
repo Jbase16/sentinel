@@ -543,6 +543,7 @@ class RunBehavioralAuthorizationFromURLRequest(BaseModel):
     _lab_correlation_id: Optional[str] = PrivateAttr(default=None)
     _scan_attempt_id: Optional[str] = PrivateAttr(default=None)
     _scan_scope_filter: Callable[[str], bool] | None = PrivateAttr(default=None)
+    _expected_native_session_ids: dict[str, str] | None = PrivateAttr(default=None)
 
     @model_validator(mode="after")
     def validate_prior_capture_pair(
@@ -5739,6 +5740,10 @@ async def _run_cross_principal_witness_only(
         bound_ids.update(envelope.signup_persona_ids_by_origin.get(origin, []))
         if not {source.persona_id, peer.persona_id} <= bound_ids:
             raise HTTPException(status_code=409, detail="personas are not envelope-bound")
+    if req._expected_native_session_ids is not None and (
+        h1_snapshot is None or req._expected_native_session_ids != expected_native_sessions
+    ):
+        raise HTTPException(status_code=409, detail="h1_account_research_native_session_changed")
     if envelope.max_accounts_per_service < 2:
         raise HTTPException(status_code=409, detail="envelope account budget is below paired minimum")
 

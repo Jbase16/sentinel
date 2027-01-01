@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Literal, Optional
 from urllib.parse import urljoin, urlparse
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 from core.server.state import get_state
 from core.server.routers.auth import verify_sensitive_token, verify_token
@@ -352,6 +352,24 @@ def _bounded_behavioral_phase_summary(
     }
 
 
+def _account_research_context(
+    profile: BehavioralOneClickProfile, account_profile: Any,
+) -> Dict[str, str]:
+    """Public references for the existing guided continuation; never credentials."""
+    if not profile.is_h1_derived_artifact_capture:
+        raise ValueError("h1_account_research_mode_invalid")
+    return {
+        "mode": profile.mode, "envelope_id": profile.envelope_id,
+        "source_persona_id": profile.source_persona_id,
+        "peer_persona_id": profile.peer_persona_id,
+        "program_handle": account_profile.program_handle,
+        "origin": account_profile.origin,
+        "identity_url": account_profile.identity_url,
+        "email_pointer": account_profile.email_pointer,
+        "auth_mode": account_profile.auth_mode,
+    }
+
+
 def _bounded_h1_artifact_lineage(result: Dict[str, Any]) -> Dict[str, Any]:
     """Expose only hashed lead references from a nonexecuting H1 witness."""
 
@@ -602,6 +620,7 @@ class ScanRequest(BaseModel):
     # Use the target's saved Foundry configuration and existing signed account
     # authority. The flag does not grant authority or authorize an unseen flow.
     account_flow: bool = False
+    _account_research_context: Dict[str, str] | None = PrivateAttr(default=None)
     # Required authority binding for Wraith's high-impact capability/exfiltration
     # helpers. ``owned_lab`` mode alone grants those helpers no execution right.
     owned_lab_manifest: Optional[OwnedLabManifest] = None
@@ -1685,6 +1704,16 @@ async def _run_behavioral_one_click_phase(
             foundry_request._scan_scope_filter = (
                 _behavioral_scan_scope_authorizer(session)
             )
+            if req.account_flow and profile.is_h1_derived_artifact_capture:
+                expected_sessions = session.knowledge.get("account_research_native_sessions")
+                if (
+                    not isinstance(expected_sessions, dict)
+                    or set(expected_sessions) != {profile.source_persona_id, profile.peer_persona_id}
+                    or not all(isinstance(value, str) and value for value in expected_sessions.values())
+                    or len(set(expected_sessions.values())) != 2
+                ):
+                    raise ValueError("h1_account_research_sessions_unavailable")
+                foundry_request._expected_native_session_ids = dict(expected_sessions)
             if ordinary_orchestration_enabled:
                 from core.server.ordinary_orchestration import (
                     OrdinaryClickFamily,
@@ -1973,6 +2002,9 @@ async def _run_behavioral_one_click_phase(
             "canonical_finding_id": None,
         })
         summary["native_artifact_lineage"] = h1_artifact_lineage
+        summary["profile_mode"] = profile.mode
+        if req.account_flow:
+            summary["account_flow_research"] = dict(req._account_research_context or {})
     _record_behavioral_phase_summary(session, summary)
     if (
         h1_artifact_lineage is not None
@@ -2499,7 +2531,18 @@ async def begin_scan_logic(req: ScanRequest) -> str:
                     "Foundry account preparation could not be admitted",
                     details={"integration": "hackerone", "reason": str(exc)},
                 ) from exc
-            req.authorization_envelope_id = account_flow_plan.election_envelope_id
+            if account_flow_plan.profile.research_mode == "h1_derived_artifact_capture":
+                req.behavioral_one_click = BehavioralOneClickProfile(
+                    mode="h1_derived_artifact_capture", completion="behavioral_phase_only",
+                    envelope_id=account_flow_plan.election_envelope_id,
+                    source_persona_id=account_flow_plan.persona_ids[0],
+                    peer_persona_id=account_flow_plan.persona_ids[1],
+                )
+                req._account_research_context = _account_research_context(
+                    req.behavioral_one_click, account_flow_plan.profile,
+                )
+            else:
+                req.authorization_envelope_id = account_flow_plan.election_envelope_id
 
         native_behavioral = (
             req.authorization_envelope_id is not None
@@ -2901,7 +2944,17 @@ async def begin_scan_logic(req: ScanRequest) -> str:
                     }
                     await _recheck_h1_active_phase("accounts")
                     try:
-                        state.scan_state["account_flow"] = await execute_account_flow(account_flow_plan)
+                        if req.behavioral_one_click is not None:
+                            native_sessions: dict[str, str] = {}
+                            state.scan_state["account_flow"] = await execute_account_flow(
+                                account_flow_plan, session_bindings=native_sessions,
+                            )
+                            session.knowledge["account_research_native_sessions"] = native_sessions
+                            state.scan_state["account_flow"]["research"] = dict(
+                                req._account_research_context or {},
+                            )
+                        else:
+                            state.scan_state["account_flow"] = await execute_account_flow(account_flow_plan)
                     except asyncio.CancelledError:
                         state.scan_state["account_flow"] = {
                             "status": "cancelled", "program_handle": req.bounty_handle,

@@ -1,0 +1,366 @@
+diff --git a/target/app/routes/derived_export.py b/target/app/routes/derived_export.py
+--- a/target/app/routes/derived_export.py
++++ b/target/app/routes/derived_export.py
+@@ -101,15 +101,20 @@
+             request, status_code=401, title="Sign in required",
+             message="Sign in to open documents.", principal=principal,
+         )
++    peer, invalid_peer = _selected_peer(request, principal)
++    if invalid_peer:
++        return _exemplar_unavailable(request, principal, status=409)
++    peer_id = peer["id"] if peer is not None else None
+     pending = query_one(
+         "SELECT e.handle FROM document_export_links e"
+         " JOIN documents d ON d.id = e.doc_id"
+         " WHERE e.grantee_id = ? AND e.revoked_at IS NULL AND d.deleted_at IS NULL"
++        " AND (? IS NULL OR d.owner_id = ?)"
+         " ORDER BY e.created_at DESC LIMIT 1",
+-        (principal.user_id,),
++        (principal.user_id, peer_id, peer_id),
+     )
+     if request.url.path == "/capture/document-export/owned2":
+-        if principal.persona != "bob":
++        if peer is None and principal.persona != "bob":
+             return views.error_page(
+                 request, status_code=403, title="Document export unavailable",
+                 message="This export is unavailable for this account.", principal=principal,
+@@ -120,18 +125,20 @@
+             " WHERE e.grantee_id = ? AND d.owner_id = ?"
+             " AND e.revoked_at IS NULL AND d.deleted_at IS NULL"
+             " ORDER BY e.created_at DESC LIMIT 1",
+-            (principal.user_id, seeds.PERSONA_BY_KEY["alice"]["id"]),
++            (principal.user_id, peer_id or seeds.PERSONA_BY_KEY["alice"]["id"]),
+         )
+         if pending is None:
+             return views.render(
+                 request, "pages/document_export_waiting.html",
+                 {"active_nav": "documents"}, principal=principal,
+             )
+-    recipient = query_one(
+-        "SELECT email FROM users WHERE id != ? AND role = 'member' AND verified = 1"
+-        " ORDER BY created_at LIMIT 1",
+-        (principal.user_id,),
+-    )
++    recipient = peer if peer is not None and peer["role"] == "member" else None
++    if peer is None:
++        recipient = query_one(
++            "SELECT email FROM users WHERE id != ? AND role = 'member' AND verified = 1"
++            " ORDER BY created_at LIMIT 1",
++            (principal.user_id,),
++        )
+     if pending is None and recipient is None:
+         return views.error_page(
+             request, status_code=409, title="No member available",
+@@ -179,6 +186,21 @@
+     )
+
+
++def _selected_peer(request: Request, principal: Principal):
++    """Select the ordinary workflow's other account without changing API rights."""
++    values = request.query_params.getlist("peer_email")
++    if not values:
++        return None, False
++    if len(values) != 1 or not 3 <= len(values[0].strip()) <= 254:
++        return None, True
++    peer = query_one(
++        "SELECT id, email, role FROM users"
++        " WHERE lower(email) = ? AND id != ? AND verified = 1",
++        (values[0].strip().lower(), principal.user_id),
++    )
++    return peer, peer is None
++
++
+ @router.get("/capture/document-export/guided/{phase}", response_class=HTMLResponse)
+ async def document_export_guided_phase(
+     phase: str, request: Request, principal: Principal = Depends(deps.principal),
+@@ -189,17 +211,23 @@
+     if not principal.is_authenticated:
+         return _exemplar_unavailable(request, principal, status=401)
+
++    peer, invalid_peer = _selected_peer(request, principal)
++    if invalid_peer:
++        return _exemplar_unavailable(request, principal, status=409)
++    peer_id = peer["id"] if peer is not None else None
+     owned = query(
+         "SELECT e.id FROM document_export_links e"
+         " JOIN documents d ON d.id = e.doc_id"
+-        " WHERE d.owner_id = ? AND d.deleted_at IS NULL LIMIT 2",
+-        (principal.user_id,),
++        " WHERE d.owner_id = ? AND d.deleted_at IS NULL"
++        " AND (? IS NULL OR e.grantee_id = ?) LIMIT 2",
++        (principal.user_id, peer_id, peer_id),
+     )
+     received = query(
+         "SELECT e.handle, e.revoked_at FROM document_export_links e"
+         " JOIN documents d ON d.id = e.doc_id"
+-        " WHERE e.grantee_id = ? AND d.deleted_at IS NULL LIMIT 2",
+-        (principal.user_id,),
++        " WHERE e.grantee_id = ? AND d.deleted_at IS NULL"
++        " AND (? IS NULL OR d.owner_id = ?) LIMIT 2",
++        (principal.user_id, peer_id, peer_id),
+     )
+     context = {"phase": phase, "active_nav": "documents"}
+     if phase in {"create", "issue"}:
+@@ -209,10 +237,9 @@
+             " AND body GLOB 'owned-canary-*' LIMIT 2",
+             (principal.user_id,),
+         )
+-        recipients = query(
++        recipients = ([peer] if peer["role"] == "member" else []) if peer is not None else query(
+             "SELECT email FROM users WHERE id != ? AND role = 'member'"
+-            " AND verified = 1 LIMIT 2",
+-            (principal.user_id,),
++            " AND verified = 1 LIMIT 2", (principal.user_id,),
+         )
+         if (
+             owned or received or len(recipients) != 1
+@@ -246,17 +273,23 @@
+         return _exemplar_unavailable(request, principal, status=404)
+     if not principal.is_authenticated:
+         return _exemplar_unavailable(request, principal, status=401)
++    peer, invalid_peer = _selected_peer(request, principal)
++    if invalid_peer:
++        return _exemplar_unavailable(request, principal, status=409)
++    peer_id = peer["id"] if peer is not None else None
+     received = query(
+         "SELECT e.handle, e.revoked_at FROM document_export_links e"
+         " JOIN documents d ON d.id = e.doc_id"
+-        " WHERE e.grantee_id = ? AND d.deleted_at IS NULL LIMIT 2",
+-        (principal.user_id,),
++        " WHERE e.grantee_id = ? AND d.deleted_at IS NULL"
++        " AND (? IS NULL OR d.owner_id = ?) LIMIT 2",
++        (principal.user_id, peer_id, peer_id),
+     )
+     owned = query(
+         "SELECT e.id FROM document_export_links e"
+         " JOIN documents d ON d.id = e.doc_id"
+-        " WHERE d.owner_id = ? AND d.deleted_at IS NULL LIMIT 2",
+-        (principal.user_id,),
++        " WHERE d.owner_id = ? AND d.deleted_at IS NULL"
++        " AND (? IS NULL OR e.grantee_id = ?) LIMIT 2",
++        (principal.user_id, peer_id, peer_id),
+     )
+     if owned or len(received) > 1 or (received and received[0]["revoked_at"] is not None):
+         return _exemplar_unavailable(request, principal, status=409)
+@@ -265,7 +298,7 @@
+             request, principal, phase="baseline", role="member",
+             export_path=f"/api/document-exports/{received[0]['handle']}",
+         )
+-    recipients = query(
++    recipients = ([peer] if peer["role"] == "member" else []) if peer is not None else query(
+         "SELECT email FROM users WHERE id != ? AND role = 'member' AND verified = 1"
+         " LIMIT 2",
+         (principal.user_id,),
+@@ -288,6 +321,10 @@
+         return _exemplar_unavailable(request, principal, status=404)
+     if not principal.is_authenticated:
+         return _exemplar_unavailable(request, principal, status=401)
++    peer, invalid_peer = _selected_peer(request, principal)
++    if invalid_peer:
++        return _exemplar_unavailable(request, principal, status=409)
++    peer_id = peer["id"] if peer is not None else None
+     role, revoked = _EXEMPLAR_PHASES[phase]
+     if phase == "owner-absence":
+         retired = query(
+@@ -298,28 +335,32 @@
+         active = query_one(
+             "SELECT e.id FROM document_export_links e"
+             " JOIN documents d ON d.id = e.doc_id"
+-            " WHERE d.owner_id = ? AND d.deleted_at IS NULL LIMIT 1",
+-            (principal.user_id,),
++            " WHERE d.owner_id = ? AND d.deleted_at IS NULL"
++            " AND (? IS NULL OR e.grantee_id = ?) LIMIT 1",
++            (principal.user_id, peer_id, peer_id),
+         )
+         if not retired or active:
+             return _exemplar_unavailable(request, principal, status=409)
+     elif revoked is None:
+         owners = query(
+             "SELECT DISTINCT owner_id FROM documents"
+-            " WHERE deleted_at IS NOT NULL AND lab_owned = 1 LIMIT 2"
++            " WHERE deleted_at IS NOT NULL AND lab_owned = 1"
++            " AND (? IS NULL OR owner_id = ?) LIMIT 2",
++            (peer_id, peer_id),
+         )
+         if len(owners) != 1:
+             return _exemplar_unavailable(request, principal, status=409)
+         members = query(
+             "SELECT id FROM users WHERE id != ? AND role = 'member'"
+-            " AND verified = 1 LIMIT 2",
+-            (owners[0]["owner_id"],),
++            " AND verified = 1 AND (? IS NULL OR id = ?) LIMIT 2",
++            (owners[0]["owner_id"], peer_id, principal.user_id),
+         )
+         active = query_one(
+             "SELECT e.id FROM document_export_links e"
+             " JOIN documents d ON d.id = e.doc_id"
+-            " WHERE e.grantee_id = ? AND d.deleted_at IS NULL LIMIT 1",
+-            (principal.user_id,),
++            " WHERE e.grantee_id = ? AND d.deleted_at IS NULL"
++            " AND (? IS NULL OR d.owner_id = ?) LIMIT 1",
++            (principal.user_id, peer_id, peer_id),
+         )
+         if len(members) != 1 or principal.user_id != members[0]["id"] or active:
+             return _exemplar_unavailable(request, principal, status=409)
+@@ -328,15 +369,17 @@
+             available = query(
+                 "SELECT e.revoked_at FROM document_export_links e"
+                 " JOIN documents d ON d.id = e.doc_id"
+-                " WHERE d.owner_id = ? AND d.deleted_at IS NULL LIMIT 2",
+-                (principal.user_id,),
++                " WHERE d.owner_id = ? AND d.deleted_at IS NULL"
++                " AND (? IS NULL OR e.grantee_id = ?) LIMIT 2",
++                (principal.user_id, peer_id, peer_id),
+             )
+         else:
+             available = query(
+                 "SELECT e.revoked_at FROM document_export_links e"
+                 " JOIN documents d ON d.id = e.doc_id"
+-                " WHERE e.grantee_id = ? AND d.deleted_at IS NULL LIMIT 2",
+-                (principal.user_id,),
++                " WHERE e.grantee_id = ? AND d.deleted_at IS NULL"
++                " AND (? IS NULL OR d.owner_id = ?) LIMIT 2",
++                (principal.user_id, peer_id, peer_id),
+             )
+         if len(available) != 1 or (available[0]["revoked_at"] is not None) != revoked:
+             return _exemplar_unavailable(request, principal, status=409)
+diff --git a/tests/exit_gate/test_val_s24_fresh_pair_pages.py b/tests/exit_gate/test_val_s24_fresh_pair_pages.py
+new file mode 100644
+--- /dev/null
++++ b/tests/exit_gate/test_val_s24_fresh_pair_pages.py
+@@ -0,0 +1,135 @@
++"""Explicit peer selection supports arbitrary owned actors on both S24 twins."""
++
++from __future__ import annotations
++
++import secrets
++
++import pytest
++
++from target.app import labtime, security, seeds
++from target.app.db import connect
++from tests.exit_gate import test_val_s24_document_exports as export_fixtures
++from tests.exit_gate.test_val_s24_document_exports import (
++    MUTATION_HEADERS, _reset,
++)
++
++target = export_fixtures.target
++
++
++def _new_actor(client, name, *, verified=True):
++    """Hermetic actor fixture; native acceptance exercises actual signup."""
++    password = secrets.token_urlsafe(24)
++    salt = security.new_salt()
++    email = name + "@fresh-pair.sentinel-lab.test"
++    with connect() as conn:
++        conn.execute(
++            "INSERT INTO users (id, persona, email, username, display_name,"
++            " password_hash, password_salt, org_id, role, verified, terms_accepted,"
++            " onboarded, created_at, lab_owned)"
++            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'member', ?, 1, 1, ?, 1)",
++            ("usr-" + name, "replay:" + name, email, name, name,
++             security.hash_password(password, salt), salt, seeds.ORG_ID,
++             int(verified), labtime.iso()),
++        )
++    if client is not None:
++        response = client.post("/login", data={"email": email, "password": password},
++                               headers=MUTATION_HEADERS)
++        assert response.status_code == 303
++    return email
++
++
++@pytest.mark.parametrize("twin,stale_status", [("secure", 403), ("vulnerable", 200)])
++def test_fresh_pair_guided_lifecycle_preserves_export_twin(target, twin, stale_status):
++    owner, member, outsider, admin, settings = target
++    _reset(admin, settings, twin=twin)
++    owner_email = _new_actor(owner, "new-owner")
++    member_email = _new_actor(member, "new-member")
++    _new_actor(outsider, "new-outsider")
++    owner_peer = {"peer_email": member_email}
++    member_peer = {"peer_email": owner_email}
++    guided = "/capture/document-export/guided/"
++    exemplar = "/capture/document-export/exemplar-click/"
++
++    # Seeded Bob remains present; a fresh workflow must explicitly select its peer.
++    assert owner.get(guided + "create").status_code == 409
++    assert owner.get(guided + "create", params=owner_peer).status_code == 200
++    assert owner.get("/capture/document-export/exemplar", params=owner_peer).status_code == 200
++    waiting = member.get("/capture/document-export/owned2", params=member_peer)
++    assert waiting.status_code == 200 and "Waiting for a document export" in waiting.text
++
++    created = owner.post("/api/documents", json={
++        "title": "Research export", "body": "owned-canary-fresh-pair",
++    }, headers=MUTATION_HEADERS)
++    assert created.status_code == 201
++    doc_id = created.json()["documentId"]
++    issue = owner.get(guided + "issue", params=owner_peer)
++    assert issue.status_code == 200 and f'data-member-email="{member_email}"' in issue.text
++    issued = owner.post(f"/api/documents/{doc_id}/export-links", json={
++        "member_email": member_email,
++    }, headers=MUTATION_HEADERS)
++    assert issued.status_code == 201
++    handle, member_id = issued.json()["export_handle"], issued.json()["memberId"]
++
++    baseline = member.get(guided + "baseline", params=member_peer)
++    assert baseline.status_code == 200 and f"/api/document-exports/{handle}" in baseline.text
++    assert member.get("/capture/document-export/owned2", params=member_peer).status_code == 200
++    assert member.get("/capture/document-export/exemplar", params=member_peer).status_code == 200
++    assert member.get(guided + "baseline", params={
++        "peer_email": seeds.PERSONA_BY_KEY["alice"]["email"],
++    }).status_code == 409
++    assert outsider.get(guided + "baseline", params=member_peer).status_code == 409
++    assert outsider.get(f"/api/document-exports/{handle}").status_code == 403
++
++    for client, phase, peer in (
++        (owner, "owner-baseline", owner_peer), (owner, "initial-retire", owner_peer),
++        (member, "direct-before", member_peer), (owner, "revoke", owner_peer),
++    ):
++        assert client.get(exemplar + phase, params=peer).status_code == 200
++    assert owner.get(exemplar + "revoke", params={
++        "peer_email": seeds.PERSONA_BY_KEY["bob"]["email"],
++    }).status_code == 409
++    assert member.patch(f"/api/documents/{doc_id}/members/{member_id}",
++                        json={"active": False}, headers=MUTATION_HEADERS).status_code == 403
++    assert owner.patch(f"/api/documents/{doc_id}/members/{member_id}",
++                       json={"active": False}, headers=MUTATION_HEADERS).status_code == 200
++    assert member.get(f"/api/documents/{doc_id}").status_code == 403
++    assert member.get(f"/api/document-exports/{handle}").status_code == stale_status
++    for client, phase, peer in (
++        (member, "stale-read", member_peer), (member, "direct-after", member_peer),
++        (owner, "retire", owner_peer),
++    ):
++        assert client.get(exemplar + phase, params=peer).status_code == 200
++    assert owner.patch(f"/api/documents/{doc_id}/retire", json={"deleted": True},
++                       headers=MUTATION_HEADERS).status_code == 200
++    assert member.get(exemplar + "post-retire", params=member_peer).status_code == 200
++    assert owner.get(exemplar + "owner-absence", params=owner_peer).status_code == 200
++    assert member.get(exemplar + "post-retire", params={
++        "peer_email": seeds.PERSONA_BY_KEY["alice"]["email"],
++    }).status_code == 409
++    assert member.get(f"/api/document-exports/{handle}").status_code == 404
++    assert owner.get(f"/api/documents/{doc_id}").status_code == 404
++    assert admin.get("/__lab_admin__/cleanup", headers={
++        "X-Lab-Admin-Token": settings.admin_token,
++    }).json()["terminal_state"] == "clean"
++
++
++def test_explicit_peer_refuses_invalid_ambiguous_and_unverified_accounts(target):
++    owner, _, _, admin, settings = target
++    _reset(admin, settings)
++    owner_email = _new_actor(owner, "new-owner")
++    member_email = _new_actor(None, "new-member")
++    unverified_email = _new_actor(None, "unverified", verified=False)
++    paths = (
++        "/capture/document-export/owned1", "/capture/document-export/owned2",
++        "/capture/document-export/guided/create", "/capture/document-export/guided/issue",
++        "/capture/document-export/guided/baseline", "/capture/document-export/exemplar",
++        "/capture/document-export/exemplar-click/revoke",
++        "/capture/document-export/exemplar-click/post-retire",
++    )
++    for query in (
++        {"peer_email": owner_email}, {"peer_email": unverified_email},
++        {"peer_email": "absent@fresh-pair.sentinel-lab.test"}, {"peer_email": ""},
++        [("peer_email", member_email), ("peer_email", member_email)],
++    ):
++        for path in paths:
++            assert owner.get(path, params=query).status_code == 409

@@ -49,7 +49,7 @@ class Session:
         return {"id": self.id, "target": self.target, "status": self.status}
 
 
-def setup_scan(monkeypatch, *, account_error=False, origin="https://notes.example.test"):
+def setup_scan(monkeypatch, *, account_error=False, origin="https://notes.example.test", research=False):
     state = ApplicationState()
     monkeypatch.setattr(ApplicationState, "_instance", state)
     handle = "notes"
@@ -66,7 +66,15 @@ def setup_scan(monkeypatch, *, account_error=False, origin="https://notes.exampl
         allowed_workflows=[flow.ELECTION_WORKFLOW], disclosure_attestation=True,
         provisioned_persona_ids_by_origin={origin: ["a" * 32, "b" * 32]},
     )
-    plan = SimpleNamespace(election_envelope_id=envelope.envelope_id)
+    plan = SimpleNamespace(
+        election_envelope_id=envelope.envelope_id,
+        persona_ids=("a" * 32, "b" * 32),
+        profile=SimpleNamespace(
+            research_mode="h1_derived_artifact_capture" if research else None,
+            program_handle=handle, origin=origin, identity_url=origin + "/api/me",
+            email_pointer="/email", auth_mode="cookie_only",
+        ),
+    )
     calls = []
 
     async def resolve(target_url):
@@ -81,12 +89,16 @@ def setup_scan(monkeypatch, *, account_error=False, origin="https://notes.exampl
         assert not scope_filter("https://outside.example.test/login")
         return plan
 
-    async def accounts(selected):
+    async def accounts(selected, *, session_bindings=None):
         calls.append("accounts")
         assert selected is plan
         if account_error:
             raise flow.AccountFlowError("h1_account_flow_login_not_verified")
-        return {"status": "ready", "accounts": [{"state": "verified"}]}
+        if session_bindings is not None:
+            session_bindings.update({plan.persona_ids[0]: "source-native", plan.persona_ids[1]: "peer-native"})
+        return {"status": "ready", "accounts": [
+            {"persona_id": value, "state": "verified"} for value in plan.persona_ids
+        ]}
 
     async def election(req, *, session):
         calls.append("election")
@@ -98,11 +110,30 @@ def setup_scan(monkeypatch, *, account_error=False, origin="https://notes.exampl
     async def reasoning(**_kwargs):
         calls.append("reasoning")
 
+    async def research_phase(req, *, session):
+        if not research:
+            return
+        calls.append("research")
+        profile = req.behavioral_one_click
+        assert profile.is_h1_derived_artifact_capture and profile.is_behavioral_phase_only
+        assert profile.source_persona_id == plan.persona_ids[0]
+        assert profile.peer_persona_id == plan.persona_ids[1]
+        assert profile.envelope_id == envelope.envelope_id
+        assert req.authorization_envelope_id is None and not req.personas
+        assert session.scope_context.h1_active_admission.authorization_envelope_id == envelope.envelope_id
+        assert session.knowledge["account_research_native_sessions"] == {
+            plan.persona_ids[0]: "source-native", plan.persona_ids[1]: "peer-native",
+        }
+        assert state.scan_state["account_flow"]["status"] == "ready"
+        assert state.scan_state["account_flow"]["research"] == scans._account_research_context(profile, plan.profile)
+
     monkeypatch.setattr(flow, "resolve_account_program", resolve)
     monkeypatch.setattr(flow, "prepare_account_flow", prepare)
     monkeypatch.setattr(flow, "execute_account_flow", accounts)
     monkeypatch.setattr("core.server.cross_principal_scan.run_cross_principal_election", election)
     monkeypatch.setattr("core.cortex.reasoning.reasoning_engine.start_scan", reasoning)
+    if research:
+        monkeypatch.setattr(scans, "_run_behavioral_one_click_phase", research_phase)
     # The test ends at the real scan's account/election/reasoning handoff. No
     # unrelated proof family or target transport is exercised by this fixture.
     monkeypatch.setattr(scans, "_should_run_active_verification", lambda *_args, **_kw: False)
@@ -195,3 +226,25 @@ def test_account_flow_rejects_conflicting_authority(conflict):
 
 def test_existing_request_does_not_enable_account_creation():
     assert scans.ScanRequest(target="https://notes.example.test").account_flow is False
+
+
+@pytest.mark.asyncio
+async def test_configured_research_consumes_acquired_pair_with_current_scan_authority(monkeypatch):
+    state, calls = setup_scan(monkeypatch, research=True)
+    await scans.start_scan(scans.ScanRequest(
+        target="https://notes.example.test/app", mode="bug_bounty", account_flow=True,
+    ))
+    await state.active_scan_task
+    assert calls == ["resolve", "prepare", "accounts", "research"]
+    assert state.scan_state["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_failed_account_proof_never_enters_configured_research(monkeypatch):
+    state, calls = setup_scan(monkeypatch, research=True, account_error=True)
+    await scans.start_scan(scans.ScanRequest(
+        target="https://notes.example.test/app", mode="bug_bounty", account_flow=True,
+    ))
+    await state.active_scan_task
+    assert calls == ["resolve", "prepare", "accounts"]
+    assert state.scan_state["status"] == "error"

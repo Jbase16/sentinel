@@ -1006,7 +1006,8 @@ private struct BehavioralOneClickStatusBanner: View {
                         if let lead = H1ArtifactLeadHandoff(
                             lineage: lineage, lead: candidate,
                             sourceScanTarget: sourceScanTarget,
-                            sourceScanId: sourceScanId
+                            sourceScanId: sourceScanId,
+                            accountResearch: summary.accountFlowResearch
                         ) {
                             Button(String(candidate.candidateId.prefix(30))) {
                                 onReviewLead(lead)
@@ -1071,6 +1072,16 @@ private struct H1InitialDiscoverySheet: View {
     @State private var phaseFailed = false
     @State private var finishAttempted = false
     @State private var errorText: String?
+
+    init(source: H1InitialDiscoveryHandoff) {
+        self.source = source
+        let accounts = source.accountResearch
+        _originalEnvelopeId = State(initialValue: accounts?.envelopeId ?? "")
+        _programHandle = State(initialValue: accounts?.programHandle ?? "")
+        _ownerPersonaId = State(initialValue: accounts?.sourcePersonaId ?? "")
+        _memberPersonaId = State(initialValue: accounts?.peerPersonaId ?? "")
+        _identityURL = State(initialValue: accounts?.identityURL ?? "")
+    }
 
     private var canStart: Bool {
         statusLoaded && !isBusy && !startAttempted && cleanupRef == nil
@@ -1629,6 +1640,15 @@ private struct H1GuidedCaptureSheet: View {
     @State private var abandonFailed = false
     @State private var showAbandonAlert = false
     @State private var continuityRefused = false
+
+    init(lead: H1ArtifactLeadHandoff) {
+        self.lead = lead
+        let accounts = lead.accountResearch
+        _programHandle = State(initialValue: accounts?.programHandle ?? "")
+        _ownerPersonaId = State(initialValue: accounts?.sourcePersonaId ?? "")
+        _memberPersonaId = State(initialValue: accounts?.peerPersonaId ?? "")
+        _identityURL = State(initialValue: accounts?.identityURL ?? "")
+    }
 
     private func requireLeadBinding(_ valid: Bool, _ reason: String) throws {
         guard valid else {

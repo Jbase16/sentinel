@@ -92,6 +92,8 @@ def test_round_trip_private_stable_storage_across_targets(tmp_path):
     {"provided_persona_ids": ["../escape"]},
     {"signup_recipe_id": None},
     {"auth_mode": "airtable_hydration_cookie"},
+    {"research_mode": "arbitrary_execution"},
+    {"research_mode": []},
     {"native_resource_manifest_digest": "unbound"},
 ])
 def test_rejects_invalid_profile(changes):
@@ -253,3 +255,32 @@ def test_airtable_profile_uses_existing_staging_identity_adapter():
     assert load_target_account_profile(profile.program_handle, profile.origin) == saved
     with pytest.raises(ValueError, match="auth_mode_origin_invalid"):
         save_target_account_profile(replace(profile, email_pointer="/email"))
+
+
+def test_research_profile_roundtrip_and_legacy_default(tmp_path):
+    profile, _, _ = profile_for()
+    saved = save_target_account_profile(replace(profile, research_mode="h1_derived_artifact_capture"))
+    assert load_target_account_profile(profile.program_handle, profile.origin).research_mode == "h1_derived_artifact_capture"
+    path = tmp_path / "target_account_profiles" / (saved.profile_id + ".json")
+    value = json.loads(path.read_text())
+    del value["research_mode"]
+    path.write_text(json.dumps(value))
+    assert load_target_account_profile(profile.program_handle, profile.origin).research_mode is None
+
+
+def test_research_route_rejects_unsupported_mode():
+    profile, _, _ = profile_for()
+    body = profile.to_dict()
+    body.pop("recipe_hashes")
+    app = FastAPI()
+    app.include_router(router.router, prefix="/foundry")
+    app.dependency_overrides[verify_sensitive_token] = lambda: True
+    client = TestClient(app)
+    response = client.post("/foundry/target-account-profiles", json={
+        **body, "research_mode": "h1_derived_artifact_capture",
+    })
+    assert response.status_code == 200
+    assert response.json()["research_mode"] == "h1_derived_artifact_capture"
+    assert client.post("/foundry/target-account-profiles", json={
+        **body, "research_mode": "arbitrary_execution",
+    }).status_code == 422

@@ -48,6 +48,7 @@ class TargetAccountProfile:
     provided_persona_ids: list[str] = field(default_factory=list)
     allow_signup: bool = False
     max_accounts: int = 2
+    research_mode: str | None = None
     recipe_hashes: dict[str, str] = field(default_factory=dict)
 
     @property
@@ -154,6 +155,11 @@ def validate_target_account_authorization(profile: TargetAccountProfile) -> Auth
 
 def _validated(profile: TargetAccountProfile, *, bind_recipes: bool) -> TargetAccountProfile:
     validate_target_account_authorization(profile)
+    if profile.research_mode is not None and (
+        type(profile.research_mode) is not str
+        or profile.research_mode != "h1_derived_artifact_capture"
+    ):
+        raise ValueError("target_account_research_mode_invalid")
     exact_native_page_url(profile.identity_url)
     identity_parts = urlsplit(profile.identity_url)
     if (canonical_origin(profile.identity_url).as_url() != profile.origin

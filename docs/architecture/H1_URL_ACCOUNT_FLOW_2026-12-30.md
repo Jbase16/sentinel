@@ -35,12 +35,15 @@ The production dependency chain is:
 4. `prepare_account_flow` loads the exact target profile and signed parent,
    checks current review and recipe bindings, selects existing account identities,
    and persists only missing identity allocations in the vault.
-5. The scan's background runner calls `execute_account_flow` before election,
-   reasoning, tools, or active verification. It prepares the two owned worlds
-   required by the existing paired-account election.
-6. Independently verified accounts enter the existing provisioned-account
-   election path. This account phase creates no finding and changes no report
-   promotion or submission rule.
+5. The scan's background runner calls `execute_account_flow` before the selected
+   research phase, election, reasoning, tools, or active verification. It prepares
+   the two owned worlds required by the existing paired-account paths.
+6. A saved `research_mode = "h1_derived_artifact_capture"` selects the existing
+   H1 native research phase using that verified pair and its signed child
+   envelope. The original scan retains the references used by guided discovery
+   and report continuation. Without a research mode, existing ordinary account
+   scans retain their provisioned-account election path. This account phase
+   creates no finding and changes no report promotion or submission rule.
 
 ## Recorded target configuration
 
@@ -56,6 +59,18 @@ manifest. It also references an approved parent envelope permitting
 `h1_account_acquisition` and the existing `behavioral_object_authorization`
 workflow. Target profile registration sends no target requests and grants no
 authority on its own.
+
+The optional `research_mode` currently supports the existing H1 derived-artifact
+capture workflow. It selects the existing behavioral-phase-only contract; it
+does not combine native account sessions with legacy HTTP persona authentication.
+Research context is exposed as `account_flow.research` and persisted under
+`behavioral_one_click.account_flow_research`. It contains program, origin,
+identity configuration, persona references, and the capture envelope reference;
+it contains no passwords, cookies, or native session IDs. Native guided sheets
+prefill these references while retaining existing exact action/profile reviews.
+
+See the [account-to-research integration record](H1_ACCOUNT_RESEARCH_REPORT_ACCEPTANCE_2027-01-01.md)
+for the current execution and validation boundary.
 
 The parent must bind the current HackerOne review, researcher, origin, lifetime,
 and budget. Explicit parent persona/recipe constraints remain binding. A parent

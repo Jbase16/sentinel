@@ -214,11 +214,13 @@ def _selection() -> dict:
     }
 
 
-def _prove_from_lead(client, loop, admin_call, people, member, twin, marker, lead, scan_id):
+def _prove_from_lead(client, loop, admin_call, people, member, twin, marker, lead, scan_id, *, page_for=None):
     from core.behavior.active import CONTROLLED_WORKFLOW
     from core.behavior.derived_artifact_experiment import DERIVED_ARTIFACT_WORKFLOW
     from core.server.routers import h1_derived_exemplar as exemplar
     from core.server.routers import h1_derived_guided_capture as guided
+
+    page_for = page_for or (lambda _actor, page: page)
 
     exemplar_envelope = _envelope(client, marker, people, [CONTROLLED_WORKFLOW])
     execution_envelope = _envelope(
@@ -241,7 +243,7 @@ def _prove_from_lead(client, loop, admin_call, people, member, twin, marker, lea
             _observe_with_native_click(
                 client, route="/v1/foundry/h1-derived-guided-capture-observe-phase",
                 session_ref=ref, phase_index=index, persona_id=people[actor],
-                page=GUIDED_PAGE + phase, loop=loop, sessions=guided._SESSIONS,
+                page=page_for(actor, GUIDED_PAGE + phase), loop=loop, sessions=guided._SESSIONS,
             )
         result = _checked(client, "POST", "/v1/foundry/h1-derived-guided-capture-finish", {
             "session_ref": ref,
@@ -279,7 +281,7 @@ def _prove_from_lead(client, loop, admin_call, people, member, twin, marker, lea
         _observe_with_native_click(
             client, route="/v1/foundry/h1-derived-exemplar-observe-phase",
             session_ref=exemplar_ref, phase_index=index, persona_id=people[actor],
-            page=EXEMPLAR_PAGE + phase, loop=loop, sessions=exemplar._SESSIONS,
+            page=page_for(actor, EXEMPLAR_PAGE + phase), loop=loop, sessions=exemplar._SESSIONS,
         )
     fresh = guided_capture("fresh_for_experiment", execution_envelope)
     suggested = _checked(client, "POST", "/v1/foundry/h1-derived-exemplar-suggest-locators", {
@@ -461,9 +463,11 @@ def _run_twin(client, loop, admin_call, ca_cert, accounts, twin, marker):
         member.close()
 
 
-def _retire_initial_lead(client, loop, people, marker, lead):
+def _retire_initial_lead(client, loop, people, marker, lead, *, page_for=None):
     from core.behavior.active import CONTROLLED_WORKFLOW
     from core.server.routers import h1_initial_retirement as retirement
+
+    page_for = page_for or (lambda _actor, page: page)
 
     selection = {
         "creation_resource_locator": {"kind": "response_json", "pointer": "/documentId"},
@@ -486,7 +490,7 @@ def _retire_initial_lead(client, loop, people, marker, lead):
         _observe_with_native_click(
             client, route="/v1/foundry/h1-initial-retirement-observe-phase",
             session_ref=ref, phase_index=index, persona_id=people["owner"],
-            page=EXEMPLAR_PAGE + phase, loop=loop, sessions=retirement._SESSIONS,
+            page=page_for("owner", EXEMPLAR_PAGE + phase), loop=loop, sessions=retirement._SESSIONS,
         )
     finished = _checked(client, "POST", "/v1/foundry/h1-initial-retirement-finish", {"session_ref": ref})
     assert finished["status"] == "verified" and finished["cleanup_verified"] is True

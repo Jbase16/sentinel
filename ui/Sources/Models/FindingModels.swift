@@ -159,6 +159,7 @@ public struct BehavioralOneClickPhaseSummary: Decodable, Equatable {
     public let adaptiveExecutionStatus: String?
     public let independentProofStatus: String?
     public let nativeArtifactLineage: NativeArtifactLineageSummary?
+    public let accountFlowResearch: H1AccountResearchContext?
     public let reason: String?
 
     enum CodingKeys: String, CodingKey {
@@ -178,6 +179,47 @@ public struct BehavioralOneClickPhaseSummary: Decodable, Equatable {
         case adaptiveExecutionStatus = "adaptive_execution_status"
         case independentProofStatus = "independent_proof_status"
         case nativeArtifactLineage = "native_artifact_lineage"
+        case accountFlowResearch = "account_flow_research"
+    }
+}
+
+/// Server-bound account context for continuing a scan; it grants no action authority.
+public struct H1AccountResearchContext: Decodable, Equatable {
+    public let mode: String
+    public let programHandle: String
+    public let origin: String
+    public let identityURL: String
+    public let emailPointer: String
+    public let authMode: String
+    public let envelopeId: String
+    public let sourcePersonaId: String
+    public let peerPersonaId: String
+
+    enum CodingKeys: String, CodingKey {
+        case mode, origin
+        case programHandle = "program_handle"
+        case identityURL = "identity_url"
+        case emailPointer = "email_pointer"
+        case authMode = "auth_mode"
+        case envelopeId = "envelope_id"
+        case sourcePersonaId = "source_persona_id"
+        case peerPersonaId = "peer_persona_id"
+    }
+
+    func isBound(to target: String) -> Bool {
+        mode == "h1_derived_artifact_capture"
+            && programHandle.range(of: "^[a-z0-9][a-z0-9_-]{0,127}\\z", options: .regularExpression) != nil
+            && GhostNativeResourceManifest.canonicalURLOrigin(origin + "/") == origin
+            && GhostNativeResourceManifest.canonicalPageURLOrigin(target) == origin
+            && GhostNativeResourceManifest.canonicalURLOrigin(identityURL) == origin
+            && URLComponents(string: identityURL)?.query == nil
+            && ["cookie_only", "airtable_hydration_cookie"].contains(authMode)
+            && (2...256).contains(emailPointer.count) && emailPointer.hasPrefix("/")
+            && !emailPointer.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 })
+            && sourcePersonaId != peerPersonaId
+            && [envelopeId, sourcePersonaId, peerPersonaId].allSatisfy {
+                $0.range(of: "^[0-9a-f]{32}\\z", options: .regularExpression) != nil
+            }
     }
 }
 
@@ -216,6 +258,7 @@ struct H1InitialDiscoveryHandoff: Identifiable, Equatable {
     let sourceScanId: String
     let sourceScanTarget: String
     let originalReceiptId: String
+    let accountResearch: H1AccountResearchContext?
     var id: String { sourceScanId }
 
     init?(summary: BehavioralOneClickPhaseSummary, scanId: String, target: String) {
@@ -230,11 +273,16 @@ struct H1InitialDiscoveryHandoff: Identifiable, Equatable {
               lineage.status == "analyzed", lineage.candidateCount == 0,
               lineage.candidates.isEmpty, lineage.leadManifestDigest == nil,
               lineage.captureRef?.isEmpty == false,
-              !lineage.executable, !lineage.findingAuthority, !lineage.promotionAuthority
+              !lineage.executable, !lineage.findingAuthority, !lineage.promotionAuthority,
+              summary.accountFlowResearch == nil || (
+                  summary.profileMode == summary.accountFlowResearch?.mode
+                    && summary.accountFlowResearch?.isBound(to: target) == true
+              )
         else { return nil }
         sourceScanId = scanId
         sourceScanTarget = target
         originalReceiptId = receiptId
+        accountResearch = summary.accountFlowResearch
     }
 
     func accepts(_ progress: H1GuidedCaptureProgress, envelopeId: String) -> Bool {
@@ -303,7 +351,8 @@ struct H1InitialDiscoveryHandoff: Identifiable, Equatable {
         )
         return H1ArtifactLeadHandoff(
             lineage: lineage, lead: candidate, sourceScanTarget: sourceScanTarget,
-            sourceScanId: sourceScanId, isGuidedInitialLead: true
+            sourceScanId: sourceScanId, isGuidedInitialLead: true,
+            accountResearch: accountResearch
         )
     }
 }
@@ -400,6 +449,7 @@ struct H1ArtifactLeadHandoff: Identifiable, Equatable {
     let leadManifestDigest: String
     let requiredSourceRefs: [String]
     let isGuidedInitialLead: Bool
+    let accountResearch: H1AccountResearchContext?
 
     var id: String { "\(sourceScanId):\(sourceCaptureRef):\(sourceCandidateId)" }
 
@@ -416,7 +466,8 @@ struct H1ArtifactLeadHandoff: Identifiable, Equatable {
         lead: NativeArtifactLeadSummary,
         sourceScanTarget: String,
         sourceScanId: String,
-        isGuidedInitialLead: Bool = false
+        isGuidedInitialLead: Bool = false,
+        accountResearch: H1AccountResearchContext? = nil
     ) {
         let source = URLComponents(string: sourceScanTarget)
         guard lineage.status == "analyzed",
@@ -433,7 +484,8 @@ struct H1ArtifactLeadHandoff: Identifiable, Equatable {
               !lineage.executable,
               !lineage.findingAuthority,
               !lineage.promotionAuthority,
-              lineage.candidates.contains(lead)
+              lineage.candidates.contains(lead),
+              accountResearch == nil || accountResearch?.isBound(to: sourceScanTarget) == true
         else { return nil }
         self.sourceScanId = sourceScanId
         self.sourceScanTarget = sourceScanTarget
@@ -442,6 +494,7 @@ struct H1ArtifactLeadHandoff: Identifiable, Equatable {
         self.leadManifestDigest = manifestDigest
         self.requiredSourceRefs = lead.requiredSourceRefs ?? []
         self.isGuidedInitialLead = isGuidedInitialLead
+        self.accountResearch = accountResearch
     }
 
     func accepts(_ original: H1OriginalScanLead?, manifestDigest: String?) -> Bool {

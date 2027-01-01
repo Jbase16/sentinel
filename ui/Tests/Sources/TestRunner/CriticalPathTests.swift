@@ -2461,6 +2461,60 @@ final class CriticalPathTests: XCTestCase {
             scanId: "00000000-0000-4000-8000-000000000001", target: "https://research.example.test/home")
     }
 
+    private var accountResearchContext: [String: String] {
+        [
+            "mode": "h1_derived_artifact_capture", "program_handle": "owned_program",
+            "origin": "https://research.example.test",
+            "identity_url": "https://research.example.test/api/me",
+            "email_pointer": "/email", "auth_mode": "cookie_only",
+            "envelope_id": String(repeating: "a", count: 32),
+            "source_persona_id": String(repeating: "b", count: 32),
+            "peer_persona_id": String(repeating: "c", count: 32),
+        ]
+    }
+
+    func testH1AccountResearchHandoffCarriesAcquiredPairAndIdentity() throws {
+        let source = try XCTUnwrap(initialDiscoverySource(overrides: [
+            "profile_mode": "h1_derived_artifact_capture",
+            "account_flow_research": accountResearchContext,
+        ]))
+        let accounts = try XCTUnwrap(source.accountResearch)
+        XCTAssertEqual(accounts.programHandle, "owned_program")
+        XCTAssertEqual(accounts.envelopeId, String(repeating: "a", count: 32))
+        XCTAssertEqual(accounts.sourcePersonaId, String(repeating: "b", count: 32))
+        XCTAssertEqual(accounts.peerPersonaId, String(repeating: "c", count: 32))
+        XCTAssertEqual(accounts.identityURL, "https://research.example.test/api/me")
+        XCTAssertEqual(accounts.emailPointer, "/email")
+        XCTAssertEqual(accounts.authMode, "cookie_only")
+        XCTAssertNil(try initialDiscoverySource()?.accountResearch)
+    }
+
+    func testH1AccountResearchHandoffRejectsUnboundOrMalformedContext() throws {
+        for (key, value) in [
+            ("mode", "derived_artifact_capture"),
+            ("origin", "https://other.example.test"),
+            ("identity_url", "https://other.example.test/api/me"),
+            ("identity_url", "https://research.example.test/api/me?unreviewed=1"),
+            ("peer_persona_id", String(repeating: "b", count: 32)),
+            ("source_persona_id", "unbound-persona"),
+            ("envelope_id", "unbound-envelope"),
+            ("program_handle", "wrong program"),
+            ("auth_mode", "unreviewed-auth"),
+            ("email_pointer", "email"),
+        ] {
+            var context = accountResearchContext
+            context[key] = value
+            XCTAssertNil(try initialDiscoverySource(overrides: [
+                "profile_mode": "h1_derived_artifact_capture",
+                "account_flow_research": context,
+            ]), "Accepted invalid \(key)")
+        }
+        XCTAssertNil(try initialDiscoverySource(overrides: [
+            "profile_mode": "derived_artifact_capture",
+            "account_flow_research": accountResearchContext,
+        ]))
+    }
+
     func testH1InitialDiscoveryRequiresCompletedUnusedZeroLeadScan() throws {
         let source = try XCTUnwrap(initialDiscoverySource())
         XCTAssertEqual(source.sourceScanTarget, "https://research.example.test/home")
@@ -2475,7 +2529,10 @@ final class CriticalPathTests: XCTestCase {
     }
 
     func testH1InitialDiscoveryRetainsSeparateLeadAndCleanupBinding() throws {
-        let source = try XCTUnwrap(initialDiscoverySource())
+        let source = try XCTUnwrap(initialDiscoverySource(overrides: [
+            "profile_mode": "h1_derived_artifact_capture",
+            "account_flow_research": accountResearchContext,
+        ]))
         let envelope = String(repeating: "e", count: 32)
         let capture = "native_ordered_capture:" + String(repeating: "a", count: 64)
         let candidate = "artifact_lineage_candidate:" + String(repeating: "b", count: 64)
@@ -2498,6 +2555,7 @@ final class CriticalPathTests: XCTestCase {
         XCTAssertTrue(lead.isGuidedInitialLead)
         XCTAssertEqual(lead.sourceScanId, source.sourceScanId)
         XCTAssertEqual(lead.sourceCaptureRef, capture)
+        XCTAssertEqual(lead.accountResearch, source.accountResearch)
         XCTAssertNil(try source.retainedLead(decode(), envelopeId: String(repeating: "f", count: 32)))
         payload["finding_authority"] = true
         XCTAssertNil(try source.retainedLead(decode(), envelopeId: envelope))

@@ -32,7 +32,7 @@ from tests.acceptance.test_val_h1_scan_bound_native import (
 )
 
 
-def _configure(client, marker):
+def _configure(client, marker, *, research_mode=None):
     signup_id, login_id = uuid.uuid4().hex, uuid.uuid4().hex
     signup = _recipe(HANDLE, signup_id)
     signup["provenance"].update({
@@ -69,13 +69,16 @@ def _configure(client, marker):
         "legal_posture": "synthetic owned local lab", "ttl_days": 1,
     })
     assert grant["context"] == "approved"
-    _checked(client, "POST", "/v1/foundry/target-account-profiles", {
+    profile = {
         "program_handle": HANDLE, "origin": ORIGIN,
         "login_recipe_id": login_id, "signup_recipe_id": signup_id,
         "identity_url": IDENTITY, "email_pointer": "/email",
         "authorization_envelope_id": grant["envelope_id"],
         "allow_signup": True, "max_accounts": 2,
-    })
+    }
+    if research_mode is not None:
+        profile["research_mode"] = research_mode
+    return _checked(client, "POST", "/v1/foundry/target-account-profiles", profile)
 
 
 def _scan(client, mail, target, vault):
