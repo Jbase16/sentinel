@@ -2223,12 +2223,15 @@ private struct H1ProvisionedLoginSheet: View {
     @State private var loginURL = ""
     @State private var identityURL = ""
     @State private var emailPointer = "/email"
+    @State private var authMode = "cookie_only"
     @State private var conductNote = ""
     @State private var attested = false
     @State private var review: H1ProvisionedLoginReview?
     @State private var resourceReview: FoundryH1ResourceReview?
     @State private var envelope: FoundryAuthorizationEnvelope?
     @State private var loginSession: H1ProvisionedLoginSession?
+    @State private var workspaceReview: H1AuthenticatedResourceReview?
+    @State private var workspaceResources: FoundryH1ResourceReview?
     @State private var isBusy = false
     @State private var errorText: String?
 
@@ -2249,7 +2252,7 @@ private struct H1ProvisionedLoginSheet: View {
                     Spacer()
                     Button("Done") { dismiss() }
                 }
-                Text("Claim the program's credentials in HackerOne first, then add that account as a Foundry persona. This flow opens one native login window and verifies its own email before assigning it to the persona.")
+                Text("Use an existing owned test account or credentials supplied by the program, saved as a Foundry persona. This flow opens one native login window and independently verifies its own email before retaining it.")
                     .font(.caption)
                     .foregroundColor(.secondary)
 
@@ -2267,7 +2270,23 @@ private struct H1ProvisionedLoginSheet: View {
                     .disabled(review != nil)
                 TextField("Same-origin account identity URL", text: $identityURL)
                     .disabled(review != nil)
-                TextField("JSON email pointer", text: $emailPointer)
+                Picker("Account identity format", selection: $authMode) {
+                    Text("JSON account email").tag("cookie_only")
+                    Text("Airtable staging account").tag("airtable_hydration_cookie")
+                }
+                .disabled(review != nil)
+                .onChange(of: authMode) { value in
+                    resourceReview = nil
+                    if value == "airtable_hydration_cookie" {
+                        programHandle = "airtable"
+                        loginURL = "https://staging.airtable.com/login"
+                        identityURL = "https://staging.airtable.com/"
+                        emailPointer = "/resolveLiveappDataPromise/rawUsers/{sessionUserId}/email"
+                    } else {
+                        emailPointer = "/email"
+                    }
+                }
+                TextField("Account email pointer", text: $emailPointer)
                     .disabled(review != nil)
 
                 if review == nil {
@@ -2330,6 +2349,20 @@ private struct H1ProvisionedLoginSheet: View {
                             } else if loginSession.state == "verified" {
                                 Text("The verified window is ready for a separately reviewed capture envelope.")
                                     .foregroundColor(.green)
+                                Button("Review signed-in page resources") {
+                                    reviewWorkspaceResources(loginSession)
+                                }.disabled(isBusy)
+                                if let workspaceReview {
+                                    H1PageResourceReviewSection(
+                                        programHandle: workspaceReview.targetHandle,
+                                        pageURL: workspaceReview.pageURL,
+                                        entryReview: nil, resourceReview: $workspaceResources,
+                                        authenticatedSessionRef: loginSession.sessionRef
+                                    )
+                                    .id(workspaceReview.reviewRef)
+                                    Text("This observes and reviews the signed-in page. A new resource manifest requires a separately reviewed window handoff.")
+                                        .foregroundColor(.secondary)
+                                }
                             }
                             if let evidence = loginSession.identityEvidenceRef {
                                 Text("Evidence: \(evidence)").textSelection(.enabled)
@@ -2364,7 +2397,7 @@ private struct H1ProvisionedLoginSheet: View {
                     loginURL: loginURL.trimmingCharacters(in: .whitespacesAndNewlines),
                     identityURL: identityURL.trimmingCharacters(in: .whitespacesAndNewlines),
                     emailPointer: emailPointer.trimmingCharacters(in: .whitespacesAndNewlines),
-                    resourceReview: resourceReview
+                    resourceReview: resourceReview, authMode: authMode
                 )
                 await MainActor.run { review = value; isBusy = false }
             } catch {
@@ -2409,9 +2442,28 @@ private struct H1ProvisionedLoginSheet: View {
                     loginURL: loginURL.trimmingCharacters(in: .whitespacesAndNewlines),
                     identityURL: identityURL.trimmingCharacters(in: .whitespacesAndNewlines),
                     emailPointer: emailPointer.trimmingCharacters(in: .whitespacesAndNewlines),
-                    resourceReview: resourceReview
+                    resourceReview: resourceReview, authMode: authMode
                 )
                 await MainActor.run { loginSession = started; isBusy = false }
+            } catch {
+                await MainActor.run { errorText = error.localizedDescription; isBusy = false }
+            }
+        }
+    }
+
+    private func reviewWorkspaceResources(_ session: H1ProvisionedLoginSession) {
+        isBusy = true
+        errorText = nil
+        Task {
+            do {
+                let reviewed = try await FoundryAPIClient.shared.reviewH1AuthenticatedResources(
+                    sessionRef: session.sessionRef
+                )
+                guard reviewed.personaId == session.personaId,
+                      reviewed.targetOrigin == session.targetOrigin else {
+                    throw FoundryAPIError.decodingFailed("Verified login resource binding changed")
+                }
+                await MainActor.run { workspaceReview = reviewed; workspaceResources = nil; isBusy = false }
             } catch {
                 await MainActor.run { errorText = error.localizedDescription; isBusy = false }
             }
@@ -2462,6 +2514,7 @@ private struct H1PageResourceReviewSection: View {
     let pageURL: String
     let entryReview: FoundryH1SignupEntryReview?
     @Binding var resourceReview: FoundryH1ResourceReview?
+    var authenticatedSessionRef: String? = nil
     @State private var expanded = false
     @State private var observation: FoundryH1SignupEntryObservation?
     @State private var selected: Set<String> = []
@@ -2469,15 +2522,25 @@ private struct H1PageResourceReviewSection: View {
     @State private var contextPageURL = ""
     @State private var recentPageContexts: [ObservedPageContext] = []
     @State private var selectedContextRefs: Set<String> = []
+    @State private var handoffReview: H1AuthenticatedResourceHandoffReview?
+    @State private var handoffEnvelopeID: String?
+    @State private var handoffResult: H1AuthenticatedResourceHandoffResult?
+    @State private var handoffNeedsReconciliation = false
+    @State private var moduleCollectionEnvelopeID: String?
+    @State private var moduleCollectionResult: FoundryH1ModuleCollectionResult?
     @State private var working = false
     @State private var message: String?
+
+    private var moduleCollectionInProgress: Bool {
+        moduleCollectionEnvelopeID != nil
+    }
 
     var body: some View {
         DisclosureGroup("Review page resources", isExpanded: $expanded) {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Observe this page's scripts, styles, images, and fonts, then select the resources it needs. Selecting a resource outside the target scope approves that exact page dependency for loading on this page. It does not authorize navigation or security testing on its host, and creates no account.")
                 Button("Observe this page's resources") { Task { await observe() } }
-                    .disabled(working || programHandle.isEmpty || pageURL.isEmpty)
+                    .disabled(working || handoffNeedsReconciliation || moduleCollectionInProgress || programHandle.isEmpty || pageURL.isEmpty)
                 if let observation {
                     if let requests = observation.targetRequestsSent {
                         Text("\(requests) request(s) · \(observation.observationStatus)")
@@ -2489,7 +2552,7 @@ private struct H1PageResourceReviewSection: View {
                     Button("Select in-scope startup resources") {
                         selected.formUnion((observation.resourceCandidates ?? []).filter { $0.isInScopeStartupResource }.map { $0.id })
                         resourceReview = nil
-                    }.disabled(working)
+                    }.disabled(working || handoffNeedsReconciliation || moduleCollectionInProgress)
                     ForEach(observation.resourceCandidates ?? []) { resource in
                         Toggle(isOn: Binding(
                             get: { selected.contains(resource.id) },
@@ -2500,16 +2563,16 @@ private struct H1PageResourceReviewSection: View {
                         )) {
                             Text("\(resource.resourceType): \(resource.url)\(resource.scopeEligible ? " — in target scope" : " — approve page dependency only")\(resource.isDeferred ? " — optional deferred import" : "")")
                                 .textSelection(.enabled)
-                        }.disabled(working)
+                        }.disabled(working || handoffNeedsReconciliation || moduleCollectionInProgress)
                     }
                     Text("Additional exact pages")
                         .font(.headline)
-                    Text("If signup continues on another URL, observe that exact page and select it here to permit the same reviewed resources there.")
+                    Text("If this workflow needs another URL, observe that exact page and select it here to permit the same reviewed resources there.")
                     TextField("Exact continuation page URL", text: $contextPageURL)
                         .textFieldStyle(.roundedBorder)
-                        .disabled(working)
+                        .disabled(working || handoffNeedsReconciliation || moduleCollectionInProgress)
                     Button("Observe additional page") { Task { await observeContext() } }
-                        .disabled(working || contextPageURL.isEmpty || contextPageURL == pageURL)
+                        .disabled(working || handoffNeedsReconciliation || moduleCollectionInProgress || contextPageURL.isEmpty || contextPageURL == pageURL)
                     ForEach(recentPageContexts) { context in
                         Toggle(isOn: Binding(
                             get: { selectedContextRefs.contains(context.observationRef) },
@@ -2520,19 +2583,50 @@ private struct H1PageResourceReviewSection: View {
                             }
                         )) {
                             Text(context.sourceURL).textSelection(.enabled)
-                        }.disabled(working)
+                        }.disabled(working || handoffNeedsReconciliation || moduleCollectionInProgress)
                     }
                     Button("Review selected page resources") { Task { await reviewSelection() } }
-                        .disabled(working || selected.isEmpty)
+                        .disabled(working || handoffNeedsReconciliation || moduleCollectionInProgress || selected.isEmpty)
                 }
                 if let resourceReview {
                     Text("Page resources reviewed and bound to this exact page.")
                         .foregroundColor(.green)
                     Text(resourceReview.nativeResourceManifestDigest).textSelection(.enabled)
-                    if resourceReview.moduleObservationWorkflow != nil {
-                        Button("Observe module dependencies") { Task { await observeModules() } }
-                            .disabled(working)
-                        Text("Reads the reviewed scripts and their eligible imports without executing them. Large module graphs can take several minutes; each read is paced and bounded.")
+                    if resourceReview.moduleCollectionWorkflow != nil {
+                        Button(moduleCollectionInProgress
+                               ? (moduleCollectionResult == nil ? "Recover module collection" : "Continue module collection")
+                               : "Observe module dependencies") { Task { await observeModules() } }
+                            .disabled(working || handoffNeedsReconciliation)
+                        Text("Reads the reviewed scripts and their eligible imports in bounded batches. Continue until the complete graph is ready, then select and review its resources.")
+                        if moduleCollectionInProgress, let progress = moduleCollectionResult {
+                            Text("\(progress.targetRequestsSent) source request(s) completed; \(progress.pendingCount) queued. Resources become reviewable only after collection finishes.")
+                            Text(progress.collectionRef).textSelection(.enabled)
+                        }
+                    }
+                    if authenticatedSessionRef != nil {
+                        Button("Review resource handoff") { Task { await reviewHandoff() } }
+                            .disabled(working || handoffNeedsReconciliation || moduleCollectionInProgress || handoffResult != nil)
+                        Text("Review a separate signed transition before applying these resources to the verified window. Applying preserves its account session and does not navigate or reload the page.")
+                        if let handoffReview {
+                            Text("Current policy: \(handoffReview.previousNativeResourceManifestDigest ?? "none")")
+                                .textSelection(.enabled)
+                            Text("Reviewed replacement: \(handoffReview.nativeResourceManifestDigest)")
+                                .textSelection(.enabled)
+                            if handoffNeedsReconciliation {
+                                Button("Reconcile resource handoff") { Task { await applyHandoff(reconcile: true) } }
+                                    .disabled(working)
+                                Text("Check the existing transition without reinstalling it.")
+                            } else if handoffResult == nil {
+                                Button("Sign and apply reviewed resource handoff") { Task { await applyHandoff(reconcile: false) } }
+                                    .disabled(working || handoffNeedsReconciliation || moduleCollectionInProgress)
+                            }
+                        }
+                        if let handoffResult {
+                            Text("Reviewed resource policy applied; the verified session is preserved.")
+                                .foregroundColor(.green)
+                            Text(handoffResult.receiptRef).textSelection(.enabled)
+                            Text("No navigation or reload was performed.")
+                        }
                     }
                 }
                 if let message { Text(message).foregroundColor(.orange) }
@@ -2540,6 +2634,15 @@ private struct H1PageResourceReviewSection: View {
         }
         .onChange(of: programHandle) { _ in reset() }
         .onChange(of: pageURL) { _ in reset() }
+        .onChange(of: authenticatedSessionRef) { _ in reset() }
+        .onChange(of: resourceReview?.nativeResourceManifestDigest) { _ in resetHandoff() }
+    }
+
+    private func resetHandoff() {
+        handoffReview = nil
+        handoffEnvelopeID = nil
+        handoffResult = nil
+        handoffNeedsReconciliation = false
     }
 
     private func reset(keepingContexts: Bool = false) {
@@ -2548,11 +2651,74 @@ private struct H1PageResourceReviewSection: View {
         resourceReview = nil
         selected = []
         message = nil
+        moduleCollectionEnvelopeID = nil
+        moduleCollectionResult = nil
+        resetHandoff()
         if !keepingContexts {
             contextPageURL = ""
             recentPageContexts = []
             selectedContextRefs = []
         }
+    }
+
+    @MainActor private func reviewHandoff() async {
+        guard let authenticatedSessionRef, let resourceReview else { return }
+        let page = pageURL
+        let handle = programHandle
+        resetHandoff()
+        working = true
+        message = nil
+        defer { working = false }
+        do {
+            let reviewed = try await FoundryAPIClient.shared.reviewH1AuthenticatedResourceHandoff(
+                sessionRef: authenticatedSessionRef, resourceReview: resourceReview
+            )
+            guard self.authenticatedSessionRef == authenticatedSessionRef,
+                  programHandle == handle, pageURL == page,
+                  reviewed.targetHandle == handle, reviewed.pageURL == page,
+                  self.resourceReview?.nativeResourceManifestDigest == resourceReview.nativeResourceManifestDigest else {
+                throw FoundryAPIError.decodingFailed("The signed-in page or resource selection changed")
+            }
+            handoffReview = reviewed
+        } catch { message = error.localizedDescription }
+    }
+
+    @MainActor private func applyHandoff(reconcile: Bool) async {
+        guard !moduleCollectionInProgress, let handoffReview, let resourceReview,
+              authenticatedSessionRef == handoffReview.loginSessionRef else { return }
+        working = true
+        message = nil
+        defer { working = false }
+        do {
+            let client = FoundryAPIClient.shared
+            let envelopeID: String
+            if reconcile {
+                guard let existing = handoffEnvelopeID, handoffNeedsReconciliation else { return }
+                envelopeID = existing
+            } else {
+                let signed = try await client.createAuthorizationEnvelope(
+                    researcherIdentity: handoffReview.researcherIdentity,
+                    targetHandle: handoffReview.targetHandle,
+                    authorizedOrigins: [handoffReview.targetOrigin],
+                    authorizationBasis: "Reviewed authenticated resource handoff \(handoffReview.reviewMarker) \(handoffReview.reviewRef) \(handoffReview.nativeResourceManifestDigest)",
+                    allowedWorkflows: [handoffReview.workflow], disclosureAttestation: true,
+                    maxAccountsPerService: 0, ttlDays: 1
+                )
+                envelopeID = signed.envelopeId
+                handoffEnvelopeID = envelopeID
+                handoffNeedsReconciliation = true
+            }
+            let result = try await (reconcile
+                ? client.reconcileH1AuthenticatedResourceHandoff(review: handoffReview, resourceReview: resourceReview, envelopeId: envelopeID)
+                : client.applyH1AuthenticatedResourceHandoff(review: handoffReview, resourceReview: resourceReview, envelopeId: envelopeID))
+            guard self.authenticatedSessionRef == result.loginSessionRef,
+                  pageURL == result.pageURL,
+                  self.resourceReview?.nativeResourceManifestDigest == result.nativeResourceManifestDigest else {
+                throw FoundryAPIError.decodingFailed("Resource handoff completed for a changed view; reconcile its receipt")
+            }
+            handoffResult = result
+            handoffNeedsReconciliation = false
+        } catch { message = error.localizedDescription }
     }
 
     @MainActor private func observe() async {
@@ -2563,9 +2729,21 @@ private struct H1PageResourceReviewSection: View {
         defer { working = false }
         do {
             let client = FoundryAPIClient.shared
-            let reviewed = try await client.reviewH1SignupEntry(
-                programHandle: handle, targetURL: page, resourceDiscoveryOnly: true
-            )
+            let authenticatedReview: H1AuthenticatedResourceReview?
+            let reviewed: FoundryH1SignupEntryReview
+            if let authenticatedSessionRef {
+                let value = try await client.reviewH1AuthenticatedResources(sessionRef: authenticatedSessionRef)
+                guard value.targetHandle == handle, value.pageURL == page else {
+                    throw FoundryAPIError.decodingFailed("The signed-in page changed; review it again")
+                }
+                authenticatedReview = value
+                reviewed = value.pageReview
+            } else {
+                authenticatedReview = nil
+                reviewed = try await client.reviewH1SignupEntry(
+                    programHandle: handle, targetURL: page, resourceDiscoveryOnly: true
+                )
+            }
             if let entryReview {
                 guard entryReview.targetHandle == reviewed.targetHandle,
                       entryReview.targetOrigin == reviewed.targetOrigin,
@@ -2586,7 +2764,14 @@ private struct H1PageResourceReviewSection: View {
                 allowedWorkflows: [workflow], disclosureAttestation: true,
                 maxAccountsPerService: 0, ttlDays: 1
             )
-            let value = try await client.observeH1PageResources(review: reviewed, envelopeId: signed.envelopeId)
+            let value: FoundryH1SignupEntryObservation
+            if let authenticatedReview {
+                value = try await client.observeH1AuthenticatedResources(
+                    review: authenticatedReview, envelopeId: signed.envelopeId
+                )
+            } else {
+                value = try await client.observeH1PageResources(review: reviewed, envelopeId: signed.envelopeId)
+            }
             guard programHandle == handle, pageURL == page,
                   value.reviewRef == reviewed.reviewRef, value.sourceURL == page else {
                 throw FoundryAPIError.decodingFailed("Observed page changed; review its exact destination first")
@@ -2681,32 +2866,57 @@ private struct H1PageResourceReviewSection: View {
 
     @MainActor private func observeModules() async {
         guard let resourceReview, let observedReview,
-              let workflow = resourceReview.moduleObservationWorkflow,
+              let workflow = resourceReview.moduleCollectionWorkflow,
               observation?.observationRef == resourceReview.sourceObservationRef else { return }
         let handle = programHandle
         let page = pageURL
         working = true
-        message = "Reading the selected scripts' module dependencies…"
+        message = "Reading the next bounded batch of module dependencies…"
         defer { working = false }
         do {
             let client = FoundryAPIClient.shared
-            let signed = try await client.createAuthorizationEnvelope(
-                researcherIdentity: observedReview.researcherIdentity,
-                targetHandle: handle, authorizedOrigins: [resourceReview.targetOrigin],
-                authorizationBasis: "Reviewed module source observation \(resourceReview.reviewMarker) \(resourceReview.sourceObservationRef) \(resourceReview.nativeResourceManifestDigest)",
-                allowedWorkflows: [workflow], disclosureAttestation: true,
-                maxAccountsPerService: 0, ttlDays: 1
-            )
-            let value = try await client.observeH1ModuleResources(
-                programHandle: handle, review: resourceReview, envelopeId: signed.envelopeId
-            )
+            let envelopeID: String
+            if let existing = moduleCollectionEnvelopeID { envelopeID = existing }
+            else {
+                let signed = try await client.createAuthorizationEnvelope(
+                    researcherIdentity: observedReview.researcherIdentity,
+                    targetHandle: handle, authorizedOrigins: [resourceReview.targetOrigin],
+                    authorizationBasis: "Reviewed bounded module collection \(resourceReview.reviewMarker) \(resourceReview.sourceObservationRef) \(resourceReview.nativeResourceManifestDigest)",
+                    allowedWorkflows: [workflow], disclosureAttestation: true,
+                    maxAccountsPerService: 0, ttlDays: 1
+                )
+                envelopeID = signed.envelopeId
+                moduleCollectionEnvelopeID = envelopeID
+                moduleCollectionResult = nil
+            }
+            let previous = moduleCollectionResult
+            let progress: FoundryH1ModuleCollectionResult
+            if let previous {
+                progress = try await client.continueH1ModuleCollection(collectionRef: previous.collectionRef)
+            } else {
+                // Repeating start with this exact envelope recovers its receipt;
+                // the backend does not repeat a batch or allocate another budget.
+                progress = try await client.startH1ModuleCollection(
+                    programHandle: handle, review: resourceReview, envelopeId: envelopeID
+                )
+            }
             guard programHandle == handle, pageURL == page,
                   self.resourceReview?.nativeResourceManifestDigest == resourceReview.nativeResourceManifestDigest,
-                  value.reviewRef == observedReview.reviewRef, value.sourceURL == page,
-                  value.observationStatus == "native_module_resources_observed" else {
+                  previous == nil || (previous?.collectionRef == progress.collectionRef
+                    && (previous?.targetRequestsSent ?? 0) <= progress.targetRequestsSent) else {
                 throw FoundryAPIError.decodingFailed("Module observation changed; review the page again")
             }
+            guard let value = progress.observation else {
+                moduleCollectionResult = progress
+                message = "Batch saved. Continue this collection to complete the dependency graph."
+                return
+            }
+            guard value.reviewRef == observedReview.reviewRef, value.sourceURL == page else {
+                throw FoundryAPIError.decodingFailed("Completed module observation changed")
+            }
+            moduleCollectionResult = progress
             observation = value
+            moduleCollectionEnvelopeID = nil
             self.resourceReview = nil
             let candidates = Set((value.resourceCandidates ?? []).map { $0.id })
             selected.formIntersection(candidates)

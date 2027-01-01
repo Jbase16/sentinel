@@ -868,6 +868,32 @@ async def close_pending_persona_window(
         raise PersonaWindowUnavailable("pending persona close attestation invalid")
 
 
+async def close_retained_persona_window(persona_id: str, session_id: str) -> None:
+    """Retire only an exact non-pending persona window after an expired-session proof."""
+    persona = _validated_persona_id(persona_id) or ""
+    if (
+        not isinstance(session_id, str) or not 1 <= len(session_id) <= 512
+        or not session_id.strip()
+        or any(ord(char) < 32 or ord(char) == 127 for char in session_id)
+    ):
+        raise ValueError("retained persona close binding is invalid")
+    await _wait_for_node()
+    try:
+        result = await node_manager.send_command({
+            "request_id": uuid.uuid4().hex, "command": "close_retained_window",
+            "session_id": session_id,
+            "args": {"persona_id": persona, "session_id": session_id},
+        }, timeout=5.0)
+    except DriverCommandError as exc:
+        raise PersonaWindowUnavailable("retained persona close unavailable") from exc
+    if (
+        not isinstance(result, dict) or set(result) != {"persona_id", "session_id", "closed"}
+        or result["persona_id"] != persona or result["session_id"] != session_id
+        or result["closed"] is not True
+    ):
+        raise PersonaWindowUnavailable("retained persona close attestation invalid")
+
+
 async def capture_persona_interaction_snapshot(
     persona_id: str,
 ) -> Tuple[str, Tuple[Dict[str, Any], ...]]:

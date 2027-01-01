@@ -4,6 +4,10 @@ import Foundation
 /// Exact static subresources reviewed by the backend. This value never enters
 /// the navigation, replay, or action-origin predicates.
 struct GhostNativeResourceManifest {
+    // Keep the selected installation bounds aligned with h1_native_resources.py.
+    // Discovery candidates and collection batches have separate limits.
+    static let maximumResources = 2048
+    static let maximumEncodedBytes = 1024 * 1024
     let value: [String: Any]
     let digest: String
     let targetOrigin: String
@@ -32,7 +36,7 @@ struct GhostNativeResourceManifest {
               let document = value["document_sha256"] as? String,
               document.range(of: "^[0-9a-f]{64}\\z", options: .regularExpression) != nil,
               let resources = value["resources"] as? [[String: String]],
-              (1...512).contains(resources.count),
+              (1...Self.maximumResources).contains(resources.count),
               let sourceOrigin = version.intValue == 3
                 ? Self.canonicalPageURLOrigin(source) : Self.canonicalURLOrigin(source),
               sourceOrigin == target else { throw Self.invalid() }
@@ -78,7 +82,7 @@ struct GhostNativeResourceManifest {
         let encoded = try JSONSerialization.data(
             withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes]
         )
-        guard encoded.count <= 160 * 1024,
+        guard encoded.count <= Self.maximumEncodedBytes,
               digest == "h1_native_resource_sha256:" + SHA256.hash(data: encoded)
                 .map({ String(format: "%02x", $0) }).joined() else {
             throw Self.invalid()

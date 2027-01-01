@@ -36,6 +36,25 @@ enum PendingWindowClosePolicy {
     }
 }
 
+enum RetainedWindowClosePolicy {
+    static func admits(
+        personaId: String, sessionId: String, windowSessionId: String,
+        isPending: Bool, isDefaultWindow: Bool,
+        registeredWindow: AnyObject?, sessionWindow: AnyObject?
+    ) -> Bool {
+        guard personaId.count == 32,
+              personaId.allSatisfy({ "0123456789abcdef".contains($0) }),
+              !sessionId.isEmpty, sessionId.count <= 512,
+              sessionId.unicodeScalars.allSatisfy({ $0.value >= 32 && $0.value != 127 }),
+              windowSessionId == sessionId,
+              !isPending, !isDefaultWindow,
+              let registeredWindow, let sessionWindow else {
+            return false
+        }
+        return registeredWindow === sessionWindow
+    }
+}
+
 enum BackgroundScrollSessionPolicy {
     static func admits(
         sessionId: String, windowSessionId: String,
@@ -114,12 +133,20 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
         if let token = Self.readAPIToken(), !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        webSocketTask = session.webSocketTask(with: request)
+        webSocketTask = Self.makeWebSocketTask(with: request, session: session)
         webSocketTask?.resume()
         
         isConnected = true
         receiveMessage()
         logToSnd("[SND] WebSocket task resumed")
+    }
+
+    static func makeWebSocketTask(with request: URLRequest, session: URLSession) -> URLSessionWebSocketTask {
+        let task = session.webSocketTask(with: request)
+        // A maximum-size manifest still needs room for command framing and
+        // JSON whitespace. Resource validation retains its own 1 MiB limit.
+        task.maximumMessageSize = 2 * 1024 * 1024
+        return task
     }
     
     public func disconnect() {
@@ -391,16 +418,55 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
                         ])
                     }
                     result = try await browser.h1PageResourceSnapshot(expectedPageURL: pageURL)
+                case "h1_authenticated_page_resource_snapshot":
+                    guard Set(args.keys) == ["persona", "expected_session_id",
+                                             "expected_native_resource_manifest_digest", "page_url"],
+                          let persona = args["persona"] as? String,
+                          let sessionId = args["expected_session_id"] as? String,
+                          let pageURL = args["page_url"] as? String,
+                          args["expected_native_resource_manifest_digest"] is NSNull
+                            || args["expected_native_resource_manifest_digest"] is String else {
+                        throw NSError(domain: "SND", code: 400, userInfo: [
+                            NSLocalizedDescriptionKey: "Invalid authenticated resource observation binding"
+                        ])
+                    }
+                    result = try await authenticatedPageResourceSnapshot(
+                        personaId: persona, expectedSessionId: sessionId,
+                        expectedManifestDigest: args["expected_native_resource_manifest_digest"] as? String,
+                        pageURL: pageURL
+                    )
+                case "h1_authenticated_resource_handoff":
+                    guard Set(args.keys) == ["persona", "expected_session_id",
+                                             "expected_native_resource_manifest_digest", "page_url",
+                                             "native_resource_manifest", "native_resource_manifest_digest"],
+                          let persona = args["persona"] as? String,
+                          let sessionId = args["expected_session_id"] as? String,
+                          let pageURL = args["page_url"] as? String,
+                          let manifest = args["native_resource_manifest"] as? [String: Any],
+                          let digest = args["native_resource_manifest_digest"] as? String,
+                          args["expected_native_resource_manifest_digest"] is NSNull
+                            || args["expected_native_resource_manifest_digest"] is String else {
+                        throw NSError(domain: "SND", code: 400, userInfo: [
+                            NSLocalizedDescriptionKey: "Invalid authenticated resource handoff binding"
+                        ])
+                    }
+                    result = try await authenticatedResourceHandoff(
+                        personaId: persona, expectedSessionId: sessionId,
+                        expectedManifestDigest: args["expected_native_resource_manifest_digest"] as? String,
+                        pageURL: pageURL, manifest: manifest, manifestDigest: digest
+                    )
                 case "h1_page_render_diagnostics":
-                    let browser = try getBrowser()
                     guard let pageURL = args["page_url"] as? String,
-                          dict["session_id"] as? String == browser.eventSessionId,
-                          !browser.eventSessionId.isEmpty else {
+                          let sessionId = dict["session_id"] as? String,
+                          args["persona"] == nil || args["persona"] is String else {
                         throw NSError(domain: "SND", code: 409, userInfo: [
                             NSLocalizedDescriptionKey: "Native rendering diagnostic session changed"
                         ])
                     }
-                    result = try await browser.h1PageRenderDiagnostics(expectedPageURL: pageURL)
+                    result = try await pageRenderDiagnostics(
+                        personaId: args["persona"] as? String,
+                        expectedSessionId: sessionId, pageURL: pageURL
+                    )
                 case "h1_signup_readiness_snapshot":
                     let browser = try getBrowser()
                     guard let pageURL = args["page_url"] as? String,
@@ -557,6 +623,15 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
                         ])
                     }
                     result = try await closeBrowser(expectedSessionId: dict["session_id"] as? String)
+                case "close_retained_window":
+                    guard let personaId = args["persona_id"] as? String,
+                          let sessionId = args["session_id"] as? String,
+                          dict["session_id"] as? String == sessionId else {
+                        throw NSError(domain: "SND", code: 400, userInfo: [
+                            NSLocalizedDescriptionKey: "exact retained persona and session are required"
+                        ])
+                    }
+                    result = try closeRetainedWindow(personaId: personaId, sessionId: sessionId)
                 case "get_cookies":
                     result = try await getCookies(personaId: personaId)
                 case "replay":
@@ -682,7 +757,112 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
         )
         return "ok"
     }
+
+    @MainActor
+    func pageRenderDiagnostics(
+        personaId: String? = nil, expectedSessionId: String, pageURL: String
+    ) async throws -> [String: Any] {
+        func boundBrowser() throws -> GhostBrowserWindow {
+            let browser = try getBrowser(personaId: personaId)
+            guard !expectedSessionId.isEmpty, browser.eventSessionId == expectedSessionId,
+                  personaId == nil || personaSessionWindows[personaId!]?[expectedSessionId] === browser else {
+                throw NSError(domain: "SND", code: 409, userInfo: [
+                    NSLocalizedDescriptionKey: "Native rendering diagnostic session changed"
+                ])
+            }
+            return browser
+        }
+        let browser = try boundBrowser()
+        let result = try await browser.h1PageRenderDiagnostics(expectedPageURL: pageURL)
+        guard try boundBrowser() === browser else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "Native rendering diagnostic session changed"
+            ])
+        }
+        return result
+    }
+
+    @MainActor
+    func authenticatedPageResourceSnapshot(
+        personaId: String, expectedSessionId: String,
+        expectedManifestDigest: String?, pageURL: String
+    ) async throws -> [String: Any] {
+        func checkedWindow() throws -> GhostBrowserWindow {
+            guard Self.isLowerHexIdentifier(personaId),
+                  !expectedSessionId.isEmpty, expectedSessionId.count <= 512,
+                  expectedSessionId.unicodeScalars.allSatisfy({ $0.value >= 32 && $0.value != 127 }),
+                  !pendingVerificationWindowIds.contains(personaId),
+                  let window = personaWindows[personaId],
+                  personaSessionWindows[personaId]?[expectedSessionId] === window,
+                  window.eventSessionId == expectedSessionId,
+                  currentBrowserWindowController?.window !== window,
+                  window.nativeResourceManifestBinding["native_resource_manifest_digest"] as? String
+                    == expectedManifestDigest else {
+                throw NSError(domain: "SND", code: 409, userInfo: [
+                    NSLocalizedDescriptionKey: "Authenticated resource observation session changed"
+                ])
+            }
+            return window
+        }
+        let window = try checkedWindow()
+        let snapshot = try await window.h1AuthenticatedPageResourceSnapshot(
+            expectedPageURL: pageURL, expectedSessionId: expectedSessionId,
+            expectedManifestDigest: expectedManifestDigest
+        )
+        guard try checkedWindow() === window else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "Authenticated resource observation window changed"
+            ])
+        }
+        return [
+            "persona_id": personaId, "session_id": expectedSessionId,
+            "native_resource_manifest_digest": expectedManifestDigest.map { $0 as Any } ?? NSNull(),
+            "snapshot": snapshot,
+        ]
+    }
     
+    @MainActor
+    func authenticatedResourceHandoff(
+        personaId: String, expectedSessionId: String, expectedManifestDigest: String?,
+        pageURL: String, manifest: [String: Any], manifestDigest: String
+    ) async throws -> [String: Any] {
+        func checkedWindow() throws -> GhostBrowserWindow {
+            guard Self.isLowerHexIdentifier(personaId),
+                  !expectedSessionId.isEmpty, expectedSessionId.count <= 512,
+                  expectedSessionId.unicodeScalars.allSatisfy({ $0.value >= 32 && $0.value != 127 }),
+                  !pendingVerificationWindowIds.contains(personaId),
+                  let window = personaWindows[personaId],
+                  personaSessionWindows[personaId]?[expectedSessionId] === window,
+                  window.eventSessionId == expectedSessionId,
+                  currentBrowserWindowController?.window !== window,
+                  window.nativeResourceManifestBinding["native_resource_manifest_digest"] as? String
+                    == expectedManifestDigest else {
+                throw NSError(domain: "SND", code: 409, userInfo: [
+                    NSLocalizedDescriptionKey: "Authenticated resource handoff session changed"
+                ])
+            }
+            return window
+        }
+        let window = try checkedWindow()
+        try await window.h1AuthenticatedResourceHandoff(
+            expectedPageURL: pageURL, expectedSessionId: expectedSessionId,
+            expectedManifestDigest: expectedManifestDigest, manifestValue: manifest,
+            manifestDigest: manifestDigest,
+            validateRetainedBinding: {
+                guard try checkedWindow() === window else {
+                    throw NSError(domain: "SND", code: 409, userInfo: [
+                        NSLocalizedDescriptionKey: "Authenticated resource handoff window changed"
+                    ])
+                }
+            }
+        )
+        return [
+            "persona_id": personaId, "session_id": expectedSessionId,
+            "previous_native_resource_manifest_digest": expectedManifestDigest.map { $0 as Any } ?? NSNull(),
+            "native_resource_manifest_digest": manifestDigest, "page_url": pageURL,
+        ]
+    }
+
     @MainActor private func click(selector: [String: String], personaId: String?) async throws -> String {
         let b = try getBrowser(personaId: personaId)
         try await b.click(selector: selector)
@@ -1077,6 +1257,30 @@ public class DriverBridgeClient: NSObject, ObservableObject, URLSessionWebSocket
     @MainActor private func getCookies(personaId: String?) async throws -> [String: String] {
         let b = try getBrowser(personaId: personaId)
         return try await b.getCookies()
+    }
+
+    @MainActor
+    private func closeRetainedWindow(personaId: String, sessionId: String) throws -> [String: Any] {
+        let window = personaWindows[personaId]
+        guard RetainedWindowClosePolicy.admits(
+            personaId: personaId, sessionId: sessionId,
+            windowSessionId: window?.eventSessionId ?? "",
+            isPending: pendingVerificationWindowIds.contains(personaId),
+            isDefaultWindow: currentBrowserWindowController?.window === window,
+            registeredWindow: window, sessionWindow: personaSessionWindows[personaId]?[sessionId]
+        ), let window else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "retained persona window binding changed"
+            ])
+        }
+        window.close()
+        guard personaWindows[personaId] == nil,
+              personaSessionWindows[personaId]?[sessionId] == nil else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "retained persona window did not retire"
+            ])
+        }
+        return ["persona_id": personaId, "session_id": sessionId, "closed": true]
     }
     
     @MainActor

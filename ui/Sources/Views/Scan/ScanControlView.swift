@@ -249,6 +249,7 @@ struct ScanControlView: View {
     @State private var personasJSON: String = ""
     @State private var oobJSON: String = ""
     @State private var behavioralEnabled = false
+    @State private var accountFlowEnabled = false
     @State private var behavioralProfileMode: BehavioralOneClickMode = .pairedPersona
     @State private var behavioralPhaseOnly = false
     @State private var behavioralEnvelopeId = ""
@@ -437,6 +438,7 @@ struct ScanControlView: View {
                 .onChange(of: selectedMode) { _, newMode in
                     if newMode != .bugBounty {
                         behavioralEnabled = false
+                        accountFlowEnabled = false
                     }
                 }
 
@@ -539,6 +541,7 @@ struct ScanControlView: View {
                                 && !(selectedMode == .bugBounty && behavioralEnabled
                                     && behavioralProfileMode.isBoundedAccountless))
                             || (behavioralEnabled && behavioralProfile == nil)
+                            || accountFlowConflict != nil
                     )
                     .onAppear {
                         print(
@@ -549,6 +552,22 @@ struct ScanControlView: View {
             }
             .padding()
             .background(Color(NSColor.windowBackgroundColor))
+
+            if selectedMode == .bugBounty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("Reuse or create Foundry test accounts", isOn: $accountFlowEnabled)
+                        .toggleStyle(.switch)
+                        .disabled(isScanning)
+                    Text("Matches the URL to current HackerOne scope and uses a saved target profile and its existing authorization. Reuses owned accounts or creates an account with a recorded signup flow when permitted; no program handle is needed.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    if let conflict = accountFlowConflict {
+                        Text(conflict).font(.caption).foregroundColor(.orange)
+                    }
+                }
+                .padding(.horizontal)
+                .padding(.bottom, 10)
+            }
 
             Divider()
 
@@ -571,7 +590,24 @@ struct ScanControlView: View {
         }
     }
 
+    private var accountFlowConflict: String? {
+        guard accountFlowEnabled else { return nil }
+        let manual = [personasJSON, appState.bountyJSONConfig, h1ScopeReviewEnvelopeId,
+                      crossPrincipalElectionEnvelopeId, signupExecutionEnvelopeId]
+        if behavioralEnabled || manual.contains(where: {
+            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) {
+            return "Clear manual personas, normalized scope JSON, behavioral profiles, and envelope selections in Advanced Scan Config to use the saved target account profile."
+        }
+        return nil
+    }
+
     private func startScan() {
+        if let conflict = accountFlowConflict {
+            appState.scanStartError = conflict
+            showAdvancedConfig = true
+            return
+        }
         print("[ScanControlView] startScan() called")
         print("[ScanControlView] scanTarget.isEmpty: \(scanTarget.isEmpty)")
         print("[ScanControlView] backend.isRunning: \(backend.isRunning)")
@@ -704,7 +740,8 @@ struct ScanControlView: View {
                     ? nil : signupExecutionEnvelopeId,
                 identityHeaders: boundedAccountless && behavioralProfileMode == .valS26Race
                     ? nil : identityHeaders,
-                behavioralOneClick: isBounty ? behavioralProfile : nil
+                behavioralOneClick: isBounty ? behavioralProfile : nil,
+                accountFlow: isBounty && accountFlowEnabled
             )
         } else {
             print(

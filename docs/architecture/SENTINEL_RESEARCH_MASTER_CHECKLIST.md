@@ -241,13 +241,39 @@ rendering failure. Both owned accounts completed signup, email confirmation,
 independent identity verification, and backend recovery with valid evidence
 capsules. The signup/form-readiness condition is closed.
 
-The next concrete integration is the authenticated Airtable workflow handoff:
-carry the proven hydration-identity check into the existing guided/proof
-callers, and review resource contexts for the signed-in workspace while
-preserving each account session. Then use the existing paired scan and owned
-resource lifecycle to complete the live-program experiment above. The full
-external derived-artifact lifecycle remains open; signup completion does not
-establish a vulnerability finding or report.
+The [December 29 authenticated handoff acceptance](H1_AIRTABLE_AUTHENTICATED_HANDOFF_ACCEPTANCE_2026-12-29.md)
+now carries the hydration identity check into the existing guided/proof callers
+and implements authenticated resource observation plus a separately signed,
+session-preserving resource-policy transition. Both existing owned accounts
+completed fresh login, independent verification, native workspace observation,
+and a live handoff of three directly observed resources. The final Python suite
+passed 7,184 tests; all 34 selected native/client tests passed. That slice stopped
+at the workspace's larger module graph without approving a partial result.
+
+The [December 30 larger-workspace acceptance](H1_AIRTABLE_LARGE_WORKSPACE_ACCEPTANCE_2026-12-30.md)
+closes that collection and handoff boundary. The separately authorized resumable
+collector completed 655 unique source GETs across six batches, recovered the
+completed graph with zero further source GETs, and selected 656 startup resources.
+The live native handoff preserved Alice's verified session; reconciliation also
+passed after the original short observation deadline. The Python suite passed
+7,263 tests. Its separate page-load capture stopped cleanly but remained blank;
+that rendering result is superseded by the
+[December 30 workspace-rendering acceptance](H1_AIRTABLE_WORKSPACE_RENDERING_ACCEPTANCE_2026-12-30.md).
+Corrected retained-window diagnostics exposed three exact classic-library
+permissions and a lazy startup module's missing static dependencies. The module
+reader now accepts up to 8 MiB per source within the existing aggregate/request
+budgets. Both owned accounts completed fresh independently verified login with
+712-resource profiles and rendered normal authenticated onboarding. Bob's
+three-context profile and clean 32-record capture confirmed successful loading
+of the previously fatal lazy module, with no fatal UI-crash or failed-module
+metrics. Alice's separate capture metrics are recorded in the acceptance.
+Onboarding completion and a workspace dashboard/lifecycle are not yet claimed.
+The unsupported-browser banner remains, and Orion still falls back when IndexedDB
+is unavailable; full Orion features and every application workflow are not
+claimed. The next substantive boundary is onboarding completion and the existing
+paired scan and owned-resource proof
+workflow. The full external derived-artifact lifecycle remains open; rendering,
+resource collection and handoff do not establish a vulnerability finding or report.
 
 The separate owned VAL S26 URL-scan acceptance covers secure and vulnerable
 twins, independently clean state, and no-finding reports; that accountless path
@@ -430,6 +456,22 @@ acceptance remains the next local gate. Current candidate research favors
 Neon's same-origin staging signup, but the recipe and identity endpoint have
 not been observed and its program attribution rule needs an exact execution
 mapping before a native account attempt.
+
+The [2026-12-30 URL-driven Foundry account flow](H1_URL_ACCOUNT_FLOW_2026-12-30.md)
+connects the native scan entry to current HackerOne program resolution, durable
+target configuration, existing-account selection, recorded login recovery,
+missing-account signup, and independent identity verification before the existing
+paired-account election. This opt-in path is shared across targets and retains
+provided identities and account attempts across reruns and recipe revisions.
+Focused production-composition tests and an isolated native build/test run cover
+the integration. The subsequent
+[native VAL account lifecycle acceptance](H1_URL_ACCOUNT_FLOW_VAL_ACCEPTANCE_2027-01-01.md)
+exercises the shared coordinator from a URL with zero saved accounts, creates
+two verified accounts, reuses their retained sessions, then recovers both after
+real lab-clock expiry without duplicate signup. All three runs reach the scan
+handoff. This closes the new coordinator's native VAL account gate; unfamiliar
+site-flow learning and fresh external HackerOne API evidence remain separate
+claims.
 
 The [owned VAL S25 native experiment](VAL_S25_ONE_USE_EXPERIMENT_NATIVE_2026-12-04.md)
 now demonstrates the separate one-use path: a captured first read, ten governed

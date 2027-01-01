@@ -106,6 +106,7 @@ public struct H1ProvisionedLoginReview: Decodable {
     public let personaId: String
     public let credentialSource: String
     public let nativeResourceManifestDigest: String?
+    public let authMode: String?
 
     enum CodingKeys: String, CodingKey {
         case reviewRef = "review_ref"
@@ -117,6 +118,7 @@ public struct H1ProvisionedLoginReview: Decodable {
         case personaId = "persona_id"
         case credentialSource = "credential_source"
         case nativeResourceManifestDigest = "native_resource_manifest_digest"
+        case authMode = "auth_mode"
     }
 }
 
@@ -128,6 +130,7 @@ public struct H1ProvisionedLoginSession: Decodable {
     public let identityEvidenceRef: String?
     public let identityCapsuleId: String?
     public let identityCapsuleSHA256: String?
+    public let authMode: String?
 
     enum CodingKeys: String, CodingKey {
         case sessionRef = "session_ref"
@@ -137,6 +140,100 @@ public struct H1ProvisionedLoginSession: Decodable {
         case identityEvidenceRef = "identity_evidence_ref"
         case identityCapsuleId = "identity_capsule_id"
         case identityCapsuleSHA256 = "identity_capsule_sha256"
+        case authMode = "auth_mode"
+    }
+}
+
+public struct H1AuthenticatedResourceReview: Decodable {
+    public let reviewRef: String
+    public let workflow: String
+    public let reviewMarker: String
+    public let targetOrigin: String
+    public let targetHandle: String
+    public let researcherIdentity: String
+    public let personaId: String
+    public let loginSessionRef: String
+    public let pageURL: String
+    public let nativeResourceManifestDigest: String?
+
+    public var pageReview: FoundryH1SignupEntryReview {
+        FoundryH1SignupEntryReview(
+            targetHandle: targetHandle, targetURL: pageURL, targetOrigin: targetOrigin,
+            researcherIdentity: researcherIdentity, reviewMarker: reviewMarker,
+            reviewRef: reviewRef, nativeSignupSupported: false,
+            reviewMode: "scope_resource_discovery_only", workflow: workflow,
+            recipeAuthoringSupported: false, sourceObservationRef: nil
+        )
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case reviewRef = "review_ref"
+        case workflow
+        case reviewMarker = "review_marker"
+        case targetOrigin = "target_origin"
+        case targetHandle = "target_handle"
+        case researcherIdentity = "researcher_identity"
+        case personaId = "persona_id"
+        case loginSessionRef = "login_session_ref"
+        case pageURL = "page_url"
+        case nativeResourceManifestDigest = "native_resource_manifest_digest"
+    }
+}
+
+public struct H1AuthenticatedResourceHandoffReview: Decodable {
+    public let reviewRef: String
+    public let workflow: String
+    public let reviewMarker: String
+    public let targetOrigin: String
+    public let targetHandle: String
+    public let researcherIdentity: String
+    public let personaId: String
+    public let nativeSessionId: String
+    public let loginSessionRef: String
+    public let pageURL: String
+    public let previousNativeResourceManifestDigest: String?
+    public let nativeResourceManifestDigest: String
+    public let nativeResourceManifest: [String: AnyCodable]
+    public let sourceObservationRef: String
+
+    enum CodingKeys: String, CodingKey {
+        case reviewRef = "review_ref", workflow, reviewMarker = "review_marker"
+        case targetOrigin = "target_origin", targetHandle = "target_handle"
+        case researcherIdentity = "researcher_identity", personaId = "persona_id"
+        case nativeSessionId = "native_session_id", loginSessionRef = "login_session_ref"
+        case pageURL = "page_url"
+        case previousNativeResourceManifestDigest = "previous_native_resource_manifest_digest"
+        case nativeResourceManifestDigest = "native_resource_manifest_digest"
+        case nativeResourceManifest = "native_resource_manifest"
+        case sourceObservationRef = "source_observation_ref"
+    }
+}
+
+public struct H1AuthenticatedResourceHandoffResult: Decodable {
+    public let reviewRef: String
+    public let receiptRef: String
+    public let state: String
+    public let personaId: String
+    public let nativeSessionId: String
+    public let loginSessionRef: String
+    public let pageURL: String
+    public let previousNativeResourceManifestDigest: String?
+    public let nativeResourceManifestDigest: String
+    public let sourceObservationRef: String
+    public let targetRequestsSent: Int
+    public let navigationCount: Int
+    public let resourcePolicyChanges: Int
+    public let sessionPreserved: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case reviewRef = "review_ref", receiptRef = "receipt_ref", state
+        case personaId = "persona_id", nativeSessionId = "native_session_id"
+        case loginSessionRef = "login_session_ref", pageURL = "page_url"
+        case previousNativeResourceManifestDigest = "previous_native_resource_manifest_digest"
+        case nativeResourceManifestDigest = "native_resource_manifest_digest"
+        case sourceObservationRef = "source_observation_ref"
+        case targetRequestsSent = "target_requests_sent", navigationCount = "navigation_count"
+        case resourcePolicyChanges = "resource_policy_changes", sessionPreserved = "session_preserved"
     }
 }
 
@@ -1037,6 +1134,8 @@ public struct FoundryH1SignupEntryObservation: Codable {
     public let eligibleSignupURLs: [String]
     public let sourceURL: String?
     public let resourceCandidates: [FoundryH1ResourceCandidate]?
+    public let sourceAuthentication: String?
+    public let accountCreationAuthority: Bool?
 
     enum CodingKeys: String, CodingKey {
         case reviewRef = "review_ref"
@@ -1048,6 +1147,66 @@ public struct FoundryH1SignupEntryObservation: Codable {
         case eligibleSignupURLs = "eligible_signup_urls"
         case sourceURL = "source_url"
         case resourceCandidates = "resource_candidates"
+        case sourceAuthentication = "source_authentication"
+        case accountCreationAuthority = "account_creation_authority"
+    }
+}
+
+/// An unfinished graph is progress only; it cannot supply reviewable resources.
+public struct FoundryH1ModuleCollectionResult: Decodable {
+    public let collectionRef: String
+    public let collectionStatus: String
+    public let targetRequestsSent: Int
+    public let batchRequestsSent: Int
+    public let pendingCount: Int
+    public let observation: FoundryH1SignupEntryObservation?
+
+    enum CodingKeys: String, CodingKey {
+        case collectionRef = "collection_ref"
+        case collectionStatus = "collection_status"
+        case targetRequestsSent = "target_requests_sent"
+        case batchRequestsSent = "batch_requests_sent"
+        case pendingCount = "pending_count"
+        case accountCreationAuthority = "account_creation_authority"
+        case navigationCount = "navigation_count"
+        case observationRef = "observation_ref"
+        case resourceCandidates = "resource_candidates"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        collectionRef = try values.decode(String.self, forKey: .collectionRef)
+        collectionStatus = try values.decode(String.self, forKey: .collectionStatus)
+        targetRequestsSent = try values.decode(Int.self, forKey: .targetRequestsSent)
+        batchRequestsSent = try values.decode(Int.self, forKey: .batchRequestsSent)
+        pendingCount = try values.decode(Int.self, forKey: .pendingCount)
+        guard collectionRef.range(of: "^h1_native_module_collection:[0-9a-f]{64}$", options: .regularExpression) != nil,
+              (0...2048).contains(targetRequestsSent), (0...128).contains(batchRequestsSent),
+              batchRequestsSent <= targetRequestsSent, (0...8192).contains(pendingCount),
+              try values.decode(Bool.self, forKey: .accountCreationAuthority) == false,
+              try values.decode(Int.self, forKey: .navigationCount) == 0 else {
+            throw FoundryAPIError.decodingFailed("Module collection binding or request counts changed")
+        }
+        switch collectionStatus {
+        case "incomplete":
+            guard pendingCount > 0, !values.contains(.observationRef), !values.contains(.resourceCandidates) else {
+                throw FoundryAPIError.decodingFailed("An incomplete module collection cannot authorize resources")
+            }
+            observation = nil
+        case "complete":
+            let completed = try FoundryH1SignupEntryObservation(from: decoder)
+            guard pendingCount == 0, completed.observationStatus == "native_module_resources_observed",
+                  completed.observationRef?.range(of: "^h1_signup_entry_observation:[0-9a-f]{64}$", options: .regularExpression) != nil,
+                  completed.accountCreationAuthority == false,
+                  completed.eligibleSignupURLs.isEmpty,
+                  completed.resourceCandidates != nil,
+                  (completed.resourceCandidates?.count ?? 0) <= 8192 else {
+                throw FoundryAPIError.decodingFailed("Completed module observation changed")
+            }
+            observation = completed
+        default:
+            throw FoundryAPIError.decodingFailed("Unknown module collection state")
+        }
     }
 }
 
@@ -1090,6 +1249,7 @@ public struct FoundryH1ResourceReview: Codable {
     public let sourceObservationRef: String
     public let accountCreationAuthority: Bool
     public let moduleObservationWorkflow: String?
+    public let moduleCollectionWorkflow: String?
     public let additionalContextObservationRefs: [String]?
     public var manifestValue: [String: Any] {
         nativeResourceManifest.mapValues { $0.value }
@@ -1102,6 +1262,7 @@ public struct FoundryH1ResourceReview: Codable {
         case sourceObservationRef = "source_observation_ref"
         case accountCreationAuthority = "account_creation_authority"
         case moduleObservationWorkflow = "module_observation_workflow"
+        case moduleCollectionWorkflow = "module_collection_workflow"
         case additionalContextObservationRefs = "additional_context_observation_refs"
     }
 }
@@ -1506,7 +1667,7 @@ public final class FoundryAPIClient {
         additionalContextObservationRefs: [String] = []
     ) async throws -> FoundryH1ResourceReview {
         let dependencyIDs = Set(resources.filter { !$0.scopeEligible }.map { $0.id })
-        guard !resources.isEmpty, resources.count <= 512,
+        guard !resources.isEmpty, resources.count <= GhostNativeResourceManifest.maximumResources,
               dependencyIDs == approvedPageDependencyIDs,
               additionalContextObservationRefs.count <= 7,
               Set(additionalContextObservationRefs).count == additionalContextObservationRefs.count,
@@ -1549,6 +1710,39 @@ public final class FoundryAPIClient {
         )
     }
 
+    public func startH1ModuleCollection(
+        programHandle: String, review: FoundryH1ResourceReview, envelopeId: String
+    ) async throws -> FoundryH1ModuleCollectionResult {
+        guard review.moduleCollectionWorkflow?.range(of: "^h1_native_module_collection_v2:[0-9a-f]{64}$", options: .regularExpression) != nil,
+              review.manifestValue["h1_program_handle"] as? String == programHandle,
+              !review.accountCreationAuthority else {
+            throw FoundryAPIError.decodingFailed("A separately reviewed module collection is required")
+        }
+        return try await postJSON(
+            "/v1/foundry/h1-signup-entry/resources/module-collections/start",
+            body: ["h1_program_handle": programHandle,
+                   "source_observation_ref": review.sourceObservationRef,
+                   "native_resource_manifest": review.manifestValue,
+                   "native_resource_manifest_digest": review.nativeResourceManifestDigest,
+                   "envelope_id": envelopeId],
+            as: FoundryH1ModuleCollectionResult.self, timeout: 240
+        )
+    }
+
+    public func continueH1ModuleCollection(collectionRef: String) async throws -> FoundryH1ModuleCollectionResult {
+        guard collectionRef.range(of: "^h1_native_module_collection:[0-9a-f]{64}$", options: .regularExpression) != nil else {
+            throw FoundryAPIError.decodingFailed("Invalid module collection reference")
+        }
+        let result = try await postJSON(
+            "/v1/foundry/h1-signup-entry/resources/module-collections/continue",
+            body: ["collection_ref": collectionRef], as: FoundryH1ModuleCollectionResult.self, timeout: 240
+        )
+        guard result.collectionRef == collectionRef else {
+            throw FoundryAPIError.decodingFailed("Module collection reference changed")
+        }
+        return result
+    }
+
     public func addH1SignupRecipe(
         serviceHandle: String, name: String,
         review: FoundryH1SignupEntryReview, steps: [[String: Any]],
@@ -1589,32 +1783,170 @@ public final class FoundryAPIClient {
         )
     }
 
+    public func reviewH1AuthenticatedResources(
+        sessionRef: String
+    ) async throws -> H1AuthenticatedResourceReview {
+        let review = try await postJSON(
+            "/v1/foundry/h1-provisioned-login/resources/review",
+            body: ["session_ref": sessionRef], as: H1AuthenticatedResourceReview.self
+        )
+        guard review.loginSessionRef == sessionRef,
+              review.reviewRef.range(of: "^h1_authenticated_resource_review:[0-9a-f]{64}$", options: .regularExpression) != nil,
+              review.workflow == "h1_authenticated_resource_observation_v1:" + String(review.reviewRef.suffix(64)),
+              let origin = URL(string: review.targetOrigin), let page = URL(string: review.pageURL),
+              origin.scheme == "https", page.scheme == origin.scheme,
+              page.host == origin.host, page.port == origin.port else {
+            throw FoundryAPIError.decodingFailed("Authenticated page resource review changed")
+        }
+        return review
+    }
+
+    public func observeH1AuthenticatedResources(
+        review: H1AuthenticatedResourceReview, envelopeId: String
+    ) async throws -> FoundryH1SignupEntryObservation {
+        let observation = try await postJSON(
+            "/v1/foundry/h1-provisioned-login/resources/observe",
+            body: ["session_ref": review.loginSessionRef, "review_ref": review.reviewRef,
+                   "envelope_id": envelopeId], as: FoundryH1SignupEntryObservation.self
+        )
+        guard observation.reviewRef == review.reviewRef, observation.sourceURL == review.pageURL,
+              observation.reviewMode == "scope_resource_discovery_only",
+              observation.sourceAuthentication == "verified_native_session",
+              observation.accountCreationAuthority == false,
+              observation.targetRequestsSent == 0, observation.navigationCount == 0,
+              observation.eligibleSignupURLs.isEmpty, observation.observationRef != nil else {
+            throw FoundryAPIError.decodingFailed("Authenticated page observation changed")
+        }
+        return observation
+    }
+
+    private func authenticatedResourceHandoffBody(
+        sessionRef: String, resourceReview: FoundryH1ResourceReview
+    ) throws -> [String: Any] {
+        guard !resourceReview.accountCreationAuthority,
+              let resources = resourceReview.manifestValue["resources"] as? [[String: Any]],
+              !resources.isEmpty, resources.count <= GhostNativeResourceManifest.maximumResources else {
+            throw FoundryAPIError.decodingFailed("Select and review the exact resources before a window handoff")
+        }
+        return ["session_ref": sessionRef,
+                "source_observation_ref": resourceReview.sourceObservationRef,
+                "resources": resources,
+                "additional_context_observation_refs": resourceReview.additionalContextObservationRefs ?? []]
+    }
+
+    public func reviewH1AuthenticatedResourceHandoff(
+        sessionRef: String, resourceReview: FoundryH1ResourceReview
+    ) async throws -> H1AuthenticatedResourceHandoffReview {
+        let review = try await postJSON(
+            "/v1/foundry/h1-provisioned-login/resources/handoff-review",
+            body: try authenticatedResourceHandoffBody(sessionRef: sessionRef, resourceReview: resourceReview),
+            as: H1AuthenticatedResourceHandoffReview.self
+        )
+        guard review.loginSessionRef == sessionRef,
+              review.reviewRef.range(of: "^h1_authenticated_resource_handoff_review:[0-9a-f]{64}$", options: .regularExpression) != nil,
+              review.workflow == "h1_authenticated_resource_handoff_v1:" + String(review.reviewRef.suffix(64)),
+              !review.nativeSessionId.isEmpty, !review.personaId.isEmpty,
+              review.sourceObservationRef == resourceReview.sourceObservationRef,
+              review.targetOrigin == resourceReview.targetOrigin,
+              review.reviewMarker == resourceReview.reviewMarker,
+              review.targetHandle == resourceReview.manifestValue["h1_program_handle"] as? String,
+              review.pageURL == resourceReview.manifestValue["source_url"] as? String,
+              review.nativeResourceManifestDigest == resourceReview.nativeResourceManifestDigest,
+              NSDictionary(dictionary: review.nativeResourceManifest.mapValues { $0.value })
+                .isEqual(to: resourceReview.manifestValue) else {
+            throw FoundryAPIError.decodingFailed("Authenticated resource handoff review changed")
+        }
+        return review
+    }
+
+    public func applyH1AuthenticatedResourceHandoff(
+        review: H1AuthenticatedResourceHandoffReview,
+        resourceReview: FoundryH1ResourceReview, envelopeId: String
+    ) async throws -> H1AuthenticatedResourceHandoffResult {
+        try await authenticatedResourceHandoff(
+            review: review, resourceReview: resourceReview, envelopeId: envelopeId, reconcile: false
+        )
+    }
+
+    public func reconcileH1AuthenticatedResourceHandoff(
+        review: H1AuthenticatedResourceHandoffReview,
+        resourceReview: FoundryH1ResourceReview, envelopeId: String
+    ) async throws -> H1AuthenticatedResourceHandoffResult {
+        try await authenticatedResourceHandoff(
+            review: review, resourceReview: resourceReview, envelopeId: envelopeId, reconcile: true
+        )
+    }
+
+    private func authenticatedResourceHandoff(
+        review: H1AuthenticatedResourceHandoffReview, resourceReview: FoundryH1ResourceReview,
+        envelopeId: String, reconcile: Bool
+    ) async throws -> H1AuthenticatedResourceHandoffResult {
+        guard review.nativeResourceManifestDigest == resourceReview.nativeResourceManifestDigest,
+              review.sourceObservationRef == resourceReview.sourceObservationRef,
+              review.reviewMarker == resourceReview.reviewMarker,
+              NSDictionary(dictionary: review.nativeResourceManifest.mapValues { $0.value })
+                .isEqual(to: resourceReview.manifestValue) else {
+            throw FoundryAPIError.decodingFailed("The reviewed resource handoff selection changed")
+        }
+        var body = try authenticatedResourceHandoffBody(sessionRef: review.loginSessionRef, resourceReview: resourceReview)
+        body["review_ref"] = review.reviewRef
+        body["envelope_id"] = envelopeId
+        let result = try await postJSON(
+            "/v1/foundry/h1-provisioned-login/resources/" + (reconcile ? "handoff-reconcile" : "handoff"),
+            body: body, as: H1AuthenticatedResourceHandoffResult.self
+        )
+        guard result.reviewRef == review.reviewRef,
+              result.receiptRef.range(of: "^h1_authenticated_resource_handoff_receipt:[0-9a-f]{64}$", options: .regularExpression) != nil,
+              result.state == (reconcile ? "reconciled" : "applied"),
+              result.personaId == review.personaId, result.nativeSessionId == review.nativeSessionId,
+              result.loginSessionRef == review.loginSessionRef, result.pageURL == review.pageURL,
+              result.previousNativeResourceManifestDigest == review.previousNativeResourceManifestDigest,
+              result.nativeResourceManifestDigest == review.nativeResourceManifestDigest,
+              result.sourceObservationRef == review.sourceObservationRef,
+              result.targetRequestsSent == 0, result.navigationCount == 0,
+              result.resourcePolicyChanges == 1, result.sessionPreserved else {
+            throw FoundryAPIError.decodingFailed("Authenticated resource handoff result changed; reconcile its receipt")
+        }
+        return result
+    }
+
     public func reviewH1ProvisionedLogin(
         programHandle: String, personaId: String,
         loginURL: String, identityURL: String, emailPointer: String,
-        resourceReview: FoundryH1ResourceReview? = nil
+        resourceReview: FoundryH1ResourceReview? = nil, authMode: String = "cookie_only"
     ) async throws -> H1ProvisionedLoginReview {
+        guard ["cookie_only", "airtable_hydration_cookie"].contains(authMode) else {
+            throw FoundryAPIError.decodingFailed("Unsupported login identity format")
+        }
         var body: [String: Any] = [
             "h1_program_handle": programHandle, "persona_id": personaId,
             "login_url": loginURL, "identity_url": identityURL,
             "email_pointer": emailPointer,
         ]
+        if authMode != "cookie_only" { body["auth_mode"] = authMode }
         if let resourceReview {
             body["native_resource_manifest"] = resourceReview.manifestValue
             body["native_resource_manifest_digest"] = resourceReview.nativeResourceManifestDigest
         }
-        return try await postJSON(
+        let reviewed = try await postJSON(
             "/v1/foundry/h1-provisioned-login/review", body: body,
             as: H1ProvisionedLoginReview.self
         )
+        guard (reviewed.authMode ?? "cookie_only") == authMode,
+              reviewed.personaId == personaId, reviewed.targetHandle == programHandle else {
+            throw FoundryAPIError.decodingFailed("Login identity review changed")
+        }
+        return reviewed
     }
 
     public func startH1ProvisionedLogin(
         review: H1ProvisionedLoginReview, envelopeId: String,
         loginURL: String, identityURL: String, emailPointer: String,
-        resourceReview: FoundryH1ResourceReview? = nil
+        resourceReview: FoundryH1ResourceReview? = nil, authMode: String = "cookie_only"
     ) async throws -> H1ProvisionedLoginSession {
-        guard review.nativeResourceManifestDigest == resourceReview?.nativeResourceManifestDigest else {
+        guard ["cookie_only", "airtable_hydration_cookie"].contains(authMode),
+              (review.authMode ?? "cookie_only") == authMode,
+              review.nativeResourceManifestDigest == resourceReview?.nativeResourceManifestDigest else {
             throw FoundryAPIError.decodingFailed("Login page resource review changed")
         }
         var body: [String: Any] = [
@@ -1624,6 +1956,7 @@ public final class FoundryAPIClient {
             "email_pointer": emailPointer, "review_ref": review.reviewRef,
             "envelope_id": envelopeId,
         ]
+        if authMode != "cookie_only" { body["auth_mode"] = authMode }
         if let resourceReview {
             body["native_resource_manifest"] = resourceReview.manifestValue
             body["native_resource_manifest_digest"] = resourceReview.nativeResourceManifestDigest

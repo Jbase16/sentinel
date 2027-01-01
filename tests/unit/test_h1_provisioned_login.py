@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
 
-from core.foundry.authorization import create_envelope
+from core.foundry.authorization import create_envelope, save_envelope
 from core.foundry.vault import PersonaVault
 from core.server.routers import h1_provisioned_login as route
 from core.wraith.bola_replay import ReplayResponse, SessionBoundReplayResponse
@@ -314,3 +315,133 @@ def test_rekey_retry_is_local_only(monkeypatch):
     asyncio.run(run())
     assert len([item for item in calls if item[0] == "send"]) == 2
     assert len([item for item in calls if item[0] == "rekey"]) == 2
+
+
+async def _start_owned_login(request):
+    reviewed, envelope = await _review_and_sign(request)
+    start_request = route.ProvisionedLoginStartRequest(
+        **request.model_dump(), review_ref=reviewed["review_ref"],
+        envelope_id=envelope.envelope_id,
+    )
+    started = await route.start_provisioned_login(start_request, _=None)
+    return start_request, envelope, route._SESSIONS[started["session_ref"]]
+
+
+def test_verified_context_outlives_pending_deadline_without_repeating_identity(monkeypatch):
+    _, request, calls = _setup(monkeypatch)
+
+    async def run():
+        _, _, session = await _start_owned_login(request)
+        reference = route.ProvisionedLoginSessionRequest(session_ref=session.session_ref)
+        await route.verify_provisioned_login(reference, _=None)
+        session.started_at -= 2 * route._SESSION_TTL
+        route._purge_expired_sessions()
+        assert route._session(session.session_ref) is session
+        with pytest.raises(HTTPException, match="proof_spent"):
+            await route.verify_provisioned_login(reference, _=None)
+
+    asyncio.run(run())
+    assert len([item for item in calls if item[0] == "send"]) == 2
+    assert len([item for item in calls if item[0] == "rekey"]) == 1
+
+
+@pytest.mark.parametrize("change", ["expired", "revoked", "tampered", "replaced"])
+def test_verified_context_requires_original_current_authority(monkeypatch, change):
+    _, request, calls = _setup(monkeypatch)
+
+    async def run():
+        _, envelope, session = await _start_owned_login(request)
+        await route.verify_provisioned_login(
+            route.ProvisionedLoginSessionRequest(session_ref=session.session_ref), _=None,
+        )
+        session.started_at -= 2 * route._SESSION_TTL
+        if change == "revoked":
+            save_envelope(envelope).unlink()
+        else:
+            if change == "expired":
+                envelope.expires_at = time.time() - 1
+                envelope.sign()
+            elif change == "tampered":
+                envelope.authorization_basis += " changed"
+            else:
+                envelope.authorization_basis += " separately_signed_replacement"
+                envelope.sign()
+            save_envelope(envelope)
+        with pytest.raises(HTTPException, match="session_unavailable"):
+            route._session(session.session_ref)
+        route._purge_expired_sessions()
+        assert session.session_ref not in route._SESSIONS
+
+    asyncio.run(run())
+    assert len([item for item in calls if item[0] == "send"]) == 2
+
+
+def test_pending_identity_keeps_short_deadline(monkeypatch):
+    _, request, calls = _setup(monkeypatch)
+
+    async def run():
+        _, _, session = await _start_owned_login(request)
+        session.started_at -= route._SESSION_TTL
+        with pytest.raises(HTTPException, match="session_unavailable"):
+            await route.verify_provisioned_login(
+                route.ProvisionedLoginSessionRequest(session_ref=session.session_ref), _=None,
+            )
+        route._purge_expired_sessions()
+        assert session.session_ref not in route._SESSIONS
+
+    asyncio.run(run())
+    assert not [item for item in calls if item[0] in {"send", "rekey"}]
+
+
+def test_pending_window_rekey_keeps_short_deadline(monkeypatch):
+    _, request, calls = _setup(monkeypatch, rekey_fails=True)
+
+    async def run():
+        _, _, session = await _start_owned_login(request)
+        reference = route.ProvisionedLoginSessionRequest(session_ref=session.session_ref)
+        await route.verify_provisioned_login(reference, _=None)
+        assert session.state == "verified_pending_window"
+        session.started_at -= route._SESSION_TTL
+        with pytest.raises(HTTPException, match="session_unavailable"):
+            await route.retry_provisioned_login_rekey(reference, _=None)
+
+    asyncio.run(run())
+    assert len([item for item in calls if item[0] == "rekey"]) == 1
+
+
+@pytest.mark.parametrize("window_state", ["closed", "live", "driver_unavailable"])
+def test_fresh_login_uses_actual_verified_window_availability(monkeypatch, window_state):
+    persona, request, calls = _setup(monkeypatch)
+
+    async def run():
+        start_request, _, session = await _start_owned_login(request)
+        await route.verify_provisioned_login(
+            route.ProvisionedLoginSessionRequest(session_ref=session.session_ref), _=None,
+        )
+        session.started_at -= 2 * route._SESSION_TTL
+
+        async def current_binding(persona_id):
+            assert persona_id == persona.persona_id
+            if window_state == "closed":
+                raise route.PersonaWindowUnavailable("closed")
+            if window_state == "driver_unavailable":
+                raise route.DriverUnavailable("driver disconnected")
+            return SimpleNamespace(session_id=session.native_session_id, current_url=LOGIN)
+
+        monkeypatch.setattr(route, "persona_session_binding", current_binding)
+        if window_state == "closed":
+            fresh = await route.start_provisioned_login(start_request, _=None)
+            assert fresh["state"] == "pending_identity"
+            assert fresh["session_ref"] != session.session_ref
+            assert session.session_ref not in route._SESSIONS
+        else:
+            with pytest.raises(HTTPException) as error:
+                await route.start_provisioned_login(start_request, _=None)
+            assert error.value.status_code == 409
+            assert route._SESSIONS[session.session_ref] is session
+
+    asyncio.run(run())
+    assert len([item for item in calls if item[0] == "send"]) == 2
+    assert len([item for item in calls if item[0] == "launch"]) == (
+        2 if window_state == "closed" else 1
+    )

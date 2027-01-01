@@ -75,6 +75,7 @@ _SIGNUP_PATH = re.compile(
 )
 _OBSERVATION_TTL = 15 * 60
 _MAX_OBSERVATIONS = 16
+_MAX_NATIVE_DECLARATIONS = 512
 _USERNAME = re.compile(r"[A-Za-z0-9_.-]{1,128}\Z")
 _LOCK = asyncio.Lock()
 _PACERS: dict[str, H1RequestPacer] = {}
@@ -247,7 +248,7 @@ class _EntryLinks(HTMLParser):
                 continue
             seen.add((url, kind))
             resources.append({"url": url, "resource_type": kind, "top_page_url": source})
-            if len(resources) == MAX_NATIVE_RESOURCES:
+            if len(resources) == _MAX_NATIVE_DECLARATIONS:
                 break
         return resources
 
@@ -732,7 +733,7 @@ def _resource_shape_page_url(page_url: str) -> str:
 
 
 def _native_resource_snapshot(
-    raw: object, req: SignupEntryObserveRequest, snapshot: H1ActiveSnapshot,
+    raw: object, req: SignupEntryReviewRequest, snapshot: H1ActiveSnapshot,
 ) -> dict[str, object]:
     if (
         type(raw) is not dict or set(raw) - {"module_import_map_present"} != {
@@ -744,7 +745,7 @@ def _native_resource_snapshot(
         or type(raw["document_bytes"]) is not int
         or not 1 <= raw["document_bytes"] <= _BODY_LIMIT
         or type(raw["resource_candidates"]) is not list
-        or len(raw["resource_candidates"]) > MAX_NATIVE_RESOURCES
+        or len(raw["resource_candidates"]) > _MAX_NATIVE_DECLARATIONS
         or "module_import_map_present" in raw and type(raw["module_import_map_present"]) is not bool
     ):
         raise ValueError("h1_native_resource_snapshot_invalid")
@@ -864,7 +865,7 @@ async def observe_h1_module_resources_endpoint(
             if (
                 observation is None or observation.handle != req.h1_program_handle
                 or observation.source_url is None
-                or observation.source_kind not in {"native_dom", "native_module_graph"}
+                or observation.source_kind not in {"native_dom", "native_authenticated_dom", "native_module_graph"}
             ):
                 raise ValueError("h1_native_module_observation_unavailable")
             if observation.module_import_map_present is not False:
@@ -1047,12 +1048,12 @@ async def review_h1_signup_resources_endpoint(
             has_page_dependency = any(
                 item.permission_basis == "observed_page_dependency" for item in req.resources
             )
-            if has_page_dependency and observation.source_kind not in {"native_dom", "native_module_graph"}:
+            if has_page_dependency and observation.source_kind not in {"native_dom", "native_authenticated_dom", "native_module_graph"}:
                 raise ValueError("h1_native_resource_dependency_requires_native_observation")
             contexts = []
             if req.additional_context_observation_refs:
                 if (
-                    observation.source_kind not in {"native_dom", "native_module_graph"}
+                    observation.source_kind not in {"native_dom", "native_authenticated_dom", "native_module_graph"}
                     or len(set(req.additional_context_observation_refs)) != len(req.additional_context_observation_refs)
                     or req.source_observation_ref in req.additional_context_observation_refs
                 ):
@@ -1063,7 +1064,7 @@ async def review_h1_signup_resources_endpoint(
                 for reference in req.additional_context_observation_refs:
                     context = _OBSERVATIONS.get(reference)
                     if (
-                        context is None or context.source_kind != "native_dom"
+                        context is None or context.source_kind not in {"native_dom", "native_authenticated_dom"}
                         or context.handle != snapshot.handle or context.origin != snapshot.target_origin
                         or context.researcher_identity != username or context.review_digest != snapshot.review_digest
                         or context.source_url is None
@@ -1091,6 +1092,8 @@ async def review_h1_signup_resources_endpoint(
         except (H1ActiveAdmissionError, ValueError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
     digest = native_resource_manifest_digest(manifest)
+    from core.server.routers.h1_module_collections import collection_workflow
+
     return {
         "native_resource_manifest": manifest,
         "native_resource_manifest_digest": digest,
@@ -1100,7 +1103,11 @@ async def review_h1_signup_resources_endpoint(
         "additional_context_observation_refs": req.additional_context_observation_refs,
         "account_creation_authority": False,
         "module_observation_workflow": _module_observation_workflow(req.source_observation_ref, digest)
-        if observation.source_kind in {"native_dom", "native_module_graph"}
+        if observation.source_kind in {"native_dom", "native_authenticated_dom", "native_module_graph"}
+        and observation.module_import_map_present is False
+        and any(item["resource_type"] == "script" for item in manifest["resources"]) else None,
+        "module_collection_workflow": collection_workflow(req.source_observation_ref, digest)
+        if observation.source_kind in {"native_dom", "native_authenticated_dom", "native_module_graph"}
         and observation.module_import_map_present is False
         and any(item["resource_type"] == "script" for item in manifest["resources"]) else None,
     }

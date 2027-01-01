@@ -151,8 +151,19 @@ public struct SentinelAPIClient: Sendable {
         bountyHandle: String?, bountyJSON: [String: Any]?,
         h1ScopeReviewEnvelopeId: String?, authorizationEnvelopeId: String?,
         signupExecutionEnvelopeId: String?, identityHeaders: [String: String]?,
-        behavioralOneClick: BehavioralOneClickProfile?
+        behavioralOneClick: BehavioralOneClickProfile?,
+        accountFlow: Bool = false
     ) throws -> [String: Any] {
+        if accountFlow && (mode != "bug_bounty" || behavioralOneClick != nil
+            || personas?.isEmpty == false || bountyJSON?.isEmpty == false
+            || h1ScopeReviewEnvelopeId?.isEmpty == false
+            || authorizationEnvelopeId?.isEmpty == false
+            || signupExecutionEnvelopeId?.isEmpty == false) {
+            throw APIError.serverError(
+                code: "ACCOUNT_FLOW_INVALID",
+                message: "Foundry account flow requires Bug Bounty mode and the saved target profile. Clear manual personas, scope JSON, behavioral profiles, and envelope selections."
+            )
+        }
         let bounded = behavioralOneClick?.mode.isBoundedAccountless == true
         if bounded && mode != "bug_bounty" {
             throw APIError.serverError(
@@ -163,6 +174,7 @@ public struct SentinelAPIClient: Sendable {
         var body: [String: Any] = [
             "target": target, "force": !bounded, "mode": mode,
         ]
+        if accountFlow { body["account_flow"] = true }
         if !bounded && !modules.isEmpty {
             body["modules"] = modules
         }
@@ -270,7 +282,8 @@ public struct SentinelAPIClient: Sendable {
         authorizationEnvelopeId: String? = nil,
         signupExecutionEnvelopeId: String? = nil,
         identityHeaders: [String: String]? = nil,
-        behavioralOneClick: BehavioralOneClickProfile? = nil
+        behavioralOneClick: BehavioralOneClickProfile? = nil,
+        accountFlow: Bool = false
     )
         async throws
     {
@@ -286,7 +299,8 @@ public struct SentinelAPIClient: Sendable {
             authorizationEnvelopeId: authorizationEnvelopeId,
             signupExecutionEnvelopeId: signupExecutionEnvelopeId,
             identityHeaders: identityHeaders,
-            behavioralOneClick: behavioralOneClick
+            behavioralOneClick: behavioralOneClick,
+            accountFlow: accountFlow
         )
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 

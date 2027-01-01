@@ -33,8 +33,10 @@ _PAGE_QUERY_CHARACTERS = re.compile(r"[A-Za-z0-9:/?@!$&'()*+,=._~%-]+\Z")
 _REVIEW_MARKER = re.compile(r"h1_active_review_sha256:[0-9a-f]{64}\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _HANDLE = re.compile(r"[a-z0-9][a-z0-9_-]{0,127}\Z")
-MAX_NATIVE_RESOURCES = 512
-_MAX_MANIFEST_BYTES = 160 * 1024
+# A selected installation is distinct from the larger discovery catalog and
+# each paced collection batch. These bounds also apply in the native decoder.
+MAX_NATIVE_RESOURCES = 2048
+_MAX_MANIFEST_BYTES = 1024 * 1024
 
 
 def _public_dependency_url(url: str) -> bool:

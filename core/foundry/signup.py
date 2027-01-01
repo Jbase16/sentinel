@@ -805,6 +805,15 @@ class SignupOrchestrator:
                         job.job_id,
                         e,
                     )
+        except asyncio.CancelledError:
+            # A dispatched submit may already have created an account. Preserve
+            # that uncertainty and its exact pending window for identity proof;
+            # the existing finally releases only unsubmitted reservations.
+            job.state = (
+                SignupJobState.UNVERIFIED if h1_submitted else SignupJobState.ABORTED
+            )
+            job.error = "signup_cancelled"
+            raise
         except Exception as e:
             job.state = (
                 SignupJobState.UNVERIFIED if h1_submitted else SignupJobState.FAILED
@@ -905,6 +914,40 @@ class SignupOrchestrator:
 
     def get_job(self, job_id: str) -> Optional[SignupJob]:
         return self._jobs.get(job_id)
+
+    async def cancel_job(self, job_id: str) -> Optional[SignupJob]:
+        """Stop one replay and wait for its exact task's retention/cleanup.
+
+        A second caller must not cancel the first cancellation's finalization.
+        If this waiter is itself cancelled, finish waiting before propagating
+        that cancellation so callers never mistake a live replay for a stop.
+        """
+        job = self._jobs.get(job_id)
+        task = self._tasks.get(job_id)
+        if job is None or task is None:
+            return job
+        if (not task.done() and not task.cancelling()
+                and job.state in {SignupJobState.PENDING, SignupJobState.RUNNING}):
+            task.cancel()
+        waiter_cancelled = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if not task.done():
+                    waiter_cancelled = True
+        if not task.cancelled():
+            task.result()
+        # A task cancelled before its first coroutine step has no finally yet.
+        if task.cancelled() and job.state is SignupJobState.PENDING:
+            job.state = SignupJobState.ABORTED
+            job.error = "signup_cancelled"
+            job.finished_at = time.time()
+        if self._tasks.get(job_id) is task:
+            self._tasks.pop(job_id)
+        if waiter_cancelled:
+            raise asyncio.CancelledError
+        return job
 
     async def wait_for_job(
         self, job_id: str, *, timeout_seconds: float = 60.0

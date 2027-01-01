@@ -93,6 +93,9 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     private var mainFrameResponseStatus = 0
     private var mainFrameCorrelationId = ""
     private var recordingEnabled = false
+    private var nativeAsyncScriptCount = 0
+    private var nativeAsyncScriptEpoch: UInt64 = 0
+    private var nativeResourceHandoffInProgress = false
     private var authorizedNavigationOrigins: [String] = []
     private var challengeResourceProfile: String?
     private var challengePageURL: String?
@@ -110,6 +113,7 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     private var captureWebSocketsAllowed: Bool?
     private var scanLockdownRequired = false
     private var installedContentRuleIdentifiers: [String] = []
+    private var installedContentRules: [String: WKContentRuleList] = [:]
     private var retainedPersonaId = ""
     private var ownershipWitnessKey = Data()
     private var pendingOwnedCreateURL: URL?
@@ -155,6 +159,7 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
             removeStoredContentRule(identifier)
         }
         installedContentRuleIdentifiers.removeAll()
+        installedContentRules.removeAll()
     }
 
     /// Installs the one-shot close observer used by the native driver bridge.
@@ -336,6 +341,11 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
         if scanLockdownRequired {
             preferences.isLockdownModeEnabled = true
         }
+        guard !nativeResourceHandoffInProgress else {
+            decisionHandler(.cancel, preferences)
+            refusePendingNavigation("Resource handoff is in progress")
+            return
+        }
         if krispRecaptchaProbeStarted,
            navigationAction.targetFrame?.isMainFrame == false,
            krispRecaptchaSubframes.count < 16,
@@ -428,6 +438,7 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
         nativeResourceManifest requestedManifest: [String: Any]? = nil,
         nativeResourceManifestDigest requestedManifestDigest: String? = nil
     ) async throws {
+        try requireNoResourceHandoff()
         guard (requestedProfile == nil && requestedManifest == nil) || lockdownMode,
               (requestedManifest == nil) == (requestedManifestDigest == nil) else {
             throw NSError(domain: "SND", code: 400, userInfo: [
@@ -515,7 +526,7 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
         ))
     }
 
-    private func installContentRules(_ rules: String) async throws {
+    private func compileContentRules(_ rules: String) async throws -> (String, WKContentRuleList) {
         let identifier = "sentinel-egress-\(UUID().uuidString)"
         let list = try await withCheckedThrowingContinuation {
             (continuation: CheckedContinuation<WKContentRuleList, Error>) in
@@ -543,8 +554,14 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
                 userInfo: [NSLocalizedDescriptionKey: "Browser window was closed"]
             )
         }
+        return (identifier, list)
+    }
+
+    private func installContentRules(_ rules: String) async throws {
+        let (identifier, list) = try await compileContentRules(rules)
         webView.configuration.userContentController.add(list)
         installedContentRuleIdentifiers.append(identifier)
+        installedContentRules[identifier] = list
     }
 
     private func removeStoredContentRule(_ identifier: String) {
@@ -640,7 +657,7 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     // MARK: - UI Delegate
     
     public func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if navigationAction.targetFrame == nil {
+        if navigationAction.targetFrame == nil, !nativeResourceHandoffInProgress {
             webView.load(navigationAction.request)
         }
         return nil
@@ -648,7 +665,23 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     
     // MARK: - API
     
+    private func requireNoResourceHandoff() throws {
+        guard !nativeResourceHandoffInProgress else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "Authenticated resource handoff is in progress"
+            ])
+        }
+    }
+
+    private func beginNativeOperation() throws {
+        try requireNoResourceHandoff()
+        nativeAsyncScriptCount += 1
+        nativeAsyncScriptEpoch &+= 1
+    }
+
     public func callAsyncJavaScript(_ script: String, arguments: [String: Any], in world: WKContentWorld) async throws -> Any? {
+        try beginNativeOperation()
+        defer { nativeAsyncScriptCount -= 1 }
         return try await withCheckedThrowingContinuation { continuation in
             webView.callAsyncJavaScript(
                 script,
@@ -670,6 +703,7 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
         url: String, labCorrelationId: String? = nil,
         h1ResearchUsername: String? = nil
     ) async throws {
+        try requireNoResourceHandoff()
         guard let nsurl = URL(string: url) else {
             throw NSError(domain: "SND", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid URL"])
         }
@@ -824,6 +858,8 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     }
 
     public func scrollIntoView(selector: [String: String]) async throws {
+        try beginNativeOperation()
+        defer { nativeAsyncScriptCount -= 1 }
         guard SentinelBackgroundAutomation.enabled else {
             throw NSError(domain: "SND", code: 409, userInfo: [
                 NSLocalizedDescriptionKey: "Background scroll requires background automation"
@@ -840,6 +876,8 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     // MARK: - Hardware Event Synthesis
     
     public func click(selector: [String: String]) async throws {
+        try beginNativeOperation()
+        defer { nativeAsyncScriptCount -= 1 }
         if SentinelBackgroundAutomation.enabled {
             _ = try await getBoundingRect(selector: selector)
             let script = try GhostJavaScript.backgroundClick(selector)
@@ -915,6 +953,8 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     }
     
     public func fill(selector: [String: String], value: String) async throws {
+        try beginNativeOperation()
+        defer { nativeAsyncScriptCount -= 1 }
         if SentinelBackgroundAutomation.enabled {
             _ = try await getBoundingRect(selector: selector)
             let script = try GhostJavaScript.backgroundFill(selector, value: value)
@@ -1029,6 +1069,8 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     // MARK: - Recording Hook
     
     public func startRecording() async throws {
+        try beginNativeOperation()
+        defer { nativeAsyncScriptCount -= 1 }
         recordingEnabled = true
         let js = """
         function getCssPath(el) {
@@ -1158,6 +1200,8 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
         expectedNativeResourceManifestDigest: String? = nil,
         expectedSessionId: String? = nil
     ) async throws {
+        try beginNativeOperation()
+        defer { nativeAsyncScriptCount -= 1 }
         guard expectedNativeResourceManifestDigest == nativeResourceManifest?.digest,
               expectedSessionId == nil || expectedSessionId == eventSessionId,
               nativeResourceManifest == nil || (
@@ -1481,6 +1525,8 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
     }
 
     public func stopNetworkCapture() async throws {
+        try beginNativeOperation()
+        defer { nativeAsyncScriptCount -= 1 }
         networkCaptureEnabled = false
         networkCaptureOrigin = nil
         _ = try await webView.evaluateJavaScript("window._sndNetworkCaptureEnabled = false;")
@@ -1593,6 +1639,98 @@ public class GhostBrowserWindow: NSWindow, WKNavigationDelegate, WKScriptMessage
         return try GhostNativeResourceObservation.snapshot(
             raw, expectedPageURL: expectedPageURL, origins: authorizedNavigationOrigins
         )
+    }
+
+    public func h1AuthenticatedPageResourceSnapshot(
+        expectedPageURL: String, expectedSessionId: String,
+        expectedManifestDigest: String?
+    ) async throws -> [String: Any] {
+        func checkIdleBinding() throws {
+            guard !nativeResourceHandoffInProgress, !didNotifyClose, !expectedSessionId.isEmpty,
+                  eventSessionId == expectedSessionId,
+                  nativeResourceManifest?.digest == expectedManifestDigest,
+                  !networkCaptureEnabled, !recordingEnabled,
+                  pendingNavigation == nil, !webView.isLoading,
+                  nativeAsyncScriptCount == 0,
+                  webView.url?.absoluteString == expectedPageURL else {
+                throw NSError(domain: "SND", code: 409, userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "Authenticated resource observation requires an idle bound window"
+                ])
+            }
+        }
+        try checkIdleBinding()
+        let scriptEpoch = nativeAsyncScriptEpoch
+        let snapshot = try await h1PageResourceSnapshot(expectedPageURL: expectedPageURL)
+        try checkIdleBinding()
+        guard nativeAsyncScriptEpoch == scriptEpoch else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey:
+                    "Authenticated resource observation overlapped a native request"
+            ])
+        }
+        return snapshot
+    }
+
+    /// Explicit replacement only after the backend has reviewed and signed the old-to-new binding.
+    /// Compilation leaves the old rules installed. The final swap has no suspension point.
+    public func h1AuthenticatedResourceHandoff(
+        expectedPageURL: String, expectedSessionId: String,
+        expectedManifestDigest: String?, manifestValue: [String: Any], manifestDigest: String,
+        validateRetainedBinding: () throws -> Void
+    ) async throws {
+        try requireNoResourceHandoff()
+        func checkIdleBinding() throws {
+            guard !didNotifyClose, scanLockdownRequired, authorizedNavigationOrigins.count == 1,
+                  challengeResourceProfile == nil, challengePageURL == nil,
+                  !expectedSessionId.isEmpty, eventSessionId == expectedSessionId,
+                  nativeResourceManifest?.digest == expectedManifestDigest,
+                  !networkCaptureEnabled, !recordingEnabled, pendingNavigation == nil,
+                  !webView.isLoading, nativeAsyncScriptCount == 0,
+                  webView.url?.absoluteString == expectedPageURL,
+                  GhostNativeResourceManifest.canonicalPageURLOrigin(expectedPageURL)
+                    == authorizedNavigationOrigins.first else {
+                throw NSError(domain: "SND", code: 409, userInfo: [
+                    NSLocalizedDescriptionKey: "Authenticated resource handoff requires an idle bound window"
+                ])
+            }
+        }
+        try checkIdleBinding()
+        try validateRetainedBinding()
+        let manifest = try GhostNativeResourceManifest(
+            manifestValue, digest: manifestDigest, origins: authorizedNavigationOrigins
+        )
+        guard manifest.pageURLs.contains(expectedPageURL), manifest.digest != expectedManifestDigest else {
+            throw NSError(domain: "SND", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "Resource handoff must select the exact current page and a new manifest"
+            ])
+        }
+        let rules = try GhostContentRulePolicy.encodedRules(
+            for: authorizedNavigationOrigins, allowWebSockets: captureWebSocketsAllowed ?? true,
+            nativeResourceManifest: manifest
+        )
+        nativeResourceHandoffInProgress = true
+        defer { nativeResourceHandoffInProgress = false }
+        let (identifier, list) = try await compileContentRules(rules)
+        do {
+            try checkIdleBinding()
+            try validateRetainedBinding()
+        } catch {
+            removeStoredContentRule(identifier)
+            throw error
+        }
+        let controller = webView.configuration.userContentController
+        let previousIdentifiers = installedContentRuleIdentifiers
+        // Add before removing the old rules so the browser is never left without an egress fence.
+        // WebKit's add/remove methods do not throw, and this main-actor block cannot interleave.
+        controller.add(list)
+        for old in previousIdentifiers {
+            if let oldList = installedContentRules[old] { controller.remove(oldList) }
+        }
+        installedContentRuleIdentifiers = [identifier]
+        installedContentRules = [identifier: list]
+        nativeResourceManifest = manifest
+        for old in previousIdentifiers { removeStoredContentRule(old) }
     }
 
     public func h1PageRenderDiagnostics(expectedPageURL: String) async throws -> [String: Any] {

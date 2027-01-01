@@ -599,6 +599,9 @@ class ScanRequest(BaseModel):
     modules: Optional[List[str]] = None
     force: bool = False
     mode: str = "standard"
+    # Use the target's saved Foundry configuration and existing signed account
+    # authority. The flag does not grant authority or authorize an unseen flow.
+    account_flow: bool = False
     # Required authority binding for Wraith's high-impact capability/exfiltration
     # helpers. ``owned_lab`` mode alone grants those helpers no execution right.
     owned_lab_manifest: Optional[OwnedLabManifest] = None
@@ -788,6 +791,17 @@ class ScanRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_behavioral_one_click_mode(self) -> "ScanRequest":
+        if self.account_flow and (
+            self.mode != "bug_bounty" or self.bounty_json is not None
+            or self.personas or self.behavioral_one_click is not None
+            or self.authorization_envelope_id is not None
+            or self.signup_execution_envelope_id is not None
+            or self.h1_scope_review_envelope_id is not None
+        ):
+            raise ValueError(
+                "Foundry account flow requires bug_bounty mode and cannot share "
+                "explicit personas, normalized scope JSON, or another account profile"
+            )
         if self.bounty_handle and self.bounty_json:
             raise ValueError("Choose a HackerOne handle or normalized scope JSON, not both")
         if self.bounty_json is not None:
@@ -2121,6 +2135,18 @@ async def begin_scan_logic(req: ScanRequest) -> str:
         
         # 2. Parse HackerOne integrations. When H1 is present, manual allows
         # cannot widen its structured scope; manual denies can still narrow it.
+        account_flow_plan = None
+        if req.account_flow and not req.bounty_handle:
+            from core.server.h1_account_flow import resolve_account_program
+
+            try:
+                req.bounty_handle = await resolve_account_program(req.target)
+            except (ValueError, RuntimeError, OSError) as exc:
+                raise SentinelError(
+                    ErrorCode.SCAN_TARGET_INVALID,
+                    "Could not resolve a unique current HackerOne program for the URL",
+                    details={"integration": "hackerone", "reason": str(exc)},
+                ) from exc
         h1_registry = None
         h1_snapshot = None
         h1_program_snapshot = None
@@ -2453,6 +2479,27 @@ async def begin_scan_logic(req: ScanRequest) -> str:
                     "program_digest": h1_program_snapshot.digest,
                 },
             )
+
+        if req.account_flow:
+            from core.server.h1_account_flow import prepare_account_flow
+
+            if h1_active_snapshot is None or not registry.permits_unrestricted_origin(req.target):
+                raise SentinelError(
+                    ErrorCode.SCAN_TARGET_INVALID,
+                    "Foundry accounts require current HackerOne native origin admission",
+                )
+            try:
+                account_flow_plan = await prepare_account_flow(
+                    target_url=req.target, current=h1_active_snapshot,
+                    scope_filter=lambda url: registry.resolve(url).verdict == ScopeDecision.ALLOW,
+                )
+            except (ValueError, OSError) as exc:
+                raise SentinelError(
+                    ErrorCode.SCAN_TARGET_INVALID,
+                    "Foundry account preparation could not be admitted",
+                    details={"integration": "hackerone", "reason": str(exc)},
+                ) from exc
+            req.authorization_envelope_id = account_flow_plan.election_envelope_id
 
         native_behavioral = (
             req.authorization_envelope_id is not None
@@ -2846,6 +2893,29 @@ async def begin_scan_logic(req: ScanRequest) -> str:
             start_time = time.time()
             tool_outcomes = {"attempted": 0, "succeeded": 0, "failed": 0}
             try:
+                if account_flow_plan is not None:
+                    from core.server.h1_account_flow import execute_account_flow
+
+                    state.scan_state["account_flow"] = {
+                        "status": "preparing", "program_handle": req.bounty_handle,
+                    }
+                    await _recheck_h1_active_phase("accounts")
+                    try:
+                        state.scan_state["account_flow"] = await execute_account_flow(account_flow_plan)
+                    except asyncio.CancelledError:
+                        state.scan_state["account_flow"] = {
+                            "status": "cancelled", "program_handle": req.bounty_handle,
+                        }
+                        raise
+                    except Exception as exc:
+                        reason = getattr(exc, "detail", str(exc))
+                        if not isinstance(reason, str) or not re.fullmatch(r"[a-z0-9_]{1,160}", reason):
+                            reason = "account_preparation_failed"
+                        state.scan_state["account_flow"] = {
+                            "status": "incomplete", "program_handle": req.bounty_handle,
+                            "reason": reason,
+                        }
+                        raise
                 if req.behavioral_one_click is not None:
                     await _recheck_h1_active_phase("behavioral")
                 await _run_behavioral_one_click_phase(req, session=session)

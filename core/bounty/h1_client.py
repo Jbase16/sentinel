@@ -12,6 +12,7 @@ import ipaddress
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, quote, urlsplit
@@ -42,6 +43,9 @@ _H1_PROGRAM_MAX_RESPONSE_BYTES = 512 * 1024
 _H1_POLICY_MAX_CHARS = 128 * 1024
 _H1_EXCLUSIONS_MAX_RESPONSE_BYTES = 256 * 1024
 _H1_EXCLUSIONS_MAX_ITEMS = 1000
+_H1_CATALOG_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+_H1_CATALOG_MAX_PAGES = 100
+_H1_CATALOG_PAGE_SIZE = 100
 _H1_NON_WEB_ASSET_TYPES = frozenset({
     "IOSAPPSTORE", "IOSTESTFLIGHT", "IOSIPA",
     "ANDROIDPLAYSTORE", "ANDROIDAPK", "WINDOWSMICROSOFTSTORE",
@@ -135,6 +139,14 @@ class H1ProgramSnapshot:
 
 
 @dataclass(frozen=True)
+class H1ProgramCatalogEntry:
+    """Discovery metadata from the authenticated researcher's program list."""
+
+    handle: str
+    submission_state: str
+
+
+@dataclass(frozen=True)
 class H1ScopeExclusion:
     exclusion_id: str
     category: Optional[str]
@@ -168,6 +180,7 @@ class HackerOneClient:
         )
         self.api_username = api_username or os.environ.get("HACKERONE_API_USERNAME") or ""
         self._resolved_api_credentials: Optional[Tuple[str, str]] = None
+        self._scope_request_not_before = 0.0
 
     def _api_credentials(self) -> Tuple[str, str]:
         """Pin the effective credential for this client's complete API snapshot."""
@@ -196,6 +209,121 @@ class HackerOneClient:
 
         username, _token = self._api_credentials()
         return username
+
+    def fetch_program_catalog_via_api(self) -> Tuple[H1ProgramCatalogEntry, ...]:
+        """Read the complete accessible program list, without target traffic.
+
+        https://api.hackerone.com/hacker-resources/#get-programs documents
+        numbered pages of at most 100 programs. Embedded scope relationships
+        are deliberately not used: they do not establish complete asset scope.
+        """
+
+        auth = self._api_credentials()
+        url = f"{H1_API_BASE}/hackers/programs"
+        entries: list[H1ProgramCatalogEntry] = []
+        seen_ids: set[str] = set()
+        seen_handles: set[str] = set()
+        expected_last: Optional[int] = None
+        unlinked = False
+
+        def page_number(link: object) -> int:
+            if not isinstance(link, str) or not link:
+                raise ValueError("HackerOne catalog pagination link is invalid")
+            parsed = urlsplit(link)
+            if (
+                parsed.fragment
+                or parsed.scheme and not parsed.netloc
+                or parsed.netloc and not same_origin_authorizer(H1_API_BASE)(link)
+                or parsed.path and parsed.path != urlsplit(url).path
+            ):
+                raise ValueError("HackerOne catalog pagination link is invalid")
+            query = parse_qs(parsed.query, keep_blank_values=True)
+            numbers = query.get("page[number]", [])
+            if (
+                set(query) - {"page[number]", "page[size]"}
+                or len(numbers) != 1
+                or query.get("page[size]", [str(_H1_CATALOG_PAGE_SIZE)])
+                != [str(_H1_CATALOG_PAGE_SIZE)]
+            ):
+                raise ValueError("HackerOne catalog pagination is incomplete")
+            try:
+                number = int(numbers[0])
+            except ValueError as exc:
+                raise ValueError("HackerOne catalog page is invalid") from exc
+            if not 1 <= number <= _H1_CATALOG_MAX_PAGES:
+                raise ValueError("HackerOne catalog exceeds the bounded page limit")
+            return number
+
+        try:
+            with create_sync_client(timeout=httpx.Timeout(_H1_TIMEOUT)) as client:
+                broker = SyncEgressBroker(client, same_origin_authorizer(H1_API_BASE))
+                for page in range(1, _H1_CATALOG_MAX_PAGES + 1):
+                    response = broker.get(
+                        url, auth=auth, headers={"Accept": "application/json"},
+                        params={"page[number]": page, "page[size]": _H1_CATALOG_PAGE_SIZE},
+                    )
+                    response.raise_for_status()
+                    if len(response.content) > _H1_CATALOG_MAX_RESPONSE_BYTES:
+                        raise ValueError("HackerOne catalog response exceeds the size limit")
+                    body = response.json()
+                    if (
+                        not isinstance(body, dict)
+                        or not isinstance(body.get("data"), list)
+                        or not isinstance(body.get("links"), dict)
+                        or len(body["data"]) > _H1_CATALOG_PAGE_SIZE
+                    ):
+                        raise ValueError("HackerOne catalog response is incomplete")
+                    data, links = body["data"], body["links"]
+                    if not links:
+                        if expected_last is not None:
+                            raise ValueError("HackerOne catalog pagination changed mid-fetch")
+                        unlinked = True
+                        if not data:
+                            return tuple(entries)
+                    else:
+                        if unlinked or not links.get("last"):
+                            raise ValueError("HackerOne catalog pagination is incomplete")
+                        last = page_number(links["last"])
+                        if expected_last is None:
+                            expected_last = last
+                        if last != expected_last or page > last:
+                            raise ValueError("HackerOne catalog pagination changed mid-fetch")
+                        if page < last:
+                            if not data or page_number(links.get("next")) != page + 1:
+                                raise ValueError("HackerOne catalog pagination skipped a page")
+                        elif links.get("next") is not None:
+                            raise ValueError("HackerOne catalog pagination extends past its last page")
+                    for item in data:
+                        attrs = item.get("attributes") if isinstance(item, dict) else None
+                        identifier = item.get("id") if isinstance(item, dict) else None
+                        if (
+                            not isinstance(item, dict) or item.get("type") != "program"
+                            or type(identifier) not in {str, int} or not str(identifier)
+                            or str(identifier) in seen_ids or not isinstance(attrs, dict)
+                        ):
+                            raise ValueError("HackerOne catalog program is incomplete")
+                        handle, state = attrs.get("handle"), attrs.get("submission_state")
+                        if (
+                            not isinstance(handle, str)
+                            or re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", handle) is None
+                            or handle in seen_handles
+                            or not isinstance(state, str) or not state.strip()
+                        ):
+                            raise ValueError("HackerOne catalog program fields are incomplete")
+                        seen_ids.add(str(identifier))
+                        seen_handles.add(handle)
+                        entries.append(H1ProgramCatalogEntry(handle, state))
+                    if expected_last == page:
+                        return tuple(entries)
+                raise ValueError("HackerOne catalog exceeds the bounded page limit")
+        except httpx.HTTPStatusError as exc:
+            raise ValueError(
+                f"HackerOne catalog API returned HTTP {exc.response.status_code}"
+            ) from exc
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError("HackerOne catalog API request failed") from exc
 
     def fetch_program_via_api(self, handle: str) -> H1ProgramSnapshot:
         """Fetch one program's current policy and submission state.
@@ -341,7 +469,9 @@ class HackerOneClient:
         }, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
         return H1ScopeExclusionsSnapshot(handle, ordered, digest)
 
-    def fetch_via_api(self, handle: str) -> H1ScopeDTO:
+    def fetch_via_api(
+        self, handle: str, *, minimum_request_interval: float = 0.0,
+    ) -> H1ScopeDTO:
         """Fetch the complete paginated structured scope from HackerOne.
 
         Uses the HackerOne API v1 with HTTP Basic Auth.
@@ -350,6 +480,11 @@ class HackerOneClient:
         See: https://api.hackerone.com/hacker-resources/#get-structured-scopes
         """
         auth = self._api_credentials()
+        if (
+            type(minimum_request_interval) not in {int, float}
+            or not 0 <= minimum_request_interval <= 60
+        ):
+            raise ValueError("HackerOne scope request interval is invalid")
         if not isinstance(handle, str) or not handle.strip():
             raise ValueError("HackerOne program handle is required")
 
@@ -395,6 +530,13 @@ class HackerOneClient:
                     same_origin_authorizer(H1_API_BASE),
                 )
                 for page in range(1, _H1_SCOPE_MAX_PAGES + 1):
+                    if minimum_request_interval:
+                        remaining = self._scope_request_not_before - time.monotonic()
+                        if remaining > 0:
+                            time.sleep(remaining)
+                        self._scope_request_not_before = (
+                            time.monotonic() + minimum_request_interval
+                        )
                     resp = broker.get(
                         url,
                         auth=auth,

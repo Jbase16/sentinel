@@ -58,6 +58,10 @@ from core.data.h1_owned_cleanup_obligations import (
     H1OwnedCleanupObligationDenied,
     H1_OWNED_CLEANUP_OBLIGATIONS,
 )
+from core.foundry.h1_airtable_research_identity import (
+    AIRTABLE_RESEARCH_IDENTITY_FORMAT,
+    airtable_research_identity_context,
+)
 from core.foundry.authorization import AuthorizationDenied, get_envelope
 from core.foundry.vault import PersonaVault
 from core.server.h1_account_sources import (
@@ -1221,7 +1225,12 @@ async def finish_h1_derived_exemplar(
                 ),
             )
             profile = proposal.private_profile()
-            profile["identity_response_format"] = "json_email"
+            profile["identity_response_format"] = (
+                AIRTABLE_RESEARCH_IDENTITY_FORMAT if airtable_research_identity_context(
+                    origin=session.target_origin, identity_url=session.identity_url,
+                    handle=session.h1_program_handle,
+                ) else "json_email"
+            )
             profile["identity_email_pointer"] = session.identity_email_pointer
             profile["h1_min_request_interval_seconds"] = 1.0
             profile_ref = DerivedArtifactProfileInput.model_validate(profile).reference()

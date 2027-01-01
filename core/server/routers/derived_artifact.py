@@ -17,9 +17,10 @@ import socket
 import threading
 import time
 import uuid
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -109,6 +110,10 @@ from core.data.h1_owned_cleanup_obligations import (
     H1_OWNED_CLEANUP_OBLIGATIONS,
 )
 from core.epistemic.ledger import EvidenceLedger
+from core.foundry.h1_airtable_research_identity import (
+    AIRTABLE_RESEARCH_EMAIL_POINTER, AIRTABLE_RESEARCH_IDENTITY_FORMAT,
+    airtable_research_identity_context, read_airtable_research_identity,
+)
 from core.foundry.authorization import AuthorizationDenied, get_envelope
 from core.foundry.vault import PersonaVault
 from core.server.h1_account_sources import (
@@ -326,7 +331,7 @@ class DerivedArtifactProfileInput(BaseModel):
     effect_pointer: str = Field(min_length=1, max_length=256)
     revoke_pointer: str = Field(min_length=1, max_length=256)
     cleanup_pointer: str = Field(min_length=1, max_length=256)
-    identity_response_format: Literal["val_settings_html", "json_email"] = (
+    identity_response_format: Literal["val_settings_html", "json_email", "airtable_hydration_cookie"] = (
         "val_settings_html"
     )
     identity_email_pointer: str | None = Field(default=None, max_length=256)
@@ -541,7 +546,19 @@ def _bound_sender(
     h1_pacer: H1RequestPacer | None = None,
     h1_researcher_username: str | None = None,
     h1_provisioned_identity: bool = False,
+    h1_airtable_identity: bool = False,
+    identity_scope_filter: Callable[[str], bool] | None = None,
 ):
+    if type(h1_airtable_identity) is not bool or (h1_airtable_identity and (
+            not h1_provisioned_identity or h1_researcher_username is None
+            or identity_url != "https://staging.airtable.com/"
+            or not callable(identity_scope_filter))):
+        raise DerivedArtifactExperimentDenied("native_airtable_identity_mode_invalid")
+
+    def authorize_identity():
+        if identity_scope_filter is None or not identity_scope_filter(identity_url):
+            raise DerivedArtifactExperimentDenied("native_identity_authority_changed")
+
     async def send(
         method: str, url: str, body: Any = None, *, headers: Mapping[str, str],
         omit_credentials: bool = False,
@@ -578,6 +595,12 @@ def _bound_sender(
             raise DerivedArtifactExperimentDenied("profile_body_invalid")
         if h1_pacer is not None:
             await h1_pacer.before_request()
+        if h1_airtable_identity and provisioned_identity_verification:
+            return await read_airtable_research_identity(
+                transport=transport, persona_id=persona_id, session_id=session_id,
+                identity_url=url, researcher_username=h1_researcher_username,
+                omit_credentials=omit_credentials, authorize_request=authorize_identity,
+            )
         identity_mode = (
             {
                 "provisioned_identity_verification": True,
@@ -810,8 +833,14 @@ async def run_derived_artifact_experiment_endpoint(
         )
         or (
             not local_origin
-            and req.profile.identity_response_format != "json_email"
+            and req.profile.identity_response_format not in {"json_email", AIRTABLE_RESEARCH_IDENTITY_FORMAT}
         )
+        or (req.profile.identity_response_format == AIRTABLE_RESEARCH_IDENTITY_FORMAT and (
+            not airtable_research_identity_context(origin=req.target_origin,
+                identity_url=req.identity_url, handle=req.h1_program_handle)
+            or req.profile.identity_email_pointer != AIRTABLE_RESEARCH_EMAIL_POINTER
+            or req.reviewed_profile_envelope_id is None
+        ))
         or (
             req.promote_confirmed_effect
             and (
@@ -822,6 +851,7 @@ async def run_derived_artifact_experiment_endpoint(
     ):
         raise HTTPException(status_code=409, detail="derived_experiment_request_invalid")
     profile = req.profile
+    airtable_identity = profile.identity_response_format == AIRTABLE_RESEARCH_IDENTITY_FORMAT
     phase_inputs = (profile.revoke, profile.direct_control, profile.cleanup)
     if any(not _exact_url(item.url, req.target_origin) for item in phase_inputs):
         raise HTTPException(status_code=409, detail="derived_experiment_profile_scope_invalid")
@@ -1042,8 +1072,8 @@ async def run_derived_artifact_experiment_endpoint(
             )
 
         budget = ProofBudget(
-            max_total_requests=13,
-            max_requests_per_endpoint=5,
+            max_total_requests=17 if airtable_identity else 13,
+            max_requests_per_endpoint=8 if airtable_identity else 5,
             max_cross_object_reads=0,
             max_privilege_mutations=2,
             max_creates=0,
@@ -1071,12 +1101,16 @@ async def run_derived_artifact_experiment_endpoint(
             identity_url=req.identity_url,
             h1_pacer=h1_pacer,
             h1_researcher_username=h1_researcher_username,
+            h1_provisioned_identity=airtable_identity,
+            h1_airtable_identity=airtable_identity, identity_scope_filter=in_scope,
         )
         member_sender = _bound_sender(
             transport, member.persona_id, member_binding.session_id,
             identity_url=req.identity_url,
             h1_pacer=h1_pacer,
             h1_researcher_username=h1_researcher_username,
+            h1_provisioned_identity=airtable_identity,
+            h1_airtable_identity=airtable_identity, identity_scope_filter=in_scope,
         )
         if phase_recorder is not None:
             owner_sender = phase_recorder.wrap(
@@ -1134,9 +1168,15 @@ async def run_derived_artifact_experiment_endpoint(
             plan.direct_control, plan.owner_control, plan.cleanup, plan.cleanup_verify,
             plan.owner_cleanup_verify,
         )
-        decisions = [policy.evaluate_action(identity_action)] * 2
+        # The larger endpoint ceiling is only for the eight identity reads.
+        # Preserve the existing five-request ceiling for effect-phase endpoints.
+        if airtable_identity and any(count > 5 for count in Counter(
+                endpoint_key(item.url) for item in phases).values()):
+            raise DerivedArtifactExperimentDenied("experiment_budget_unavailable")
+        identity_reads_per_check = 4 if airtable_identity else 2
+        decisions = [policy.evaluate_action(identity_action)] * identity_reads_per_check
         decisions.extend(policy.evaluate_action(item.action()) for item in phases)
-        decisions.extend(policy.evaluate_action(identity_action) for _ in range(2))
+        decisions.extend(policy.evaluate_action(identity_action) for _ in range(identity_reads_per_check))
         if not all(decision.allowed for decision in decisions):
             raise DerivedArtifactExperimentDenied("experiment_preflight_policy_denied")
         reservation, _reason = budget.try_reserve([
@@ -1144,9 +1184,9 @@ async def run_derived_artifact_experiment_endpoint(
             for decision, url in zip(
                 decisions,
                 (
-                    req.identity_url, req.identity_url,
+                    *(req.identity_url for _ in range(identity_reads_per_check)),
                     *(item.url for item in phases),
-                    req.identity_url, req.identity_url,
+                    *(req.identity_url for _ in range(identity_reads_per_check)),
                 ),
             )
         ])
@@ -1173,7 +1213,8 @@ async def run_derived_artifact_experiment_endpoint(
                     "behavioral-" + derived_artifact_receipt_fingerprint(plan)
                 ),
             )
-        # Both identity pairs and owner before/after reads share the thirteen-request budget.
+        # Airtable includes its two explicit anonymous controls per identity pair;
+        # legacy profiles retain the existing thirteen-request budget.
         account_binding = await verify_native_persona_accounts(
             target_origin=req.target_origin,
             identity_url=req.identity_url,
@@ -1183,6 +1224,7 @@ async def run_derived_artifact_experiment_endpoint(
             peer_executor=member_executor,
             response_format=profile.identity_response_format,
             email_pointer=profile.identity_email_pointer,
+            require_anonymous_denial=airtable_identity,
         )
         # Keep independent phase evidence at nine requests; the final identity
         # reads use the same policy and native sessions without entering that
@@ -1193,6 +1235,8 @@ async def run_derived_artifact_experiment_endpoint(
                 identity_url=req.identity_url,
                 h1_pacer=h1_pacer,
                 h1_researcher_username=h1_researcher_username,
+                h1_provisioned_identity=airtable_identity,
+                h1_airtable_identity=airtable_identity, identity_scope_filter=in_scope,
             ), policy, provenance,
         )
         member_recheck_executor = PolicyExecutor(
@@ -1201,6 +1245,8 @@ async def run_derived_artifact_experiment_endpoint(
                 identity_url=req.identity_url,
                 h1_pacer=h1_pacer,
                 h1_researcher_username=h1_researcher_username,
+                h1_provisioned_identity=airtable_identity,
+                h1_airtable_identity=airtable_identity, identity_scope_filter=in_scope,
             ), policy, provenance,
         )
 
@@ -1214,6 +1260,7 @@ async def run_derived_artifact_experiment_endpoint(
                 peer_executor=member_recheck_executor,
                 response_format=profile.identity_response_format,
                 email_pointer=profile.identity_email_pointer,
+                require_anonymous_denial=airtable_identity,
             )
         if phase_recorder is not None:
             reviewed = profile.independent_assertions

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import hmac
 import secrets
 import time
 from dataclasses import dataclass, field
@@ -36,6 +37,11 @@ from core.bounty.h1_client import HackerOneClient
 from core.bounty.h1_path_scope import host_only_url_origin
 from core.bounty.h1_request_pacing import H1RequestPacer
 from core.cortex.execution_policy import CandidateAction, ExecutionPolicy, PolicyExecutor
+from core.foundry.h1_airtable_research_identity import (
+    AIRTABLE_RESEARCH_EMAIL_POINTER, AIRTABLE_RESEARCH_IDENTITY_FORMAT,
+    airtable_research_identity_context, expected_airtable_control,
+    read_airtable_research_identity, verified_airtable_email,
+)
 from core.foundry.authorization import get_envelope
 from core.foundry.vault import PersonaVault
 from core.safety.action_classifier import SAFE_READ
@@ -235,6 +241,21 @@ async def _identity_pointer(
     ))
     transport = SNDReplayTransport(scope_filter=allowed)
     pacer = H1RequestPacer(minimum_interval_seconds=1.0)
+    airtable = airtable_research_identity_context(
+        origin=origin, identity_url=identity_url, handle=getattr(admission, "handle", None),
+    )
+    if identity_url == "https://staging.airtable.com/" and not airtable:
+        _deny("h1_one_use_identity_airtable_context_invalid")
+    username = HackerOneClient().credential_username() if airtable else None
+
+    def authorize_airtable():
+        envelope = get_envelope(admission.authorization_envelope_id)
+        if (not allowed(identity_url) or envelope is None
+                or envelope.attestation_signature != admission.authorization_signature
+                or envelope.researcher_identity != username
+                or envelope.target_handle != "airtable"):
+            _deny("h1_one_use_identity_authority_changed")
+
     pointers: list[str] = []
     for persona in (owner, member):
         async def send(method: str, url: str, body: Any = None, **kwargs: Any):
@@ -242,6 +263,13 @@ async def _identity_pointer(
                 _deny("h1_one_use_identity_request_invalid")
             omit_credentials = kwargs.get("omit_credentials") is True
             await pacer.before_request()
+            if airtable:
+                return await read_airtable_research_identity(
+                    transport=transport, persona_id=persona.persona_id,
+                    session_id=sessions[persona.persona_id], identity_url=identity_url,
+                    researcher_username=username, omit_credentials=omit_credentials,
+                    authorize_request=authorize_airtable,
+                )
             observed = await transport.send_bound(
                 persona.persona_id, sessions[persona.persona_id],
                 ReplayRequest(
@@ -274,20 +302,28 @@ async def _identity_pointer(
             proof_goal="verify_h1_native_account_identity",
         )
         try:
-            anonymous_status, _ = await executor.send_action(
+            anonymous_status, anonymous_body = await executor.send_action(
                 action, headers={}, omit_credentials=True,
             )
         except Exception as exc:
             raise H1OneUseExemplarDenied("h1_one_use_identity_unavailable") from exc
-        if anonymous_status not in {401, 403}:
+        if (not expected_airtable_control(anonymous_status, anonymous_body)
+                if airtable else anonymous_status not in {401, 403}):
             _deny("h1_one_use_identity_public_or_unproven")
         try:
             status, body = await executor.send_action(action, headers={})
         except Exception as exc:
             raise H1OneUseExemplarDenied("h1_one_use_identity_unavailable") from exc
-        if status != 200 or type(body) is not str or len(body) > 32_768:
-            _deny("h1_one_use_identity_unavailable")
-        pointers.append(_json_identity_pointer(body, persona.email))
+        if airtable:
+            email = verified_airtable_email(body) if status == 200 and type(body) is str else None
+            if email is None or not hmac.compare_digest(
+                    email.strip().casefold().encode(), persona.email.strip().casefold().encode()):
+                _deny("h1_one_use_identity_unavailable")
+            pointers.append(AIRTABLE_RESEARCH_EMAIL_POINTER)
+        else:
+            if status != 200 or type(body) is not str or len(body) > 32_768:
+                _deny("h1_one_use_identity_unavailable")
+            pointers.append(_json_identity_pointer(body, persona.email))
     if pointers[0] != pointers[1]:
         _deny("h1_one_use_identity_pointer_changed")
     return pointers[0]
@@ -689,7 +725,12 @@ async def finish_h1_one_use_exemplar(
                 ),
             )
             profile = proposal.private_profile()
-            profile["identity_response_format"] = "json_email"
+            profile["identity_response_format"] = (
+                AIRTABLE_RESEARCH_IDENTITY_FORMAT if airtable_research_identity_context(
+                    origin=session.target_origin, identity_url=session.identity_url,
+                    handle=session.h1_program_handle,
+                ) else "json_email"
+            )
             profile["identity_email_pointer"] = session.identity_email_pointer
             profile["h1_min_request_interval_seconds"] = 1.0
             profile_ref = OneUseArtifactProfileInput.model_validate(profile).reference()

@@ -8,6 +8,418 @@ import XCTest
 
 @MainActor
 final class CriticalPathTests: XCTestCase {
+    func testProvisionedLoginClientBindsAirtableModeAndPreservesLegacyRequest() async throws {
+        H1SignupEntryCaptureProtocol.reset()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [H1SignupEntryCaptureProtocol.self]
+        let client = FoundryAPIClient(baseURL: URL(string: "http://localhost:8765")!, session: URLSession(configuration: configuration))
+        let review = try await client.reviewH1ProvisionedLogin(
+            programHandle: "airtable", personaId: "owned-persona",
+            loginURL: "https://staging.airtable.com/login", identityURL: "https://staging.airtable.com/",
+            emailPointer: "/resolveLiveappDataPromise/rawUsers/{sessionUserId}/email", authMode: "airtable_hydration_cookie"
+        )
+        XCTAssertEqual(review.authMode, "airtable_hydration_cookie")
+        _ = try await client.startH1ProvisionedLogin(
+            review: review, envelopeId: "owned-envelope", loginURL: "https://staging.airtable.com/login",
+            identityURL: "https://staging.airtable.com/", emailPointer: "/resolveLiveappDataPromise/rawUsers/{sessionUserId}/email",
+            authMode: "airtable_hydration_cookie"
+        )
+        let count = H1SignupEntryCaptureProtocol.capturedJSON().count
+        do {
+            _ = try await client.startH1ProvisionedLogin(
+                review: review, envelopeId: "owned-envelope", loginURL: "https://staging.airtable.com/login",
+                identityURL: "https://staging.airtable.com/", emailPointer: "/email"
+            )
+            XCTFail("Changed identity mode was dispatched")
+        } catch { }
+        XCTAssertEqual(H1SignupEntryCaptureProtocol.capturedJSON().count, count)
+        let legacy = try await client.reviewH1ProvisionedLogin(
+            programHandle: "airtable", personaId: "legacy-persona", loginURL: "https://staging.airtable.com/login",
+            identityURL: "https://staging.airtable.com/", emailPointer: "/email"
+        )
+        XCTAssertNil(legacy.authMode)
+        let bodies = H1SignupEntryCaptureProtocol.capturedJSON()
+        XCTAssertEqual(bodies[0]["auth_mode"] as? String, "airtable_hydration_cookie")
+        XCTAssertEqual(bodies[1]["auth_mode"] as? String, "airtable_hydration_cookie")
+        XCTAssertNil(bodies[2]["auth_mode"])
+        do {
+            _ = try await client.reviewH1ProvisionedLogin(
+                programHandle: "airtable", personaId: "changed-mode", loginURL: "https://staging.airtable.com/login",
+                identityURL: "https://staging.airtable.com/", emailPointer: "/email", authMode: "airtable_hydration_cookie"
+            )
+            XCTFail("Changed server identity mode was accepted")
+        } catch { }
+    }
+
+    func testAuthenticatedResourceClientBindsReviewAndZeroTrafficObservation() async throws {
+        H1SignupEntryCaptureProtocol.reset()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [H1SignupEntryCaptureProtocol.self]
+        let client = FoundryAPIClient(baseURL: URL(string: "http://localhost:8765")!, session: URLSession(configuration: configuration))
+        let review = try await client.reviewH1AuthenticatedResources(sessionRef: "owned-login-session")
+        XCTAssertFalse(review.pageReview.permitsRecipeAuthoring)
+        let observation = try await client.observeH1AuthenticatedResources(review: review, envelopeId: "owned-envelope")
+        XCTAssertEqual(observation.sourceAuthentication, "verified_native_session")
+        XCTAssertEqual(observation.targetRequestsSent, 0)
+        XCTAssertEqual(observation.navigationCount, 0)
+        XCTAssertEqual(observation.accountCreationAuthority, false)
+        XCTAssertTrue(observation.eligibleSignupURLs.isEmpty)
+        let bodies = H1SignupEntryCaptureProtocol.capturedJSON()
+        XCTAssertEqual(Set(bodies[0].keys), ["session_ref"])
+        XCTAssertEqual(bodies[0]["session_ref"] as? String, "owned-login-session")
+        XCTAssertEqual(Set(bodies[1].keys), ["session_ref", "review_ref", "envelope_id"])
+        XCTAssertEqual(bodies[1]["session_ref"] as? String, review.loginSessionRef)
+        XCTAssertEqual(bodies[1]["review_ref"] as? String, review.reviewRef)
+    }
+
+    func testAuthenticatedResourceClientRejectsChangedSessionPageAndAuthority() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [H1SignupEntryCaptureProtocol.self]
+        let client = FoundryAPIClient(baseURL: URL(string: "http://localhost:8765")!, session: URLSession(configuration: configuration))
+        for changed in ["wrong-session", "cross-origin", "wrong-workflow"] {
+            do {
+                _ = try await client.reviewH1AuthenticatedResources(sessionRef: changed)
+                XCTFail("Changed authenticated page review was accepted")
+            } catch { }
+        }
+        let review = try await client.reviewH1AuthenticatedResources(sessionRef: "owned-login-session")
+        for changed in ["changed-review", "changed-page", "authority", "extra-requests", "navigation", "signup", "unauthenticated"] {
+            do {
+                _ = try await client.observeH1AuthenticatedResources(review: review, envelopeId: changed)
+                XCTFail("Changed authenticated observation was accepted")
+            } catch { }
+        }
+    }
+
+    private func authenticatedResourceWindow(
+        pending: Bool = false, withManifest: Bool = false
+    ) async throws -> (DriverBridgeClient, GhostBrowserWindow, String, String, String) {
+        let bridge = DriverBridgeClient.shared
+        let persona = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let session = UUID().uuidString
+        let page = "https://target.example.test/workspace"
+        _ = try await bridge.launchBrowser(args: ["session_id": session])
+        let window = try bridge.getBrowser()
+        if withManifest {
+            let (manifest, digest) = try nativeResourceFixture()
+            try await window.restrictToOrigins(
+                ["https://target.example.test"], lockdownMode: true,
+                nativeResourceManifest: manifest, nativeResourceManifestDigest: digest
+            )
+        } else {
+            try await window.restrictToOrigins(["https://target.example.test"], lockdownMode: true)
+        }
+        let view = try XCTUnwrap(window.contentView as? WKWebView)
+        view.loadHTMLString("<html><body><form><input value='private-owned-value'></form><script src='https://static.example.test/app.js'></script></body></html>", baseURL: URL(string: page))
+        for _ in 0..<500 {
+            if !view.isLoading, view.url?.absoluteString == page { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(view.url?.absoluteString, page)
+        XCTAssertFalse(view.isLoading)
+        _ = try bridge.retainBrowser(for: persona, pendingVerification: pending)
+        return (bridge, window, persona, session, page)
+    }
+
+    func testAuthenticatedResourceObservationRetainsExactBoundContentFreeSnapshot() async throws {
+        let (bridge, window, persona, session, page) = try await authenticatedResourceWindow(withManifest: true)
+        defer { window.close() }
+        let digest = try XCTUnwrap(window.nativeResourceManifestBinding["native_resource_manifest_digest"] as? String)
+        let result = try await bridge.authenticatedPageResourceSnapshot(
+            personaId: persona, expectedSessionId: session,
+            expectedManifestDigest: digest, pageURL: page
+        )
+        XCTAssertEqual(Set(result.keys), ["persona_id", "session_id", "native_resource_manifest_digest", "snapshot"])
+        XCTAssertEqual(result["persona_id"] as? String, persona)
+        XCTAssertEqual(result["session_id"] as? String, session)
+        XCTAssertEqual(result["native_resource_manifest_digest"] as? String, digest)
+        let snapshot = try XCTUnwrap(result["snapshot"] as? [String: Any])
+        XCTAssertEqual(snapshot["source_url"] as? String, page)
+        XCTAssertEqual((snapshot["resource_candidates"] as? [[String: String]])?.first?["url"], "https://static.example.test/app.js")
+        XCTAssertNotNil(snapshot["document_sha256"] as? String)
+        XCTAssertNil(snapshot["document"])
+        let encoded = try JSONSerialization.data(withJSONObject: result)
+        XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains("private-owned-value"))
+        XCTAssertFalse(window.isAuthorizedRequestURL("https://static.example.test/app.js"))
+    }
+
+    func testRetainedRenderDiagnosticsRequireExactPersonaSessionAndPreserveDefault() async throws {
+        let (bridge, retained, persona, session, page) = try await authenticatedResourceWindow()
+        defer { retained.close() }
+        let result = try await bridge.pageRenderDiagnostics(
+            personaId: persona, expectedSessionId: session, pageURL: page
+        )
+        XCTAssertEqual(result["source_url"] as? String, page)
+        XCTAssertEqual(result["input_count"] as? Int, 1)
+        XCTAssertFalse(String(decoding: try JSONSerialization.data(withJSONObject: result), as: UTF8.self)
+            .contains("private-owned-value"))
+        for (changedPersona, changedSession, changedPage) in [
+            (persona, "wrong-session", page), (persona, "", page),
+            ("unknown-persona", session, page), ("", session, page),
+            (persona, session, page + "/different"),
+        ] {
+            do {
+                _ = try await bridge.pageRenderDiagnostics(
+                    personaId: changedPersona, expectedSessionId: changedSession, pageURL: changedPage
+                )
+                XCTFail("Changed retained diagnostic binding was accepted")
+            } catch { }
+        }
+        _ = try await bridge.launchBrowser(args: ["session_id": "default-diagnostic-session"])
+        let current = try bridge.getBrowser()
+        defer { current.close() }
+        try await current.restrictToOrigins(["https://target.example.test"], lockdownMode: true)
+        let view = try XCTUnwrap(current.contentView as? WKWebView)
+        view.loadHTMLString("<html><body><form><input><input></form></body></html>", baseURL: URL(string: page))
+        for _ in 0..<500 {
+            if !view.isLoading, view.url?.absoluteString == page { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let defaultResult = try await bridge.pageRenderDiagnostics(
+            expectedSessionId: "default-diagnostic-session", pageURL: page
+        )
+        XCTAssertEqual(defaultResult["input_count"] as? Int, 2)
+        let stillRetained = try await bridge.pageRenderDiagnostics(
+            personaId: persona, expectedSessionId: session, pageURL: page
+        )
+        XCTAssertEqual(stillRetained["input_count"] as? Int, 1)
+        do {
+            _ = try await bridge.pageRenderDiagnostics(expectedSessionId: session, pageURL: page)
+            XCTFail("Retained session was substituted for the default window")
+        } catch { }
+        do {
+            _ = try await bridge.pageRenderDiagnostics(
+                personaId: persona, expectedSessionId: "default-diagnostic-session", pageURL: page
+            )
+            XCTFail("Default session was substituted for the retained persona")
+        } catch { }
+    }
+
+    func testAuthenticatedResourceObservationRejectsPendingOrChangedBinding() async throws {
+        let (bridge, window, persona, session, page) = try await authenticatedResourceWindow()
+        defer { window.close() }
+        for (wrongPersona, wrongSession, wrongDigest, wrongPage) in [
+            (String(repeating: "f", count: 32), session, nil as String?, page),
+            (persona, "replaced-session", nil, page),
+            (persona, session, "h1_native_resource_sha256:" + String(repeating: "0", count: 64), page),
+            (persona, session, nil, page + "/other"),
+        ] {
+            do {
+                _ = try await bridge.authenticatedPageResourceSnapshot(
+                    personaId: wrongPersona, expectedSessionId: wrongSession,
+                    expectedManifestDigest: wrongDigest, pageURL: wrongPage
+                )
+                XCTFail("Changed authenticated observation binding was accepted")
+            } catch { XCTAssertEqual((error as NSError).code, 409) }
+        }
+        let (pendingBridge, pendingWindow, pending, pendingSession, pendingPage) = try await authenticatedResourceWindow(pending: true)
+        defer { pendingWindow.close() }
+        do {
+            _ = try await pendingBridge.authenticatedPageResourceSnapshot(
+                personaId: pending, expectedSessionId: pendingSession,
+                expectedManifestDigest: nil, pageURL: pendingPage
+            )
+            XCTFail("Pending account was accepted as an authenticated observation source")
+        } catch { XCTAssertEqual((error as NSError).code, 409) }
+    }
+
+    func testAuthenticatedResourceObservationRejectsCaptureAndInflightNativeRequest() async throws {
+        let (bridge, window, persona, session, page) = try await authenticatedResourceWindow()
+        defer { window.close() }
+        try await window.startNetworkCapture(personaId: persona, captureSessionId: "synthetic-capture", targetURL: page)
+        do {
+            _ = try await bridge.authenticatedPageResourceSnapshot(
+                personaId: persona, expectedSessionId: session,
+                expectedManifestDigest: nil, pageURL: page
+            )
+            XCTFail("Active capture was accepted during resource observation")
+        } catch { XCTAssertEqual((error as NSError).code, 409) }
+        try await window.stopNetworkCapture()
+        let started = expectation(description: "Native operation entered its asynchronous body")
+        let inFlight = Task { @MainActor in
+            started.fulfill()
+            return try await window.callAsyncJavaScript(
+                "await new Promise(resolve => setTimeout(resolve, 200)); return true;",
+                arguments: [:], in: .defaultClient
+            )
+        }
+        await fulfillment(of: [started], timeout: 1)
+        do {
+            _ = try await bridge.authenticatedPageResourceSnapshot(
+                personaId: persona, expectedSessionId: session,
+                expectedManifestDigest: nil, pageURL: page
+            )
+            XCTFail("An in-flight native operation was accepted during observation")
+        } catch { XCTAssertEqual((error as NSError).code, 409) }
+        _ = try await inFlight.value
+        _ = try await bridge.authenticatedPageResourceSnapshot(
+            personaId: persona, expectedSessionId: session,
+            expectedManifestDigest: nil, pageURL: page
+        )
+    }
+
+    private func workspaceHandoffManifest(page: String) throws -> ([String: Any], String) {
+        var (manifest, _) = try nativeResourceFixture()
+        manifest["schema_version"] = 3
+        manifest["page_contexts"] = [
+            ["source_url": manifest["source_url"] as! String, "document_sha256": manifest["document_sha256"] as! String],
+            ["source_url": page, "document_sha256": String(repeating: "c", count: 64)],
+        ]
+        var resources = manifest["resources"] as! [[String: String]]
+        resources[0]["permission_basis"] = "h1_scope"
+        manifest["resources"] = resources
+        let data = try JSONSerialization.data(withJSONObject: manifest, options: [.sortedKeys, .withoutEscapingSlashes])
+        return (manifest, "h1_native_resource_sha256:" + SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined())
+    }
+
+    func testAuthenticatedResourceHandoffPreservesSessionAndExactOrigin() async throws {
+        let (bridge, window, persona, session, page) = try await authenticatedResourceWindow(withManifest: true)
+        defer { window.close() }
+        let view = try XCTUnwrap(window.contentView as? WKWebView)
+        let store = view.configuration.websiteDataStore
+        let oldDigest = try XCTUnwrap(window.nativeResourceManifestBinding["native_resource_manifest_digest"] as? String)
+        let cookie = try XCTUnwrap(HTTPCookie(properties: [.domain: "target.example.test", .path: "/", .name: "owned_session", .value: "synthetic-local-only", .secure: "TRUE"]))
+        await store.httpCookieStore.setCookie(cookie)
+        let (manifest, digest) = try workspaceHandoffManifest(page: page)
+        let result = try await bridge.authenticatedResourceHandoff(
+            personaId: persona, expectedSessionId: session, expectedManifestDigest: oldDigest,
+            pageURL: page, manifest: manifest, manifestDigest: digest
+        )
+        XCTAssertEqual(Set(result.keys), ["persona_id", "session_id", "previous_native_resource_manifest_digest", "native_resource_manifest_digest", "page_url"])
+        XCTAssertEqual(result["previous_native_resource_manifest_digest"] as? String, oldDigest)
+        XCTAssertEqual(result["native_resource_manifest_digest"] as? String, digest)
+        XCTAssertEqual(window.eventSessionId, session)
+        XCTAssertTrue(view === window.contentView as? WKWebView)
+        XCTAssertTrue(store === view.configuration.websiteDataStore)
+        XCTAssertEqual(view.url?.absoluteString, page)
+        let cookies = await store.httpCookieStore.allCookies()
+        XCTAssertTrue(cookies.contains { $0.name == cookie.name && $0.value == cookie.value })
+        XCTAssertFalse(window.isAuthorizedRequestURL("https://static.example.test/app.js"))
+        _ = try await bridge.authenticatedPageResourceSnapshot(personaId: persona, expectedSessionId: session, expectedManifestDigest: digest, pageURL: page)
+        do {
+            try await window.restrictToOrigins(["https://target.example.test"], lockdownMode: true)
+            XCTFail("Implicit policy replacement became available")
+        } catch { XCTAssertEqual((error as NSError).code, 409) }
+    }
+
+    func testAuthenticatedResourceHandoffRejectsBindingPageAndCaptureDrift() async throws {
+        let (bridge, window, persona, session, page) = try await authenticatedResourceWindow()
+        defer { window.close() }
+        let (manifest, digest) = try workspaceHandoffManifest(page: page)
+        for (p, se, old, url) in [
+            (String(repeating: "f", count: 32), session, nil as String?, page),
+            (persona, "wrong-session", nil, page), (persona, session, "wrong-digest", page),
+            (persona, session, nil, page + "/other"),
+        ] {
+            do {
+                _ = try await bridge.authenticatedResourceHandoff(personaId: p, expectedSessionId: se, expectedManifestDigest: old, pageURL: url, manifest: manifest, manifestDigest: digest)
+                XCTFail("Changed resource handoff binding was accepted")
+            } catch { XCTAssertEqual((error as NSError).code, 409) }
+        }
+        let (wrongPageManifest, wrongPageDigest) = try workspaceHandoffManifest(page: page + "/other")
+        do {
+            _ = try await bridge.authenticatedResourceHandoff(personaId: persona, expectedSessionId: session, expectedManifestDigest: nil, pageURL: page, manifest: wrongPageManifest, manifestDigest: wrongPageDigest)
+            XCTFail("Manifest omitted the current page")
+        } catch { XCTAssertEqual((error as NSError).code, 409) }
+        let (wrongOrigin, wrongOriginDigest) = try workspaceHandoffManifest(page: "https://other.example.test/workspace")
+        do {
+            _ = try await bridge.authenticatedResourceHandoff(personaId: persona, expectedSessionId: session, expectedManifestDigest: nil, pageURL: page, manifest: wrongOrigin, manifestDigest: wrongOriginDigest)
+            XCTFail("Cross-origin context was accepted")
+        } catch { }
+        try await window.startNetworkCapture(personaId: persona, captureSessionId: "owned-capture", targetURL: page)
+        do {
+            _ = try await bridge.authenticatedResourceHandoff(personaId: persona, expectedSessionId: session, expectedManifestDigest: nil, pageURL: page, manifest: manifest, manifestDigest: digest)
+            XCTFail("Active capture permitted a handoff")
+        } catch { XCTAssertEqual((error as NSError).code, 409) }
+        try await window.stopNetworkCapture()
+        XCTAssertNil(window.nativeResourceManifestBinding["native_resource_manifest_digest"])
+        let (pendingBridge, pendingWindow, pending, pendingSession, pendingPage) = try await authenticatedResourceWindow(pending: true)
+        defer { pendingWindow.close() }
+        do {
+            _ = try await pendingBridge.authenticatedResourceHandoff(personaId: pending, expectedSessionId: pendingSession, expectedManifestDigest: nil, pageURL: pendingPage, manifest: manifest, manifestDigest: digest)
+            XCTFail("Pending verification window permitted a handoff")
+        } catch { XCTAssertEqual((error as NSError).code, 409) }
+    }
+
+    func testAuthenticatedResourceHandoffCompilesBeforeSwapAndExcludesConcurrentOperations() async throws {
+        let (_, window, _, session, page) = try await authenticatedResourceWindow(withManifest: true)
+        defer { window.close() }
+        let oldDigest = try XCTUnwrap(window.nativeResourceManifestBinding["native_resource_manifest_digest"] as? String)
+        let (manifest, digest) = try workspaceHandoffManifest(page: page)
+        var validationCount = 0
+        do {
+            try await window.h1AuthenticatedResourceHandoff(
+                expectedPageURL: page, expectedSessionId: session, expectedManifestDigest: oldDigest,
+                manifestValue: manifest, manifestDigest: digest,
+                validateRetainedBinding: {
+                    validationCount += 1
+                    if validationCount == 2 {
+                        // The transition lock is held after compilation and before installation.
+                        throw NSError(domain: "test-stale-registry", code: 409)
+                    }
+                }
+            )
+            XCTFail("A changed retained binding was installed")
+        } catch { XCTAssertEqual((error as NSError).domain, "test-stale-registry") }
+        XCTAssertEqual(validationCount, 2)
+        XCTAssertEqual(window.nativeResourceManifestBinding["native_resource_manifest_digest"] as? String, oldDigest)
+        var blocked: Task<Void, Never>?
+        validationCount = 0
+        try await window.h1AuthenticatedResourceHandoff(
+            expectedPageURL: page, expectedSessionId: session, expectedManifestDigest: oldDigest,
+            manifestValue: manifest, manifestDigest: digest,
+            validateRetainedBinding: {
+                validationCount += 1
+                if validationCount == 1 {
+                    blocked = Task { @MainActor in
+                        for operation in 0..<4 {
+                            do {
+                                if operation == 0 { _ = try await window.callAsyncJavaScript("return true;", arguments: [:], in: .defaultClient) }
+                                if operation == 1 { try await window.startNetworkCapture(captureSessionId: "blocked", targetURL: page, expectedNativeResourceManifestDigest: oldDigest, expectedSessionId: session) }
+                                if operation == 2 { try await window.startRecording() }
+                                if operation == 3 { try await window.navigate(url: page) }
+                                XCTFail("Operation overlapped resource-rule compilation")
+                            } catch { XCTAssertEqual((error as NSError).code, 409) }
+                        }
+                    }
+                }
+            }
+        )
+        await blocked?.value
+        XCTAssertEqual(window.nativeResourceManifestBinding["native_resource_manifest_digest"] as? String, digest)
+    }
+
+    func testAuthenticatedResourceHandoffClientBindsExactReviewReceiptAndReconciliation() async throws {
+        H1SignupEntryCaptureProtocol.reset()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [H1SignupEntryCaptureProtocol.self]
+        let client = FoundryAPIClient(baseURL: URL(string: "http://localhost:8765")!, session: URLSession(configuration: configuration))
+        let resourceReview = try await client.reviewH1PageResources(
+            programHandle: "owned_program", observationRef: "owned-authenticated-observation",
+            resources: [FoundryH1ResourceCandidate(url: "https://static.example.test/app.js", resourceType: "script", topPageURL: "https://research.example.test/signup", scopeEligible: true)]
+        )
+        let review = try await client.reviewH1AuthenticatedResourceHandoff(sessionRef: "owned-session", resourceReview: resourceReview)
+        let applied = try await client.applyH1AuthenticatedResourceHandoff(review: review, resourceReview: resourceReview, envelopeId: "owned-envelope")
+        XCTAssertEqual(applied.state, "applied")
+        XCTAssertEqual(applied.resourcePolicyChanges, 1)
+        let reconciled = try await client.reconcileH1AuthenticatedResourceHandoff(review: review, resourceReview: resourceReview, envelopeId: "owned-envelope")
+        XCTAssertEqual(reconciled.state, "reconciled")
+        let request = H1SignupEntryCaptureProtocol.capturedJSON()[2]
+        XCTAssertEqual(Set(request.keys), ["session_ref", "source_observation_ref", "resources", "additional_context_observation_refs", "review_ref", "envelope_id"])
+        for changed in ["wrong-session", "wrong-page", "wrong-digest"] {
+            do {
+                _ = try await client.reviewH1AuthenticatedResourceHandoff(sessionRef: changed, resourceReview: resourceReview)
+                XCTFail("Changed handoff review accepted")
+            } catch { }
+        }
+        for changed in ["session", "page", "old-digest", "new-digest", "requests", "navigation", "changes", "preserved", "receipt"] {
+            do {
+                _ = try await client.applyH1AuthenticatedResourceHandoff(review: review, resourceReview: resourceReview, envelopeId: changed)
+                XCTFail("Changed handoff receipt accepted")
+            } catch { }
+        }
+    }
+
     func testH1EmailConfirmationClientBindsReviewAndSeparateAttempt() async throws {
         H1SignupEntryCaptureProtocol.reset()
         let configuration = URLSessionConfiguration.ephemeral
@@ -384,6 +796,109 @@ final class CriticalPathTests: XCTestCase {
         let digest = "h1_native_resource_sha256:" + SHA256.hash(data: data)
             .map { String(format: "%02x", $0) }.joined()
         return (manifest, digest)
+    }
+
+    func testLargeNativeResourceManifestEnforcesCountBytesAndLastResourceBinding() throws {
+        var (value, _) = try nativeResourceFixture()
+        let source = "https://target.example.test/signup"
+        var resources = (0..<2048).map { index in
+            ["url": "https://static.example.test/chunk-\(index).js",
+             "resource_type": "script", "top_page_url": source]
+        }
+        value["resources"] = resources
+        func data(_ object: [String: Any]) throws -> Data {
+            try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])
+        }
+        func decode(_ object: [String: Any], digest: String? = nil) throws -> GhostNativeResourceManifest {
+            let hash = try digest ?? "h1_native_resource_sha256:" + SHA256.hash(data: data(object))
+                .map { String(format: "%02x", $0) }.joined()
+            return try GhostNativeResourceManifest(object, digest: hash, origins: ["https://target.example.test"])
+        }
+        XCTAssertEqual(try decode(value).resources.count, 2048)
+        var excessive = value
+        excessive["resources"] = resources + [["url": "https://static.example.test/extra.js",
+            "resource_type": "script", "top_page_url": source]]
+        XCTAssertThrowsError(try decode(excessive))
+        var remaining = 1024 * 1024 - (try data(value)).count
+        for index in resources.indices {
+            let padding = min(remaining, 1024)
+            resources[index]["url"]! += String(repeating: "a", count: padding)
+            remaining -= padding
+        }
+        value["resources"] = resources
+        XCTAssertEqual(remaining, 0)
+        XCTAssertEqual(try data(value).count, 1024 * 1024)
+        let accepted = try decode(value)
+        XCTAssertEqual(accepted.resources.count, 2048)
+        let socket = DriverBridgeClient.makeWebSocketTask(
+            with: URLRequest(url: URL(string: "ws://127.0.0.1:9/v1/driver/bridge")!),
+            session: .shared
+        )
+        XCTAssertEqual(socket.maximumMessageSize, 2 * 1024 * 1024)
+        let command: [String: Any] = [
+            "request_id": UUID().uuidString, "command": "h1_authenticated_resource_handoff",
+            "args": ["persona": String(repeating: "a", count: 32),
+                     "expected_session_id": String(repeating: "b", count: 512),
+                     "expected_native_resource_manifest_digest": NSNull(), "page_url": source,
+                     "native_resource_manifest": value, "native_resource_manifest_digest": accepted.digest],
+        ]
+        let framedBytes = try JSONSerialization.data(
+            withJSONObject: command, options: [.prettyPrinted, .withoutEscapingSlashes]
+        ).count
+        XCTAssertGreaterThan(framedBytes, 1024 * 1024)
+        XCTAssertLessThan(framedBytes, socket.maximumMessageSize)
+        var changed = value
+        var changedResources = resources
+        changedResources[2047]["url"] = changedResources[2047]["url"]!.replacingOccurrences(of: ".js", with: ".ts")
+        changed["resources"] = changedResources
+        XCTAssertThrowsError(try decode(changed, digest: accepted.digest))
+        resources[0]["url"]! += "a"
+        value["resources"] = resources
+        XCTAssertEqual(try data(value).count, 1024 * 1024 + 1)
+        XCTAssertThrowsError(try decode(value))
+    }
+
+    func testLargeNativeResourcePolicyCompilesWithoutExpandingRequestOrNavigationOrigins() async throws {
+        var (value, _) = try nativeResourceFixture()
+        let origin = "https://target.example.test"
+        let page = origin + "/signup"
+        value["resources"] = (0..<2048).map { index in
+            ["url": "https://static.example.test/chunk-\(index).js",
+             "resource_type": "script", "top_page_url": page]
+        }
+        let data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes])
+        let digest = "h1_native_resource_sha256:" + SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let manifest = try GhostNativeResourceManifest(value, digest: digest, origins: [origin])
+        let rules = try GhostContentRulePolicy.encodedRules(for: [origin], nativeResourceManifest: manifest)
+        let parsed = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(rules.utf8)) as? [[String: Any]])
+        let resourceRules = parsed.suffix(2048)
+        for (index, rule) in resourceRules.enumerated() {
+            let trigger = try XCTUnwrap(rule["trigger"] as? [String: Any])
+            XCTAssertEqual(trigger["resource-type"] as? [String], ["script"])
+            let pattern = try NSRegularExpression(pattern: XCTUnwrap(trigger["url-filter"] as? String))
+            let expected = "https://static.example.test/chunk-\(index).js"
+            XCTAssertNotNil(pattern.firstMatch(in: expected, range: NSRange(expected.startIndex..., in: expected)))
+            for unselected in [expected + "?unreviewed=1", "https://static.example.test/unlisted.js"] {
+                XCTAssertNil(pattern.firstMatch(in: unselected, range: NSRange(unselected.startIndex..., in: unselected)))
+            }
+            XCTAssertEqual(trigger["if-top-url"] as? [String], ["^" + NSRegularExpression.escapedPattern(for: page) + "$"])
+        }
+        let window = GhostBrowserWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: true)
+        defer { window.close() }
+        window.eventSessionId = "large-resource-session"
+        // This exercises actual WKContentRuleList compilation and installation.
+        try await window.restrictToOrigins([origin], lockdownMode: true,
+            nativeResourceManifest: value, nativeResourceManifestDigest: digest)
+        XCTAssertEqual(window.nativeResourceManifestBinding["native_resource_manifest_digest"] as? String, digest)
+        for url in ["https://static.example.test/chunk-2047.js", "https://static.example.test/unlisted.js"] {
+            XCTAssertFalse(window.isAuthorizedRequestURL(url))
+            do {
+                try await window.navigate(url: url)
+                XCTFail("Resource installation expanded active navigation")
+            } catch { XCTAssertEqual((error as NSError).code, 403) }
+        }
+        XCTAssertTrue(window.isAuthorizedRequestURL(page))
+        XCTAssertFalse(window.isVisible)
     }
 
     func testNativeResourceDependencyManifestRequiresExplicitPublicBasis() throws {
@@ -960,6 +1475,79 @@ final class CriticalPathTests: XCTestCase {
         ))
     }
 
+    func testLargeResourceClientAndModuleCollectionKeepProgressSeparateFromObservation() async throws {
+        H1SignupEntryCaptureProtocol.reset()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [H1SignupEntryCaptureProtocol.self]
+        let client = FoundryAPIClient(baseURL: URL(string: "http://localhost:8765")!, session: URLSession(configuration: configuration))
+        let resources = (0..<2048).map { index in
+            FoundryH1ResourceCandidate(url: "https://static.example.test/chunk-\(index).js", resourceType: "script",
+                topPageURL: "https://research.example.test/signup", scopeEligible: true)
+        }
+        let review = try await client.reviewH1PageResources(
+            programHandle: "owned_program", observationRef: "h1_signup_entry_observation:" + String(repeating: "f", count: 64), resources: resources
+        )
+        XCTAssertEqual((H1SignupEntryCaptureProtocol.capturedJSON()[0]["resources"] as? [[String: String]])?.count, 2048)
+        let progress = try await client.startH1ModuleCollection(programHandle: "owned_program", review: review, envelopeId: "owned-envelope")
+        XCTAssertEqual(progress.collectionStatus, "incomplete")
+        XCTAssertEqual(progress.targetRequestsSent, 128)
+        XCTAssertNil(progress.observation)
+        let start = H1SignupEntryCaptureProtocol.capturedJSON()[1]
+        XCTAssertEqual(Set(start.keys), ["h1_program_handle", "source_observation_ref", "native_resource_manifest", "native_resource_manifest_digest", "envelope_id"])
+        XCTAssertEqual(start["envelope_id"] as? String, "owned-envelope")
+        let complete = try await client.continueH1ModuleCollection(collectionRef: progress.collectionRef)
+        XCTAssertEqual(complete.collectionStatus, "complete")
+        XCTAssertEqual(complete.pendingCount, 0)
+        XCTAssertEqual(complete.observation?.observationStatus, "native_module_resources_observed")
+        let continuation = H1SignupEntryCaptureProtocol.capturedJSON()[2]
+        XCTAssertEqual(Set(continuation.keys), ["collection_ref"])
+        XCTAssertEqual(continuation["collection_ref"] as? String, progress.collectionRef)
+        do {
+            _ = try await client.continueH1ModuleCollection(collectionRef: "invalid")
+            XCTFail("Malformed continuation reference was sent")
+        } catch { }
+        XCTAssertEqual(H1SignupEntryCaptureProtocol.capturedJSON().count, 3)
+        do {
+            _ = try await client.continueH1ModuleCollection(collectionRef: "h1_native_module_collection:" + String(repeating: "b", count: 64))
+            XCTFail("A changed collection response was accepted")
+        } catch { }
+        do {
+            _ = try await client.reviewH1PageResources(programHandle: "owned_program", observationRef: review.sourceObservationRef,
+                resources: resources + [FoundryH1ResourceCandidate(url: "https://static.example.test/extra.js", resourceType: "script", topPageURL: "https://research.example.test/signup", scopeEligible: true)])
+            XCTFail("An oversized installation was dispatched")
+        } catch { }
+        XCTAssertEqual(H1SignupEntryCaptureProtocol.capturedJSON().count, 4)
+    }
+
+    func testModuleCollectionResultRejectsPartialResourcesAndChangedBudgets() throws {
+        let progress: [String: Any] = [
+            "collection_ref": "h1_native_module_collection:" + String(repeating: "a", count: 64),
+            "collection_status": "incomplete", "target_requests_sent": 128, "batch_requests_sent": 128,
+            "pending_count": 526, "account_creation_authority": false, "navigation_count": 0,
+        ]
+        func decode(_ value: [String: Any]) throws -> FoundryH1ModuleCollectionResult {
+            try JSONDecoder().decode(FoundryH1ModuleCollectionResult.self, from: JSONSerialization.data(withJSONObject: value))
+        }
+        XCTAssertNil(try decode(progress).observation)
+        for (key, value) in [
+            ("collection_ref", "invalid" as Any), ("collection_status", "unknown" as Any),
+            ("target_requests_sent", 2049 as Any), ("target_requests_sent", true as Any),
+            ("batch_requests_sent", 129 as Any), ("batch_requests_sent", -1 as Any),
+            ("pending_count", 0 as Any), ("pending_count", 8193 as Any),
+            ("account_creation_authority", true as Any), ("navigation_count", 1 as Any),
+            ("observation_ref", "h1_signup_entry_observation:" + String(repeating: "b", count: 64) as Any),
+            ("resource_candidates", [] as Any),
+        ] {
+            var changed = progress
+            changed[key] = value
+            XCTAssertThrowsError(try decode(changed), key)
+        }
+        var incompleteCompletion = progress
+        incompleteCompletion["collection_status"] = "complete"
+        incompleteCompletion["pending_count"] = 0
+        XCTAssertThrowsError(try decode(incompleteCompletion))
+    }
+
     func testH1ModuleResourceClientBindsReviewedManifestAndSeparateEnvelope() async throws {
         H1SignupEntryCaptureProtocol.reset()
         let configuration = URLSessionConfiguration.ephemeral
@@ -988,6 +1576,7 @@ final class CriticalPathTests: XCTestCase {
                 reviewMarker: review.reviewMarker, targetOrigin: review.targetOrigin,
                 sourceObservationRef: review.sourceObservationRef,
                 accountCreationAuthority: accountAuthority, moduleObservationWorkflow: workflow,
+                moduleCollectionWorkflow: review.moduleCollectionWorkflow,
                 additionalContextObservationRefs: review.additionalContextObservationRefs
             )
             do {
@@ -1141,6 +1730,33 @@ final class CriticalPathTests: XCTestCase {
         XCTAssertFalse(admits(registered: neighbor))
         XCTAssertFalse(admits(sessionWindow: neighbor))
         XCTAssertFalse(admits(id: String(repeating: "b", count: 31)))
+        XCTAssertFalse(admits(id: String(repeating: "A", count: 32)))
+        XCTAssertFalse(admits(session: "native\nsession"))
+    }
+
+    func testRetainedWindowCloseRequiresExactNonpendingSession() {
+        let personaId = String(repeating: "a", count: 32)
+        let window = NSObject()
+        let neighbor = NSObject()
+        func admits(
+            id: String = personaId, session: String = "native-session",
+            windowSession: String = "native-session", isPending: Bool = false,
+            isDefault: Bool = false, registered: AnyObject? = window,
+            sessionWindow: AnyObject? = window
+        ) -> Bool {
+            RetainedWindowClosePolicy.admits(
+                personaId: id, sessionId: session, windowSessionId: windowSession,
+                isPending: isPending, isDefaultWindow: isDefault,
+                registeredWindow: registered, sessionWindow: sessionWindow
+            )
+        }
+        XCTAssertTrue(admits())
+        XCTAssertFalse(admits(isPending: true))
+        XCTAssertFalse(admits(isDefault: true))
+        XCTAssertFalse(admits(session: "neighbor-session"))
+        XCTAssertFalse(admits(windowSession: "neighbor-session"))
+        XCTAssertFalse(admits(registered: neighbor))
+        XCTAssertFalse(admits(sessionWindow: neighbor))
         XCTAssertFalse(admits(id: String(repeating: "A", count: 32)))
         XCTAssertFalse(admits(session: "native\nsession"))
     }
@@ -1416,6 +2032,58 @@ final class CriticalPathTests: XCTestCase {
             execution, election: election, recipe: recipe,
             target: "https://other.example.test/documents", handle: "owned-program"
         ))
+    }
+
+    func testScanStartUsesTargetAccountProfileWithoutManualProgramHandle() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ScanStartCaptureProtocol.self]
+        let client = SentinelAPIClient(
+            baseURL: try XCTUnwrap(URL(string: "http://localhost:8765")),
+            session: URLSession(configuration: configuration)
+        )
+        try await client.startScan(
+            target: "https://owned.example.test/documents", mode: "bug_bounty",
+            accountFlow: true
+        )
+        let selected = try XCTUnwrap(ScanStartCaptureProtocol.lastJSON())
+        XCTAssertEqual(selected["account_flow"] as? Bool, true)
+        for key in ["bounty_handle", "bounty_json", "personas", "behavioral_one_click",
+                    "h1_scope_review_envelope_id", "authorization_envelope_id",
+                    "signup_execution_envelope_id"] {
+            XCTAssertNil(selected[key])
+        }
+        try await client.startScan(target: "https://owned.example.test", mode: "standard")
+        XCTAssertNil(try XCTUnwrap(ScanStartCaptureProtocol.lastJSON())["account_flow"])
+    }
+
+    func testTargetAccountFlowRejectsConflictingManualInputsBeforeDispatch() throws {
+        func body(
+            mode: String = "bug_bounty", personas: [[String: Any]]? = nil,
+            bountyJSON: [String: Any]? = nil, scopeEnvelope: String? = nil,
+            electionEnvelope: String? = nil, signupEnvelope: String? = nil,
+            behavioral: BehavioralOneClickProfile? = nil
+        ) throws -> [String: Any] {
+            try SentinelAPIClient.scanStartBody(
+                target: "https://owned.example.test", modules: [], mode: mode,
+                personas: personas, oob: nil, scope: nil, scopeStrict: false,
+                bountyHandle: nil, bountyJSON: bountyJSON,
+                h1ScopeReviewEnvelopeId: scopeEnvelope,
+                authorizationEnvelopeId: electionEnvelope,
+                signupExecutionEnvelopeId: signupEnvelope,
+                identityHeaders: nil, behavioralOneClick: behavioral, accountFlow: true
+            )
+        }
+        XCTAssertThrowsError(try body(mode: "standard"))
+        XCTAssertThrowsError(try body(personas: [["vault_persona_id": "owned"]]))
+        XCTAssertThrowsError(try body(bountyJSON: ["handle": "owned-program"]))
+        XCTAssertThrowsError(try body(scopeEnvelope: String(repeating: "a", count: 32)))
+        XCTAssertThrowsError(try body(electionEnvelope: String(repeating: "b", count: 32)))
+        XCTAssertThrowsError(try body(signupEnvelope: String(repeating: "c", count: 32)))
+        XCTAssertThrowsError(try body(behavioral: BehavioralOneClickProfile(
+            mode: .anonymousPassive, completion: .behavioralPhaseOnly,
+            envelopeId: String(repeating: "d", count: 32)
+        )))
+        XCTAssertEqual(try body()["account_flow"] as? Bool, true)
     }
 
     func testScanStartSendsElectionAndSignupExecutionOnlyWhenSelected() async throws {
@@ -2787,6 +3455,82 @@ private final class H1SignupEntryCaptureProtocol: URLProtocol {
         }
         let payload: [String: Any]
         switch url.path {
+        case "/v1/foundry/h1-provisioned-login/review":
+            var review: [String: Any] = [
+                "review_ref": "h1_provisioned_login_review:" + String(repeating: "a", count: 64),
+                "review_marker": "h1_active_review_sha256:" + String(repeating: "b", count: 64),
+                "workflow": "h1_provisioned_login_v1:h1_provisioned_login_review:" + String(repeating: "a", count: 64),
+                "target_origin": "https://staging.airtable.com", "target_handle": body["h1_program_handle"] ?? "",
+                "researcher_identity": "owned_researcher", "persona_id": body["persona_id"] ?? "",
+                "credential_source": "operator_provisioned_unverified",
+            ]
+            if let mode = body["auth_mode"] { review["auth_mode"] = body["persona_id"] as? String == "changed-mode" ? "cookie_only" : mode }
+            payload = review
+        case "/v1/foundry/h1-provisioned-login/start":
+            payload = ["session_ref": "owned-login-session", "persona_id": body["persona_id"] ?? "",
+                       "target_origin": "https://staging.airtable.com", "state": "pending_identity",
+                       "auth_mode": body["auth_mode"] ?? "cookie_only"]
+        case "/v1/foundry/h1-provisioned-login/resources/review":
+            let session = body["session_ref"] as? String ?? ""
+            payload = [
+                "review_ref": "h1_authenticated_resource_review:" + String(repeating: "d", count: 64),
+                "workflow": (session == "wrong-workflow" ? "other:" : "h1_authenticated_resource_observation_v1:") + String(repeating: "d", count: 64),
+                "review_marker": "h1_active_review_sha256:" + String(repeating: "b", count: 64),
+                "target_origin": "https://staging.airtable.com", "target_handle": "airtable",
+                "researcher_identity": "owned_researcher", "persona_id": "owned-persona",
+                "login_session_ref": session == "wrong-session" ? "another-session" : session,
+                "page_url": session == "cross-origin" ? "https://other.example.test/workspace" : "https://staging.airtable.com/workspace",
+            ]
+        case "/v1/foundry/h1-provisioned-login/resources/observe":
+            let changed = body["envelope_id"] as? String ?? ""
+            payload = [
+                "review_ref": changed == "changed-review" ? "another-review" : body["review_ref"] ?? "",
+                "review_mode": "scope_resource_discovery_only",
+                "observation_ref": "h1_signup_entry_observation:" + String(repeating: "f", count: 64),
+                "observation_status": "authenticated_native_resources_observed",
+                "source_url": changed == "changed-page" ? "https://staging.airtable.com/other" : "https://staging.airtable.com/workspace",
+                "target_requests_sent": changed == "extra-requests" ? 1 : 0,
+                "navigation_count": changed == "navigation" ? 1 : 0,
+                "source_authentication": changed == "unauthenticated" ? "anonymous" : "verified_native_session",
+                "account_creation_authority": changed == "authority",
+                "eligible_signup_urls": changed == "signup" ? ["https://staging.airtable.com/signup"] : [],
+                "resource_candidates": [],
+            ]
+        case "/v1/foundry/h1-provisioned-login/resources/handoff-review":
+            let changed = body["session_ref"] as? String ?? ""
+            payload = [
+                "review_ref": "h1_authenticated_resource_handoff_review:" + String(repeating: "a", count: 64),
+                "workflow": "h1_authenticated_resource_handoff_v1:" + String(repeating: "a", count: 64),
+                "review_marker": "h1_active_review_sha256:" + String(repeating: "b", count: 64),
+                "target_origin": "https://research.example.test", "target_handle": "owned_program",
+                "researcher_identity": "owned_researcher", "persona_id": "owned-persona", "native_session_id": "native-owned-session",
+                "login_session_ref": changed == "wrong-session" ? "another-session" : changed,
+                "page_url": changed == "wrong-page" ? "https://research.example.test/other" : "https://research.example.test/signup",
+                "previous_native_resource_manifest_digest": "h1_native_resource_sha256:" + String(repeating: "c", count: 64),
+                "native_resource_manifest_digest": "h1_native_resource_sha256:" + String(repeating: changed == "wrong-digest" ? "f" : "e", count: 64),
+                "source_observation_ref": body["source_observation_ref"] ?? "",
+                "native_resource_manifest": [
+                    "schema_version": 1, "h1_program_handle": "owned_program", "target_origin": "https://research.example.test",
+                    "h1_review_marker": "h1_active_review_sha256:" + String(repeating: "b", count: 64),
+                    "source_url": "https://research.example.test/signup", "document_sha256": String(repeating: "f", count: 64),
+                    "resources": body["resources"] ?? [],
+                ],
+            ]
+        case "/v1/foundry/h1-provisioned-login/resources/handoff", "/v1/foundry/h1-provisioned-login/resources/handoff-reconcile":
+            let changed = body["envelope_id"] as? String ?? ""
+            payload = [
+                "review_ref": body["review_ref"] ?? "",
+                "receipt_ref": changed == "receipt" ? "invalid" : "h1_authenticated_resource_handoff_receipt:" + String(repeating: "d", count: 64),
+                "state": url.path.hasSuffix("handoff-reconcile") ? "reconciled" : "applied",
+                "persona_id": "owned-persona", "native_session_id": "native-owned-session",
+                "login_session_ref": changed == "session" ? "another-session" : body["session_ref"] ?? "",
+                "page_url": changed == "page" ? "https://research.example.test/other" : "https://research.example.test/signup",
+                "previous_native_resource_manifest_digest": "h1_native_resource_sha256:" + String(repeating: changed == "old-digest" ? "f" : "c", count: 64),
+                "native_resource_manifest_digest": "h1_native_resource_sha256:" + String(repeating: changed == "new-digest" ? "f" : "e", count: 64),
+                "source_observation_ref": body["source_observation_ref"] ?? "",
+                "target_requests_sent": changed == "requests" ? 1 : 0, "navigation_count": changed == "navigation" ? 1 : 0,
+                "resource_policy_changes": changed == "changes" ? 2 : 1, "session_preserved": changed != "preserved",
+            ]
         case let path where path.hasSuffix("/email-confirmation-review"):
             let jobID = url.pathComponents.dropLast().last ?? ""
             payload = [
@@ -2853,6 +3597,28 @@ private final class H1SignupEntryCaptureProtocol: URLProtocol {
                 "additional_context_observation_refs": body["additional_context_observation_refs"] ?? [],
                 "account_creation_authority": false,
                 "module_observation_workflow": "h1_native_module_observation_v1:" + String(repeating: "9", count: 64),
+                "module_collection_workflow": "h1_native_module_collection_v2:" + String(repeating: "8", count: 64),
+            ]
+        case "/v1/foundry/h1-signup-entry/resources/module-collections/start":
+            payload = [
+                "collection_ref": "h1_native_module_collection:" + String(repeating: "a", count: 64),
+                "collection_status": "incomplete", "target_requests_sent": 128, "batch_requests_sent": 128,
+                "pending_count": 1, "account_creation_authority": false, "navigation_count": 0,
+            ]
+        case "/v1/foundry/h1-signup-entry/resources/module-collections/continue":
+            payload = [
+                "collection_ref": "h1_native_module_collection:" + String(repeating: "a", count: 64),
+                "collection_status": "complete", "target_requests_sent": 129, "batch_requests_sent": 1,
+                "pending_count": 0, "account_creation_authority": false, "navigation_count": 0,
+                "review_ref": "h1_signup_entry_review:" + String(repeating: "b", count: 64),
+                "review_mode": "scope_resource_discovery_only",
+                "observation_ref": "h1_signup_entry_observation:" + String(repeating: "7", count: 64),
+                "observation_status": "native_module_resources_observed", "eligible_signup_urls": [],
+                "source_url": "https://research.example.test/signup",
+                "resource_candidates": [[
+                    "url": "https://static.example.test/chunk.js", "resource_type": "script",
+                    "top_page_url": "https://research.example.test/signup", "scope_eligible": true,
+                ]],
             ]
         case "/v1/foundry/h1-signup-entry/resources/observe-modules":
             payload = [

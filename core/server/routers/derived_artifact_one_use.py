@@ -65,6 +65,10 @@ from core.bounty.h1_derived_assessment_session import (
 from core.bounty.h1_request_pacing import H1RequestPacer
 from core.cortex.execution_policy import CandidateAction, ExecutionPolicy, PolicyExecutor
 from core.epistemic.ledger import EvidenceLedger
+from core.foundry.h1_airtable_research_identity import (
+    AIRTABLE_RESEARCH_EMAIL_POINTER, AIRTABLE_RESEARCH_IDENTITY_FORMAT,
+    airtable_research_identity_context,
+)
 from core.foundry.authorization import AuthorizationDenied, get_envelope
 from core.foundry.vault import PersonaVault
 from core.safety.proof_budget import ProofBudget, endpoint_key
@@ -153,7 +157,7 @@ class OneUseArtifactProfileInput(BaseModel):
     member_handle: str = Field(min_length=1, max_length=128)
     marker: str = Field(min_length=8, max_length=128, repr=False)
     control_body: str = Field(min_length=1, max_length=4096, repr=False)
-    identity_response_format: Literal["val_settings_html", "json_email"] = "val_settings_html"
+    identity_response_format: Literal["val_settings_html", "json_email", "airtable_hydration_cookie"] = "val_settings_html"
     identity_email_pointer: str | None = Field(default=None, max_length=256)
     member_headers: dict[str, str] = Field(default_factory=dict)
     wrong_artifact: PhaseRequestInput
@@ -266,6 +270,12 @@ async def run_one_use_artifact_endpoint(
     profile = req.profile
     if req.reviewed_profile_ref != profile.reference():
         raise HTTPException(status_code=409, detail="one_use_profile_reference_changed")
+    airtable_identity = profile.identity_response_format == AIRTABLE_RESEARCH_IDENTITY_FORMAT
+    if (airtable_identity and (
+            not airtable_research_identity_context(origin=req.target_origin,
+                identity_url=req.identity_url, handle=req.h1_program_handle)
+            or profile.identity_email_pointer != AIRTABLE_RESEARCH_EMAIL_POINTER)):
+        raise HTTPException(status_code=409, detail="one_use_airtable_identity_invalid")
     if not _exact_url(req.identity_url, req.target_origin):
         raise HTTPException(status_code=409, detail="one_use_identity_url_invalid")
     envelope = get_envelope(req.envelope_id)
@@ -465,12 +475,14 @@ async def run_one_use_artifact_endpoint(
             identity_url=req.identity_url, h1_pacer=h1_pacer,
             h1_researcher_username=h1_researcher_username,
             h1_provisioned_identity=h1_snapshot is not None,
+            h1_airtable_identity=airtable_identity, identity_scope_filter=in_scope,
         )
         member_sender = _bound_sender(
             transport, member.persona_id, member_binding.session_id,
             identity_url=req.identity_url, h1_pacer=h1_pacer,
             h1_researcher_username=h1_researcher_username,
             h1_provisioned_identity=h1_snapshot is not None,
+            h1_airtable_identity=airtable_identity, identity_scope_filter=in_scope,
         )
         owner_executor = PolicyExecutor(owner_sender, policy, provenance)
         member_executor = PolicyExecutor(member_sender, policy, provenance)
@@ -563,6 +575,7 @@ async def run_one_use_artifact_endpoint(
                 identity_url=req.identity_url, h1_pacer=h1_pacer,
                 h1_researcher_username=h1_researcher_username,
                 h1_provisioned_identity=h1_snapshot is not None,
+                h1_airtable_identity=airtable_identity, identity_scope_filter=in_scope,
             ), policy, provenance,
         )
         member_recheck = PolicyExecutor(
@@ -571,6 +584,7 @@ async def run_one_use_artifact_endpoint(
                 identity_url=req.identity_url, h1_pacer=h1_pacer,
                 h1_researcher_username=h1_researcher_username,
                 h1_provisioned_identity=h1_snapshot is not None,
+                h1_airtable_identity=airtable_identity, identity_scope_filter=in_scope,
             ), policy, provenance,
         )
 

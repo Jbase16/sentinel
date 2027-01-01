@@ -51,7 +51,9 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -67,6 +69,8 @@ logger = logging.getLogger(__name__)
 
 
 _ENV_STORE_ENV = "SENTINELFORGE_AUTHZ_STORE"
+_PARENT_BINDING = re.compile(r"parent_envelope:([0-9a-f]{32}):([0-9a-f]{64})\Z")
+_MAX_PARENT_DEPTH = 8
 
 
 def _default_store_dir() -> Path:
@@ -236,17 +240,57 @@ class AuthorizationEnvelope:
         return now >= self.expires_at
 
     def context(self, *, now: Optional[float] = None) -> AuthorizationContext:
-        """APPROVED iff attested, unexpired, and has a basis + scope.
-        Otherwise UNAPPROVED."""
-        if (
+        """Approve current signed authority, including any exact signed parent."""
+        current_time = time.time() if now is None else now
+        if self._approved_chain(now=current_time, seen=frozenset()):
+            return AuthorizationContext.APPROVED
+        return AuthorizationContext.UNAPPROVED
+
+    def _approved_chain(self, *, now: float, seen: frozenset[str]) -> bool:
+        if self.envelope_id in seen or len(seen) >= _MAX_PARENT_DEPTH:
+            return False
+        if not (
             self.disclosure_attestation
             and self.signature_is_valid()
             and not self.is_expired(now=now)
             and self.authorization_basis.strip()
             and self.authorized_origins
         ):
-            return AuthorizationContext.APPROVED
-        return AuthorizationContext.UNAPPROVED
+            return False
+        bindings = [token for token in self.authorization_basis.split()
+                    if token.startswith("parent_envelope:")]
+        if not bindings:
+            # Existing root envelopes retain their original approval semantics.
+            return True
+        if len(bindings) != 1 or (match := _PARENT_BINDING.fullmatch(bindings[0])) is None:
+            return False
+        parent_id, signature = match.groups()
+        parent = get_envelope(parent_id)
+        if (parent is None or parent.envelope_id != parent_id
+                or not isinstance(parent.attestation_signature, str)
+                or re.fullmatch(r"[0-9a-f]{64}", parent.attestation_signature) is None):
+            return False
+        if (
+            not hmac.compare_digest(signature, parent.attestation_signature)
+            or self.researcher_identity != parent.researcher_identity
+            or self.target_handle != parent.target_handle
+            or not 0 <= self.max_accounts_per_service <= parent.max_accounts_per_service
+            or not 0 < parent.rate_limit_window_days <= self.rate_limit_window_days
+            or not math.isfinite(self.expires_at) or not math.isfinite(parent.expires_at)
+            or self.expires_at > parent.expires_at
+        ):
+            return False
+        for origin in self.authorized_origins:
+            if origin in parent.authorized_origins:
+                continue
+            # A concrete child origin may narrow a wildcard parent. Unmatched
+            # child wildcards are not interpreted as concrete hostname strings.
+            if not isinstance(origin, str) or "*" in origin:
+                return False
+            normalized = origin if "://" in origin else "https://" + origin
+            if not parent.authorizes_origin(normalized):
+                return False
+        return parent._approved_chain(now=now, seen=seen | {self.envelope_id})
 
     def is_approved(self, *, now: Optional[float] = None) -> bool:
         return self.context(now=now) is AuthorizationContext.APPROVED

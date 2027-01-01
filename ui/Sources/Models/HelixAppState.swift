@@ -837,7 +837,8 @@ public class HelixAppState: ObservableObject {
         authorizationEnvelopeId: String? = nil,
         signupExecutionEnvelopeId: String? = nil,
         identityHeaders: [String: String]? = nil,
-        behavioralOneClick: BehavioralOneClickProfile? = nil
+        behavioralOneClick: BehavioralOneClickProfile? = nil,
+        accountFlow: Bool = false
     ) {
         print("[AppState] startScan invoked target=\(target) mode=\(mode.rawValue)")
         scanStartError = nil
@@ -858,12 +859,13 @@ public class HelixAppState: ObservableObject {
                     authorizationEnvelopeId: authorizationEnvelopeId,
                     signupExecutionEnvelopeId: signupExecutionEnvelopeId,
                     identityHeaders: identityHeaders,
-                    behavioralOneClick: behavioralOneClick
+                    behavioralOneClick: behavioralOneClick,
+                    accountFlow: accountFlow
                 )
                 print("[AppState] apiClient.startScan succeeded")
 
                 // Auto-open target if Ghost Protocol is active
-                if self.isGhostActive,
+                if self.isGhostActive, !accountFlow,
                     behavioralOneClick?.mode.isBoundedAccountless != true,
                     let url = URL(string: target),
                     ["http", "https"].contains(url.scheme?.lowercased())

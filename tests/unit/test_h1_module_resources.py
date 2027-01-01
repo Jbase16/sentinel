@@ -541,7 +541,7 @@ async def test_failing_child_diagnostic_binds_exact_source_and_request_count(mon
 @pytest.mark.parametrize('kwargs', [
     {'source_url': 'https://user:secret@cdn.example.com/a.js'},
     {'source_sha256': 'not a hash'},
-    {'source_bytes': 2 * 1024 * 1024 + 1},
+    {'source_bytes': 8 * 1024 * 1024 + 1},
     {'target_requests_sent': 513},
     {'parse_error_ranges': [(1, 2)] * 9},
     {'source_bytes': 1, 'parse_error_ranges': [(0, 2)]},
@@ -549,3 +549,341 @@ async def test_failing_child_diagnostic_binds_exact_source_and_request_count(mon
 def test_failure_diagnostic_rejects_unbounded_or_invalid_metadata(kwargs):
     with pytest.raises(ValueError):
         modules.H1ModuleResourceError('h1_module_source_syntax_unsupported', **kwargs)
+
+
+def test_large_import_catalog_is_explicit_and_does_not_change_legacy_parser_budget():
+    source = b''.join(f'import "./part-{index}.js";'.encode() for index in range(653))
+    source += b'import("./deferred.js");'
+    with pytest.raises(modules.H1ModuleResourceError, match='resource_limit'):
+        modules.parse_module_imports(source, module_url=RESOURCE)
+    parsed = modules.parse_module_imports(
+        source, module_url=RESOURCE, catalog_limit=modules.MAX_MODULE_CATALOG,
+    )
+    assert len(parsed['static_dependencies']) == 653
+    assert len(parsed['deferred_dependencies']) == 1
+    assert len(parsed['dependencies']) == 654
+    for limit in [True, 0, modules.MAX_MODULE_CATALOG + 1]:
+        with pytest.raises(modules.H1ModuleResourceError, match='catalog_limit_invalid'):
+            modules.parse_module_imports(source, module_url=RESOURCE, catalog_limit=limit)
+
+
+@pytest.mark.asyncio
+async def test_large_graph_resumes_private_checkpoints_without_refetch_or_partial_graph(monkeypatch):
+    snapshot = _snapshot(monkeypatch)
+    root_body = b''.join(f'import "./part-{index}.js";'.encode() for index in range(653))
+    root_body += b'import("./deferred.js"); export * from "https://cdn.vendor.com/outside.js";'
+    sent, checkpoints = [], []
+
+    def handler(request):
+        sent.append(str(request.url))
+        assert request.method == 'GET'
+        assert request.headers['X-HackerOne-Research'] == 'owned_researcher'
+        assert all(key not in request.headers for key in ('cookie', 'authorization', 'x-private', 'referer'))
+        assert checkpoints[-1]['status'] == 'in_flight'
+        assert checkpoints[-1]['in_flight_url'] == str(request.url)
+        assert checkpoints[-1]['target_requests_sent'] == len(sent)
+        return httpx.Response(200, headers={'content-type': 'text/javascript', 'set-cookie': 'private=secret'},
+                              content=root_body if str(request.url) == RESOURCE else b'export const ready=1;')
+
+    state = None
+    batches = []
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), auth=('private', 'password'),
+        headers={'X-Private': 'secret'}, cookies={'private': 'secret'}, follow_redirects=True,
+    ) as client:
+        for _ in range(6):
+            result = await modules.observe_native_module_graph_batch(
+                manifest=_manifest(snapshot.required_basis_marker), snapshot=snapshot,
+                researcher_username='owned_researcher', pacer=_Pacer(), client=client,
+                authorize_request=lambda: None, checkpoint=checkpoints.append, state=state,
+            )
+            state = json.loads(json.dumps(result['state']))
+            batches.append(result['batch_requests_sent'])
+            if not result['complete']:
+                assert result['graph'] is None
+                assert state['status'] == 'ready' and state['pending_urls']
+        assert result['complete'] and state['status'] == 'complete'
+        assert batches == [128, 128, 128, 128, 128, 14]
+        assert len(sent) == len(set(sent)) == 654
+        graph = result['graph']
+        assert graph['target_requests_sent'] == 654
+        assert len(graph['module_sources']) == 654
+        assert len(graph['resource_candidates']) == 656
+        assert not any(url.endswith(('/deferred.js', '/outside.js')) for url in sent)
+        assert not state['pending_urls']
+        assert 'export const ready' not in json.dumps(state)
+        completed = await modules.observe_native_module_graph_batch(
+            manifest=_manifest(snapshot.required_basis_marker), snapshot=snapshot,
+            researcher_username='owned_researcher', pacer=_Pacer(), client=client,
+            authorize_request=lambda: None, checkpoint=checkpoints.append, state=state,
+        )
+    assert completed['graph'] == graph and completed['batch_requests_sent'] == 0
+    assert len(sent) == 654
+
+
+async def _single_source_checkpoint(monkeypatch):
+    snapshot = _snapshot(monkeypatch)
+    monkeypatch.setattr(modules, 'MAX_GRAPH_BATCH_REQUESTS', 1)
+    checkpoints = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(
+        200, headers={'content-type': 'text/javascript'}, content=b'import "./child.js";',
+    ))) as client:
+        result = await modules.observe_native_module_graph_batch(
+            manifest=_manifest(snapshot.required_basis_marker), snapshot=snapshot,
+            researcher_username='owned_researcher', pacer=_Pacer(), client=client,
+            authorize_request=lambda: None, checkpoint=checkpoints.append,
+        )
+    return snapshot, result['state'], checkpoints
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fault', [
+    'context', 'frontier', 'requests', 'bytes', 'unresolved', 'source_hash',
+    'source_order', 'dependency_membership', 'duplicate_dependency', 'extra_key', 'status',
+])
+async def test_batch_rejects_changed_private_checkpoint_before_traffic(monkeypatch, fault):
+    snapshot, state, _ = await _single_source_checkpoint(monkeypatch)
+    if fault == 'context':
+        state['context_sha256'] = '0' * 64
+    elif fault == 'frontier':
+        state['pending_urls'] = [RESOURCE]
+    elif fault == 'requests':
+        state['target_requests_sent'] += 1
+    elif fault == 'bytes':
+        state['total_bytes'] += 1
+    elif fault == 'unresolved':
+        state['unresolved_dynamic_imports'] += 1
+    elif fault == 'source_hash':
+        state['module_sources'][0]['sha256'] = 'invalid'
+    elif fault == 'source_order':
+        state['module_sources'][0]['url'] = state['pending_urls'][0]
+    elif fault == 'dependency_membership':
+        state['module_sources'][0]['static_dependencies'] = []
+    elif fault == 'duplicate_dependency':
+        state['module_sources'][0]['dependencies'] *= 2
+    elif fault == 'status':
+        state['status'] = []
+    else:
+        state['untrusted'] = True
+    sent = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: sent.append(request))) as client:
+        with pytest.raises(modules.H1ModuleResourceError, match='checkpoint_invalid'):
+            await modules.observe_native_module_graph_batch(
+                manifest=_manifest(snapshot.required_basis_marker), snapshot=snapshot,
+                researcher_username='owned_researcher', pacer=_Pacer(), client=client,
+                authorize_request=lambda: None, checkpoint=lambda value: None, state=state,
+            )
+    assert sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fault', ['redirect', 'html', 'syntax', 'transport', 'expired'])
+async def test_failed_or_uncertain_batch_checkpoint_never_replays_automatically(monkeypatch, fault):
+    snapshot = _snapshot(monkeypatch)
+    checkpoints, sent = [], []
+    expired = False
+
+    def authorize():
+        if expired:
+            raise AuthorizationDenied('owned grant expired')
+
+    def handler(request):
+        nonlocal expired
+        sent.append(str(request.url))
+        if fault == 'transport':
+            raise httpx.ConnectError('private details', request=request)
+        if fault == 'redirect':
+            return httpx.Response(302, headers={'location': 'https://cdn.vendor.com/redirect.js'})
+        expired = fault == 'expired'
+        return httpx.Response(200, headers={'content-type': 'text/html' if fault == 'html' else 'text/javascript'},
+                              content=b'const PRIVATE = ;' if fault == 'syntax' else b'export const ready=1;')
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(AuthorizationDenied if fault == 'expired' else modules.H1ModuleResourceError):
+            await modules.observe_native_module_graph_batch(
+                manifest=_manifest(snapshot.required_basis_marker), snapshot=snapshot,
+                researcher_username='owned_researcher', pacer=_Pacer(), client=client,
+                authorize_request=authorize, checkpoint=checkpoints.append,
+            )
+        assert checkpoints[-1]['status'] == 'in_flight'
+        assert checkpoints[-1]['target_requests_sent'] == 1
+        assert checkpoints[-1]['module_sources'] == []
+        expired = False
+        with pytest.raises(modules.H1ModuleResourceError, match='dispatch_uncertain'):
+            await modules.observe_native_module_graph_batch(
+                manifest=_manifest(snapshot.required_basis_marker), snapshot=snapshot,
+                researcher_username='owned_researcher', pacer=_Pacer(), client=client,
+                authorize_request=authorize, checkpoint=checkpoints.append, state=checkpoints[-1],
+            )
+    assert sent == [RESOURCE]
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_storage_failure_prevents_dispatch(monkeypatch):
+    snapshot = _snapshot(monkeypatch)
+    sent = []
+
+    def checkpoint(state):
+        if state['status'] == 'in_flight':
+            raise OSError('private checkpoint storage failed')
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: sent.append(request))) as client:
+        with pytest.raises(OSError, match='storage failed'):
+            await modules.observe_native_module_graph_batch(
+                manifest=_manifest(snapshot.required_basis_marker), snapshot=snapshot,
+                researcher_username='owned_researcher', pacer=_Pacer(), client=client,
+                authorize_request=lambda: None, checkpoint=checkpoint,
+            )
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_batch_pacing_deadline_returns_only_unreviewable_progress(monkeypatch):
+    snapshot = _snapshot(monkeypatch)
+    monkeypatch.setattr(modules, 'MAX_GRAPH_BATCH_SECONDS', 0.02)
+    monkeypatch.setattr(modules, '_REQUEST_SECONDS', 0.005)
+    pacer = _Pacer()
+
+    async def slow_pacing():
+        await asyncio.sleep(1)
+
+    monkeypatch.setattr(pacer, 'before_request', slow_pacing)
+    sent = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: sent.append(request))) as client:
+        result = await modules.observe_native_module_graph_batch(
+            manifest=_manifest(snapshot.required_basis_marker), snapshot=snapshot,
+            researcher_username='owned_researcher', pacer=pacer, client=client,
+            authorize_request=lambda: None, checkpoint=lambda value: None,
+        )
+    assert not result['complete'] and result['graph'] is None
+    assert result['state']['status'] == 'ready'
+    assert result['batch_requests_sent'] == 0 and sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('limit,error', [
+    ('MAX_GRAPH_REQUESTS', 'request_limit'), ('MAX_MODULE_CATALOG', 'resource_limit'),
+    ('MAX_MODULE_BYTES', 'source_too_large'), ('MAX_GRAPH_BYTES', 'byte_limit'),
+    ('MAX_MODULE_METADATA_BYTES', 'metadata_limit'),
+])
+async def test_batch_still_enforces_independent_total_bounds(monkeypatch, limit, error):
+    snapshot = _snapshot(monkeypatch)
+    monkeypatch.setattr(modules, limit, 1)
+    sent = []
+
+    def handler(request):
+        sent.append(str(request.url))
+        return httpx.Response(200, headers={'content-type': 'text/javascript'},
+                              content=b'import "./child.js"; import "./other.js";')
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(modules.H1ModuleResourceError, match=error):
+            await modules.observe_native_module_graph_batch(
+                manifest=_manifest(snapshot.required_basis_marker), snapshot=snapshot,
+                researcher_username='owned_researcher', pacer=_Pacer(), client=client,
+                authorize_request=lambda: None, checkpoint=lambda value: None,
+            )
+    assert sent == [RESOURCE]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('batched', [False, True])
+@pytest.mark.parametrize('oversize', [False, True])
+async def test_streamed_large_bundle_accepts_over_two_mib_and_rejects_over_eight(monkeypatch, batched, oversize):
+    snapshot = _snapshot(monkeypatch)
+    # A real large, valid bundle must pass parsing; compressed response headers
+    # cannot make an over-limit decoded source become accepted graph evidence.
+    padding = (8 if oversize else 3) * 1024 * 1024
+    body = b'/*' + b'x' * padding + b'*/ export const ready = true;'
+    encoded = gzip.compress(body)
+    sent, checkpoints = [], []
+
+    class Stream(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            for offset in range(0, len(encoded), 1024):
+                yield encoded[offset:offset + 1024]
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = Stream()
+
+    def handle(request):
+        sent.append(str(request.url))
+        assert request.method == 'GET'
+        assert request.headers['X-HackerOne-Research'] == 'owned_researcher'
+        assert all(key not in request.headers for key in ('cookie', 'authorization', 'referer', 'x-private'))
+        return httpx.Response(200, headers={
+            'content-type': 'text/javascript', 'content-encoding': 'gzip',
+            'content-length': str(len(encoded)),
+        }, stream=stream)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), auth=('private', 'secret'),
+        cookies={'private': 'secret'}, headers={'X-Private': 'secret'}, follow_redirects=True,
+    ) as client:
+        arguments = dict(
+            manifest=_manifest(snapshot.required_basis_marker), snapshot=snapshot,
+            researcher_username='owned_researcher', pacer=_Pacer(), client=client,
+            authorize_request=lambda: None,
+        )
+        collector = modules.observe_native_module_graph
+        if batched:
+            collector = modules.observe_native_module_graph_batch
+            arguments['checkpoint'] = checkpoints.append
+        if oversize:
+            with pytest.raises(modules.H1ModuleResourceError) as caught:
+                await collector(**arguments)
+            assert str(caught.value) == 'h1_module_source_too_large'
+            assert caught.value.diagnostic['target_requests_sent'] == 1
+            assert 'source_sha256' not in caught.value.diagnostic
+            assert 'source_bytes' not in caught.value.diagnostic
+            if batched:
+                assert checkpoints[-1]['status'] == 'in_flight'
+                assert checkpoints[-1]['module_sources'] == []
+                assert checkpoints[-1]['total_bytes'] == 0
+        else:
+            result = await collector(**arguments)
+            graph = result['graph'] if batched else result
+            assert graph['total_bytes'] == len(body) > 2 * 1024 * 1024
+            assert graph['module_sources'][0]['sha256'] == hashlib.sha256(body).hexdigest()
+            assert graph['target_requests_sent'] == 1
+            if batched:
+                assert result['complete'] and checkpoints[-1]['status'] == 'complete'
+    assert sent == [RESOURCE] and stream.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', [None, 'candidate', 'joint_count', 'joint_source_order'])
+async def test_pure_completed_graph_validation_reconstructs_private_frontier(monkeypatch, change):
+    snapshot = _snapshot(monkeypatch)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(
+        200, headers={'content-type': 'text/javascript'}, content=b'export const ready=1;',
+    ))) as client:
+        result = await modules.observe_native_module_graph_batch(
+            manifest=_manifest(snapshot.required_basis_marker), snapshot=snapshot,
+            researcher_username='owned_researcher', pacer=_Pacer(), client=client,
+            authorize_request=lambda: None, checkpoint=lambda state: None,
+        )
+    state, graph = json.loads(json.dumps([result['state'], result['graph']]))
+    if change == 'candidate':
+        graph['resource_candidates'].append({
+            'url': 'https://static.example.test/not-observed.js', 'resource_type': 'script', 'top_page_url': SOURCE,
+        })
+        material = {key: value for key, value in graph.items()
+                    if key not in {'graph_sha256', 'total_bytes', 'target_requests_sent'}}
+        graph['graph_sha256'] = hashlib.sha256(json.dumps(material, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    elif change == 'joint_count':
+        graph['target_requests_sent'] += 1
+        state['target_requests_sent'] += 1
+    elif change == 'joint_source_order':
+        graph['module_sources'][0]['url'] = state['module_sources'][0]['url'] = 'https://static.example.test/not-observed.js'
+    kwargs = dict(manifest=_manifest(snapshot.required_basis_marker), snapshot=snapshot,
+                  researcher_username='owned_researcher', state=state, graph=graph)
+    if change is None:
+        assert modules.validate_completed_module_graph(**kwargs) == graph
+    else:
+        with pytest.raises(modules.H1ModuleResourceError):
+            modules.validate_completed_module_graph(**kwargs)

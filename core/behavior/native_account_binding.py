@@ -15,6 +15,11 @@ from urllib.parse import urlsplit
 
 from core.base.scope import canonical_origin
 from core.cortex.execution_policy import CandidateAction, DENIED_STATUS, PolicyExecutor
+from core.foundry.h1_airtable_identity import MAX_AIRTABLE_IDENTITY_BYTES
+from core.foundry.h1_airtable_research_identity import (
+    AIRTABLE_RESEARCH_EMAIL_POINTER, AIRTABLE_RESEARCH_IDENTITY_FORMAT,
+    AIRTABLE_RESEARCH_ORIGIN, expected_airtable_control, verified_airtable_email,
+)
 from core.foundry.vault import ResearchPersona
 from core.safety.provenance import body_hash
 
@@ -109,7 +114,7 @@ async def verify_native_persona_accounts(
     peer_persona: ResearchPersona,
     source_executor: PolicyExecutor,
     peer_executor: PolicyExecutor,
-    response_format: Literal["val_settings_html", "json_email"] = "val_settings_html",
+    response_format: Literal["val_settings_html", "json_email", "airtable_hydration_cookie"] = "val_settings_html",
     email_pointer: str | None = None,
     require_anonymous_denial: bool = False,
 ) -> NativePersonaAccountBinding:
@@ -152,7 +157,13 @@ async def verify_native_persona_accounts(
                 or any(ord(character) < 32 for character in email_pointer)
             )
         )
-        or response_format not in {"val_settings_html", "json_email"}
+        or (response_format == AIRTABLE_RESEARCH_IDENTITY_FORMAT and (
+            target_origin != AIRTABLE_RESEARCH_ORIGIN
+            or identity_url != AIRTABLE_RESEARCH_ORIGIN + "/"
+            or email_pointer != AIRTABLE_RESEARCH_EMAIL_POINTER
+            or require_anonymous_denial is not True
+        ))
+        or response_format not in {"val_settings_html", "json_email", AIRTABLE_RESEARCH_IDENTITY_FORMAT}
         or not isinstance(source_persona, ResearchPersona)
         or not isinstance(peer_persona, ResearchPersona)
         or not isinstance(source_executor, PolicyExecutor)
@@ -181,13 +192,15 @@ async def verify_native_persona_accounts(
         )
         if require_anonymous_denial:
             try:
-                anonymous_status, _ = await executor.send_action(
+                anonymous_status, anonymous_body = await executor.send_action(
                     action, headers={}, omit_credentials=True,
                     provisioned_identity_verification=True,
                 )
             except Exception as exc:
                 raise NativeAccountBindingDenied("native_account_identity_unavailable") from exc
-            if anonymous_status not in {401, 403}:
+            if (not expected_airtable_control(anonymous_status, anonymous_body)
+                if response_format == AIRTABLE_RESEARCH_IDENTITY_FORMAT
+                else anonymous_status not in {401, 403}):
                 raise NativeAccountBindingDenied(
                     "native_account_identity_public_or_unproven"
                 )
@@ -210,13 +223,19 @@ async def verify_native_persona_accounts(
                 else "native_account_identity_unavailable"
             )
             raise NativeAccountBindingDenied(reason)
-        if status != 200 or not isinstance(body, str) or len(body) > 32768:
+        limit = MAX_AIRTABLE_IDENTITY_BYTES if response_format == AIRTABLE_RESEARCH_IDENTITY_FORMAT else 32768
+        if (status != 200 or not isinstance(body, str) or len(body) > limit
+                or response_format == AIRTABLE_RESEARCH_IDENTITY_FORMAT
+                and len(body.encode("utf-8")) > limit):
             raise NativeAccountBindingDenied("native_account_identity_unavailable")
         if response_format == "val_settings_html":
             parser = _SettingsEmailParser()
             parser.feed(body)
             parser.close()
             emails = parser.emails
+        elif response_format == AIRTABLE_RESEARCH_IDENTITY_FORMAT:
+            selected = verified_airtable_email(body)
+            emails = [selected] if selected is not None else []
         else:
             selected = _json_email(body, email_pointer or "")
             emails = [selected] if selected is not None else []

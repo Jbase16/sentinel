@@ -156,9 +156,39 @@ def test_large_exact_module_manifest_keeps_count_and_serialized_byte_bounds():
         for i in range(MAX_NATIVE_RESOURCES)
     ]
     manifest = _manifest() | {"resources": resources}
-    assert len(validate_native_resource_manifest(manifest)["resources"]) == 512
+    assert len(validate_native_resource_manifest(manifest)["resources"]) == 2048
     for item in resources:
         item["url"] += "?version=" + "a" * 400
+    with pytest.raises(ValueError, match="too_large"):
+        validate_native_resource_manifest(manifest)
+
+
+def test_large_manifest_exact_byte_boundary_and_signed_last_resource(monkeypatch):
+    snapshot = _snapshot(monkeypatch)
+    manifest = _manifest(snapshot.required_basis_marker)
+    manifest["resources"] = [
+        {"url": f"https://static.example.test/chunk-{i}.js", "resource_type": "script", "top_page_url": SOURCE}
+        for i in range(MAX_NATIVE_RESOURCES)
+    ]
+    def encoded():
+        return json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    remaining = 1024 * 1024 - len(encoded())
+    for item in manifest["resources"]:
+        padding = min(remaining, 1024)
+        item["url"] += "a" * padding
+        remaining -= padding
+    assert remaining == 0 and len(encoded()) == 1024 * 1024
+    digest = native_resource_manifest_digest(manifest)
+    envelope = _envelope(snapshot, token=digest)
+    assert authorize_native_resource_manifest(manifest, snapshot, envelope) == manifest
+    assert not snapshot.admit(envelope).allows(manifest["resources"][-1]["url"])
+
+    changed = copy.deepcopy(manifest)
+    changed["resources"][-1]["url"] = changed["resources"][-1]["url"].replace(".js", ".ts")
+    with pytest.raises(ValueError, match="not_authorized"):
+        authorize_native_resource_manifest(changed, snapshot, envelope)
+    manifest["resources"][0]["url"] += "a"
+    assert len(encoded()) == 1024 * 1024 + 1
     with pytest.raises(ValueError, match="too_large"):
         validate_native_resource_manifest(manifest)
 
