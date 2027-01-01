@@ -1548,6 +1548,79 @@ async def test_persona_observation_callback_failure_stops_hook_and_removes_file(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["completed", "failed", "cancelled"])
+async def test_persona_observation_awaits_recorded_action_and_drains_it_before_cleanup(
+    monkeypatch, tmp_path, outcome,
+):
+    commands = []
+    action_started = asyncio.Event()
+    allow_action = asyncio.Event()
+    action_finished = asyncio.Event()
+    effects = []
+    capture_store = tmp_path / "captures"
+    monkeypatch.setenv("SENTINELFORGE_CAPTURE_STORE", str(capture_store))
+
+    async def session_binding(persona_id):
+        return driver.PersonaSessionBinding(
+            persona_id=persona_id, session_id="native-session",
+            current_url="https://api.example.test/app",
+        )
+
+    async def send_command(payload, timeout=30.0):
+        if payload["command"] == "stop_network_capture":
+            assert action_finished.is_set(), "capture ended while its action was still running"
+        commands.append(payload["command"])
+        return "ok"
+
+    async def recorded_action():
+        assert commands == ["start_network_capture"]
+        action_started.set()
+        try:
+            await allow_action.wait()
+            if outcome == "failed":
+                raise RuntimeError("recorded action failed")
+            effects.append("recorded-action")
+            driver._handle_node_event("recorded_action", {
+                "event": "recorded_action", "action": {
+                    "action": "network_capture", "persona_id": SOURCE_PERSONA_ID,
+                    "capture_session": driver.ACTIVE_CAPTURE_SESSION_ID,
+                    "type": "fetch", "method": "GET",
+                    "url": "https://api.example.test/private",
+                    "response_status": 200, "response_body": "recorded effect",
+                },
+            })
+        finally:
+            action_finished.set()
+
+    monkeypatch.setattr(driver, "persona_session_binding", session_binding)
+    monkeypatch.setattr(driver.node_manager, "send_command", send_command)
+    capture = asyncio.create_task(driver.capture_persona_observation(
+        target_url="https://api.example.test/app", persona_id=SOURCE_PERSONA_ID,
+        dwell_seconds=0.1, on_started=recorded_action,
+    ))
+    await asyncio.wait_for(action_started.wait(), timeout=2)
+    assert not capture.done() and commands == ["start_network_capture"]
+    if outcome == "cancelled":
+        capture.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await capture
+    else:
+        allow_action.set()
+        if outcome == "failed":
+            with pytest.raises(RuntimeError, match="recorded action failed"):
+                await capture
+        else:
+            assert (await capture).session_id == "native-session"
+    allow_action.set()
+    await asyncio.sleep(0)
+    assert action_finished.is_set()
+    assert effects == (["recorded-action"] if outcome == "completed" else [])
+    assert commands == ["start_network_capture", "stop_network_capture"]
+    assert driver.ACTIVE_CAPTURE_OWNER_ID is None and driver.ACTIVE_CAPTURE_PATH is None
+    assert not list(capture_store.glob("*.jsonl"))
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("record_url", [None, 42, "https://api.example.test:bad/app"])
 async def test_persona_observation_refuses_malformed_record_url_and_cleans_up(
     monkeypatch, tmp_path, record_url,

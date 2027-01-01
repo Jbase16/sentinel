@@ -32,7 +32,7 @@ from tests.acceptance.test_val_h1_scan_bound_native import (
 )
 
 
-def _configure(client, marker, *, research_mode=None):
+def _configure(client, marker, *, research_mode=None, recorded_research=None):
     signup_id, login_id = uuid.uuid4().hex, uuid.uuid4().hex
     signup = _recipe(HANDLE, signup_id)
     signup["provenance"].update({
@@ -61,10 +61,20 @@ def _configure(client, marker, *, research_mode=None):
     }
     for recipe in (signup, login):
         _checked(client, "POST", "/v1/foundry/recipes", {"recipe": recipe})
+    workflows = ["h1_account_acquisition", "behavioral_object_authorization"]
+    authorization_basis = "Owned VAL " + marker
+    if recorded_research is not None:
+        review = _checked(client, "POST", "/v1/foundry/recorded-research-review", {
+            "program_handle": HANDLE, "origin": ORIGIN,
+            "recorded_research": recorded_research,
+        })
+        recorded_research = review["recorded_research"]
+        authorization_basis += " " + review["authorization_marker"]
+        workflows.append(review["workflow"])
     grant = _checked(client, "POST", "/v1/foundry/envelopes", {
         "researcher_identity": "val_s24_researcher", "target_handle": HANDLE,
-        "authorized_origins": [ORIGIN], "authorization_basis": "Owned VAL " + marker,
-        "allowed_workflows": ["h1_account_acquisition", "behavioral_object_authorization"],
+        "authorized_origins": [ORIGIN], "authorization_basis": authorization_basis,
+        "allowed_workflows": workflows,
         "disclosure_attestation": True, "max_accounts_per_service": 2,
         "legal_posture": "synthetic owned local lab", "ttl_days": 1,
     })
@@ -78,15 +88,17 @@ def _configure(client, marker, *, research_mode=None):
     }
     if research_mode is not None:
         profile["research_mode"] = research_mode
+    if recorded_research is not None:
+        profile["recorded_research"] = recorded_research
     return _checked(client, "POST", "/v1/foundry/target-account-profiles", profile)
 
 
-def _scan(client, mail, target, vault):
+def _scan(client, mail, target, vault, *, timeout_seconds=180):
     started = _checked(client, "POST", "/v1/scans/start", {
         "target": ORIGIN + "/settings", "mode": "bug_bounty", "account_flow": True,
     })
     resolved = set()
-    deadline = time.monotonic() + 180
+    deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
         challenges = client.get("/v1/foundry/challenges")
         challenges.raise_for_status()

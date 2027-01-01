@@ -2935,6 +2935,7 @@ async def begin_scan_logic(req: ScanRequest) -> str:
         async def _runner() -> None:
             start_time = time.time()
             tool_outcomes = {"attempted": 0, "succeeded": 0, "failed": 0}
+            original_witness_persisted = False
             try:
                 if account_flow_plan is not None:
                     from core.server.h1_account_flow import execute_account_flow
@@ -4091,6 +4092,38 @@ async def begin_scan_logic(req: ScanRequest) -> str:
                             exc_info=True,
                         )
 
+                if (account_flow_plan is not None
+                        and getattr(account_flow_plan.profile, "recorded_research", None) is not None):
+                    from core.server.h1_recorded_research import run_recorded_research
+
+                    # Initial research consumes a completed immutable witness.
+                    # Keep outward scan status running until its continuation
+                    # ends, and preserve this row if later actions fail.
+                    session.status = "completed"
+                    session.end_time = time.time()
+                    db = Database.instance()
+                    await db.init()
+                    await db.blackbox.enqueue(db._save_session_impl, session.to_dict())
+                    await db.blackbox.flush()
+                    original_witness_persisted = True
+                    state.scan_state["account_flow"]["recorded_research"] = {"status": "running"}
+                    try:
+                        result = await run_recorded_research(
+                            plan=account_flow_plan, session=session,
+                            scope_filter=_behavioral_scan_scope_authorizer(session),
+                            cancel_requested=state.cancel_requested,
+                        )
+                    except BaseException as exc:
+                        reason = getattr(exc, "detail", str(exc))
+                        if not isinstance(reason, str) or not re.fullmatch(r"[a-z0-9_]{1,160}", reason):
+                            reason = "recorded_research_incomplete"
+                        state.scan_state["account_flow"]["recorded_research"] = {
+                            "status": "cancelled" if isinstance(exc, asyncio.CancelledError) else "incomplete",
+                            "reason": reason, "source_scan_id": session.id,
+                        }
+                        raise
+                    state.scan_state["account_flow"]["recorded_research"] = result
+
                 state.scan_state["status"] = "completed"
                 state.scan_state["finished_at"] = datetime.now(timezone.utc).isoformat()
 
@@ -4114,8 +4147,9 @@ async def begin_scan_logic(req: ScanRequest) -> str:
 
             except asyncio.CancelledError:
                 state.scan_state["status"] = "cancelled"
-                session.status = "cancelled"
-                session.end_time = time.time()
+                if not original_witness_persisted:
+                    session.status = "cancelled"
+                    session.end_time = time.time()
                 duration = time.time() - start_time
                 event_bus.emit_scan_completed("cancelled", len(session.findings.get_all()), duration, scan_id=session.id)
 
@@ -4130,8 +4164,9 @@ async def begin_scan_logic(req: ScanRequest) -> str:
 
             except Exception as e:
                 state.scan_state["status"] = "error"
-                session.status = "error"
-                session.end_time = time.time()
+                if not original_witness_persisted:
+                    session.status = "error"
+                    session.end_time = time.time()
                 logger.error(f"Scan error: {e}", exc_info=True)
                 payload = {"error": str(e), "target": req.target, "scan_id": session.id}
                 if isinstance(e, SentinelError):

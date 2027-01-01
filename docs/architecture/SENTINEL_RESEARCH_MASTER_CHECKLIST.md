@@ -484,6 +484,15 @@ lab-attested guided composition; the harness supplies the operator actions and
 synthetic H1 scope. Full report continuation after reuse/recovery and autonomous
 unfamiliar-site workflow discovery are not claimed by these two cases.
 
+The [production recorded-research acceptance](H1_RECORDED_RESEARCH_ACCEPTANCE_2027-01-01.md)
+then moves the initial create/issue/member-read and owner-baseline/retire/absence
+actions into the URL scan itself. Both VAL twins execute that reviewed sequence
+with their acquired accounts, retain one original-scan lead, and verify cleanup
+before scan completion. The test no longer supplies those six actions. Existing
+guided continuation from those production-created leads still produces one
+confirmed draft report for the vulnerable twin and zero for the secure twin;
+the later exemplar/profile-review/proof actions remain guided in this slice.
+
 The [owned VAL S25 native experiment](VAL_S25_ONE_USE_EXPERIMENT_NATIVE_2026-12-04.md)
 now demonstrates the separate one-use path: a captured first read, ten governed
 control/replay/cleanup actions, independent receipts on both twins, and one

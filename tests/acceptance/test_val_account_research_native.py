@@ -2,8 +2,10 @@
 
 HackerOne snapshots are synthetic for owned VAL. Signup, browser capture,
 guided lifecycle actions, proof, promotion, report lookup, and cleanup are real.
-The existing guided controls are exercised by the test as an operator; this is
-integrated guided proof, not an autonomous discovery claim.
+The recorded-action cases let the URL scan execute the initial six actions and
+verify retirement. Later exemplar/proof controls remain test-operated, as do
+the initial actions in the original account-integration cases. Neither variant
+claims autonomous discovery of an unfamiliar site's workflow.
 """
 from __future__ import annotations
 
@@ -30,14 +32,39 @@ from tests.acceptance.test_val_account_flow_native import (
 )
 from tests.acceptance.test_val_foundry_signup_native import _labkit
 from tests.acceptance.test_val_h1_scan_bound_native import (
-    GUIDED_PAGE, HANDLE, IDENTITY, ORIGIN, _app_pids, _checked, _envelope,
+    ACTION_SELECTOR, EXEMPLAR_PAGE, GUIDED_PAGE, HANDLE, IDENTITY, ORIGIN,
+    _app_pids, _checked, _envelope, _initial_retirement_selection,
     _free_port, _frontmost, _observe_with_native_click, _prove_from_lead,
     _retire_initial_lead, _synthetic_h1,
 )
 from tests.acceptance.test_val_s24_derived_artifact_native import SEED, _product_client
 
 
-def _research(client, loop, admin, ca_cert, vault, terminal, marker, evidence_dir):
+def _recorded_workflow():
+    phases = []
+    for phase, actor, page in (
+        ("create", "owner", GUIDED_PAGE + "create"),
+        ("issue", "owner", GUIDED_PAGE + "issue"),
+        ("baseline", "member", GUIDED_PAGE + "baseline"),
+        ("owner_baseline", "owner", EXEMPLAR_PAGE + "owner-baseline"),
+        ("retire", "owner", EXEMPLAR_PAGE + "initial-retire"),
+        ("owner_absence", "owner", EXEMPLAR_PAGE + "owner-absence"),
+    ):
+        phases.append({"phase": phase, "actor": actor, "steps": [
+            {"kind": "navigate", "url": page,
+             "metadata": {"query_bindings": {"peer_email": "peer:email"}}},
+            {"kind": "wait_for", "selector": {"by": "css", "value": ACTION_SELECTOR},
+             "timeout_s": 10},
+            {"kind": "click", "selector": {"by": "css", "value": ACTION_SELECTOR}},
+        ]})
+    return {"phases": phases, "retirement_selection": _initial_retirement_selection()}
+
+
+def _forbid_test_action(*_args, **_kwargs):
+    raise AssertionError("The production URL scan must execute its own recorded research actions")
+
+
+def _research(client, loop, admin, ca_cert, vault, terminal, marker, evidence_dir, *, production_initial=False):
     from core.behavior.active import CONTROLLED_WORKFLOW
     from core.data.db import Database
     from core.server.routers import driver, h1_derived_guided_capture as guided
@@ -82,29 +109,38 @@ def _research(client, loop, admin, ca_cert, vault, terminal, marker, evidence_di
 
     before = asyncio.run_coroutine_threadsafe(bindings(), loop).result(15)
     assert len(set(before.values())) == 2
-    begun = _checked(client, "POST", "/v1/foundry/h1-derived-guided-capture-start", {
-        "envelope_id": _envelope(client, marker, people, [CONTROLLED_WORKFLOW])["envelope_id"],
-        "capture_role": "initial_scan_lead", "h1_program_handle": HANDLE,
-        "identity_url": IDENTITY, "owner_persona_id": people["owner"],
-        "member_persona_id": people["member"], "source_scan_id": scan_id,
-        "source_scan_envelope_id": source_envelope_id,
-    })
-    ref = begun["session_ref"]
-    for index, (actor, phase) in enumerate((
-        ("owner", "create"), ("owner", "issue"), ("member", "baseline"),
-    )):
-        _observe_with_native_click(
-            client, route="/v1/foundry/h1-derived-guided-capture-observe-phase",
-            session_ref=ref, phase_index=index, persona_id=people[actor],
-            page=page_for(actor, GUIDED_PAGE + phase), loop=loop, sessions=guided._SESSIONS,
-        )
-    retained = _checked(client, "POST", "/v1/foundry/h1-derived-guided-capture-finish", {"session_ref": ref})
+    if production_initial:
+        continuation = terminal["account_flow"]["recorded_research"]
+        assert continuation["status"] == "completed"
+        assert continuation["cleanup_verified"] is True
+        assert continuation["completed_phase_count"] == 6
+    else:
+        begun = _checked(client, "POST", "/v1/foundry/h1-derived-guided-capture-start", {
+            "envelope_id": _envelope(client, marker, people, [CONTROLLED_WORKFLOW])["envelope_id"],
+            "capture_role": "initial_scan_lead", "h1_program_handle": HANDLE,
+            "identity_url": IDENTITY, "owner_persona_id": people["owner"],
+            "member_persona_id": people["member"], "source_scan_id": scan_id,
+            "source_scan_envelope_id": source_envelope_id,
+        })
+        ref = begun["session_ref"]
+        for index, (actor, phase) in enumerate((
+            ("owner", "create"), ("owner", "issue"), ("member", "baseline"),
+        )):
+            _observe_with_native_click(
+                client, route="/v1/foundry/h1-derived-guided-capture-observe-phase",
+                session_ref=ref, phase_index=index, persona_id=people[actor],
+                page=page_for(actor, GUIDED_PAGE + phase), loop=loop, sessions=guided._SESSIONS,
+            )
+        retained = _checked(client, "POST", "/v1/foundry/h1-derived-guided-capture-finish", {"session_ref": ref})
     lead_state = _checked(client, "GET", f"/v1/scans/sessions/{scan_id}/h1-guided-leads")
     assert lead_state["status"] == "lead_retained" and len(lead_state["leads"]) == 1
-    assert lead_state["leads"][0]["candidate_id"] == retained["candidate_id"]
-    assert lead_state["cleanup_obligation"]["state"] == "open"
     lead = {key: lead_state["leads"][0][key] for key in ("scan_id", "capture_ref", "candidate_id")}
-    _retire_initial_lead(client, loop, people, marker, lead, page_for=page_for)
+    if production_initial:
+        assert continuation["original_scan_lead"] == lead
+    else:
+        assert lead_state["leads"][0]["candidate_id"] == retained["candidate_id"]
+        assert lead_state["cleanup_obligation"]["state"] == "open"
+        _retire_initial_lead(client, loop, people, marker, lead, page_for=page_for)
     retired = _checked(client, "GET", f"/v1/scans/sessions/{scan_id}/h1-guided-leads")
     assert retired["cleanup_obligation"]["state"] == "verified"
     assert retired["cleanup_verification"]["source_scan_id"] == scan_id
@@ -128,7 +164,8 @@ def _research(client, loop, admin, ca_cert, vault, terminal, marker, evidence_di
     report_path.chmod(0o600)
     result.update({"acquired_accounts": 2, "same_native_pair_through_proof": True,
                    "initial_cleanup_verified": True, "initial_candidate_count": 0,
-                   "guided_candidate_count": 1, "report_path": str(report_path)})
+                   "guided_candidate_count": 1, "report_path": str(report_path),
+                   "initial_actions_executor": "production" if production_initial else "test_operator"})
     return result
 
 
@@ -138,6 +175,19 @@ def _research(client, loop, admin, ca_cert, vault, terminal, marker, evidence_di
 )
 @pytest.mark.parametrize("twin", ["vulnerable", "secure"])
 def test_fresh_account_url_scan_reaches_original_report(monkeypatch, tmp_path, twin):
+    _run_account_research_case(monkeypatch, tmp_path, twin)
+
+
+@pytest.mark.skipif(
+    os.environ.get("SENTINEL_RUN_NATIVE_VAL_RECORDED_RESEARCH") != "1",
+    reason="set SENTINEL_RUN_NATIVE_VAL_RECORDED_RESEARCH=1 for production recorded-action twins",
+)
+@pytest.mark.parametrize("twin", ["vulnerable", "secure"])
+def test_recorded_url_scan_performs_initial_research_and_retirement(monkeypatch, tmp_path, twin):
+    _run_account_research_case(monkeypatch, tmp_path, twin, production_initial=True)
+
+
+def _run_account_research_case(monkeypatch, tmp_path, twin, *, production_initial=False):
     import uvicorn
     from core.base import config as config_module
     from core.base.config import SentinelConfig
@@ -162,7 +212,7 @@ def test_fresh_account_url_scan_reaches_original_report(monkeypatch, tmp_path, t
     assert initial_state["counts"]["users"] == 3
     assert all(initial_state["counts"][key] == 0 for key in ("sessions", "verifications", "signup_audit"))
     assert not initial["faults"] and not initial["fault_state"]
-    run_id = "val-account-research-" + twin + "-" + uuid.uuid4().hex[:12]
+    run_id = ("val-recorded-research-" if production_initial else "val-account-research-") + twin + "-" + uuid.uuid4().hex[:12]
     data_root = tmp_path / "sentinel"
     data_root.mkdir(mode=0o700)
     port = _free_port()
@@ -190,7 +240,7 @@ def test_fresh_account_url_scan_reaches_original_report(monkeypatch, tmp_path, t
     vault = PersonaVault()
     initial_mail_ids = set()
     evidence = {"run_id": run_id, "h1_snapshot": "synthetic", "native_bundle": bundle_id,
-                "workflow": "existing_operator_guided_derived_artifact"}
+                "workflow": "production_recorded_initial_research" if production_initial else "existing_operator_guided_derived_artifact"}
     try:
         admin("POST", "/__lab_admin__/reset", {
             "scenario_id": "s24", "scenario_version": "1.0.0", "twin": twin,
@@ -226,13 +276,46 @@ def test_fresh_account_url_scan_reaches_original_report(monkeypatch, tmp_path, t
                 time.sleep(0.1)
             assert launched and driver.node_manager.active_node is not None
             assert _frontmost() != bundle_id
-            _configure(client, snapshot.required_basis_marker, research_mode="h1_derived_artifact_capture")
+            _configure(client, snapshot.required_basis_marker, research_mode="h1_derived_artifact_capture",
+                       recorded_research=_recorded_workflow() if production_initial else None)
             assert not vault.list_personas()
-            terminal, confirmations = _scan(client, mail, target, vault)
+            with monkeypatch.context() as scan_only:
+                if production_initial:
+                    scan_only.setattr(__name__ + "._observe_with_native_click", _forbid_test_action)
+                    scan_only.setattr(
+                        "tests.acceptance.test_val_h1_scan_bound_native._observe_with_native_click",
+                        _forbid_test_action,
+                    )
+                terminal, confirmations = _scan(client, mail, target, vault,
+                                                timeout_seconds=300 if production_initial else 180)
             assert confirmations == 2
             assert admin("GET", "/__lab_admin__/state")["counts"]["users"] == 5
+            if production_initial:
+                requests = ledger_cls.from_path(lab.ledger_path).for_run(run_id).requests()
+                action_routes = {
+                    ("POST", "/api/documents"),
+                    ("POST", "/api/documents/{doc_id}/export-links"),
+                    ("GET", "/api/document-exports/{handle}"),
+                    ("GET", "/api/documents/{doc_id}"),
+                    ("PATCH", "/api/documents/{doc_id}/retire"),
+                }
+                actions = [r["request"] for r in requests if
+                           (r["request"]["method"], r["request"]["route_template"]) in action_routes]
+                assert [(r["method"], r["route_template"], r["status"]) for r in actions] == [
+                    ("POST", "/api/documents", 201),
+                    ("POST", "/api/documents/{doc_id}/export-links", 201),
+                    ("GET", "/api/document-exports/{handle}", 200),
+                    ("GET", "/api/documents/{doc_id}", 200),
+                    ("PATCH", "/api/documents/{doc_id}/retire", 200),
+                    ("GET", "/api/documents/{doc_id}", 404),
+                ]
+                assert admin("GET", "/__lab_admin__/cleanup")["terminal_state"] == "clean"
+                evidence["production_initial_actions"] = 6
+                evidence["production_initial_request_count"] = len(requests)
+                evidence["production_initial_cleanup"] = "verified"
             result = _research(client, get_state().api_loop, admin, lab.ca_cert, vault,
-                               terminal, snapshot.required_basis_marker, tmp_path)
+                               terminal, snapshot.required_basis_marker, tmp_path,
+                               production_initial=production_initial)
             evidence["result"] = result
             assert result["report_count"] == (1 if twin == "vulnerable" else 0)
             requests = ledger_cls.from_path(lab.ledger_path).for_run(run_id).requests()

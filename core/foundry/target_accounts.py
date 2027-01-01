@@ -49,6 +49,7 @@ class TargetAccountProfile:
     allow_signup: bool = False
     max_accounts: int = 2
     research_mode: str | None = None
+    recorded_research: dict[str, Any] | None = None
     recipe_hashes: dict[str, str] = field(default_factory=dict)
 
     @property
@@ -154,12 +155,28 @@ def validate_target_account_authorization(profile: TargetAccountProfile) -> Auth
 
 
 def _validated(profile: TargetAccountProfile, *, bind_recipes: bool) -> TargetAccountProfile:
-    validate_target_account_authorization(profile)
+    parent = validate_target_account_authorization(profile)
     if profile.research_mode is not None and (
         type(profile.research_mode) is not str
         or profile.research_mode != "h1_derived_artifact_capture"
     ):
         raise ValueError("target_account_research_mode_invalid")
+    recorded_research = profile.recorded_research
+    if recorded_research is not None:
+        from core.foundry.recorded_research import (
+            RECORDED_RESEARCH_WORKFLOW, recorded_research_digest, validate_recorded_research,
+        )
+        if profile.research_mode != "h1_derived_artifact_capture":
+            raise ValueError("target_account_recorded_research_mode_invalid")
+        recorded_research = validate_recorded_research(
+            recorded_research, program_handle=profile.program_handle, origin=profile.origin,
+        )
+        marker = recorded_research_digest(
+            recorded_research, program_handle=profile.program_handle, origin=profile.origin,
+        )
+        if (not parent.permits_workflow(RECORDED_RESEARCH_WORKFLOW)
+                or parent.authorization_basis.split().count(marker) != 1):
+            raise ValueError("target_account_recorded_research_authorization_invalid")
     exact_native_page_url(profile.identity_url)
     identity_parts = urlsplit(profile.identity_url)
     if (canonical_origin(profile.identity_url).as_url() != profile.origin
@@ -214,7 +231,8 @@ def _validated(profile: TargetAccountProfile, *, bind_recipes: bool) -> TargetAc
         if manifest["h1_program_handle"] != profile.program_handle or native_resource_manifest_digest(manifest) != digest:
             raise ValueError("target_account_resource_binding_invalid")
     return replace(profile, recipe_hashes=hashes, native_resource_manifest=manifest,
-                   provided_persona_ids=list(profile.provided_persona_ids))
+                   provided_persona_ids=list(profile.provided_persona_ids),
+                   recorded_research=recorded_research)
 
 
 def save_target_account_profile(profile: TargetAccountProfile) -> TargetAccountProfile:

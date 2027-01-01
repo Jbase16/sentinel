@@ -72,6 +72,15 @@ prefill these references while retaining existing exact action/profile reviews.
 See the [account-to-research integration record](H1_ACCOUNT_RESEARCH_REPORT_ACCEPTANCE_2027-01-01.md)
 for the current execution and validation boundary.
 
+An optional `recorded_research` configuration now lets the URL scan execute the
+reviewed initial research lifecycle and verified retirement using those acquired
+accounts. The no-traffic `/v1/foundry/recorded-research-review` endpoint returns
+the exact content marker to bind in a signed parent that explicitly permits
+`h1_recorded_research`. The saved profile retains the normalized steps and
+retirement locators. See the
+[recorded research integration record](H1_RECORDED_RESEARCH_ACCEPTANCE_2027-01-01.md)
+for the six-phase execution and acceptance boundary.
+
 The parent must bind the current HackerOne review, researcher, origin, lifetime,
 and budget. Explicit parent persona/recipe constraints remain binding. A parent
 with empty source maps delegates bounded selection/allocation at that target;

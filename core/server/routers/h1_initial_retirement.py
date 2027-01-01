@@ -1,8 +1,9 @@
 """Verify retirement of the exact owned resource behind an initial H1 lead.
 
-Native windows perform the operator's actions. This route observes three
-single-request phases and issues a content-free cleanup receipt; it neither
-dispatches a retirement request nor grants finding or promotion authority.
+Public requests observe three operator-driven phases and issue a content-free
+cleanup receipt. The production recorded-research coordinator may attach a
+private reviewed action callback, awaited only after capture starts. This does
+not grant finding or promotion authority or accept actions in public input.
 """
 
 from __future__ import annotations
@@ -13,11 +14,11 @@ import json
 import secrets
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Awaitable, Callable
 from urllib.parse import parse_qsl, urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from core.behavior.derived_artifact_experiment import _unambiguous_locator_value
 from core.behavior.lineage import LocatorKind, ValueLineageLedger, ValueLocator
@@ -116,6 +117,7 @@ class FinishH1InitialRetirementRequest(BaseModel):
 class ObserveH1InitialRetirementRequest(FinishH1InitialRetirementRequest):
     phase_index: int = Field(strict=True, ge=0, le=2)
     dwell_seconds: float = Field(default=10.0, strict=True, ge=0.1, le=30.0)
+    _recorded_action: Callable[[], Awaitable[None]] | None = PrivateAttr(default=None)
 
 
 class ReconcileH1InitialRetirementRequest(BaseModel):
@@ -460,10 +462,15 @@ async def observe_h1_initial_retirement(req: ObserveH1InitialRetirementRequest, 
             ):
                 _deny("h1_initial_retirement_owner_window_changed")
             session.attempted_phases.add(index)
+            async def recorded_started():
+                session.phase_live = True
+                await req._recorded_action()
+
             try:
                 artifact = await driver.capture_persona_observation(
                     target_url=binding.current_url, persona_id=owner_id, dwell_seconds=req.dwell_seconds,
-                    on_started=lambda: setattr(session, "phase_live", True),
+                    on_started=(recorded_started if req._recorded_action is not None
+                                else lambda: setattr(session, "phase_live", True)),
                 )
             finally:
                 session.phase_live = False

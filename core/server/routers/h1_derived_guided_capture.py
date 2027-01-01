@@ -1,9 +1,9 @@
 """Guided owner→member H1 capture for a complete synthetic artifact chain.
 
-This route observes ordinary operator actions in bound native windows. It
-performs bounded identity rechecks, but does not create or export the resource
-or dispatch any lifecycle mutation. Only a complete private three-source
-capture reaches the native store.
+Public requests observe ordinary operator actions in bound native windows.
+The production recorded-research coordinator can attach a private, reviewed
+action callback, awaited only after capture starts. Public input cannot supply
+that callback. Only a complete private three-source capture reaches the store.
 """
 
 from __future__ import annotations
@@ -13,10 +13,10 @@ import copy
 import secrets
 import time
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Awaitable, Callable, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from core.behavior.active import CONTROLLED_WORKFLOW
 from core.behavior.derived_artifact_experiment import DERIVED_ARTIFACT_WORKFLOW
@@ -134,6 +134,7 @@ class ObserveH1GuidedCaptureRequest(BaseModel):
     session_ref: str = Field(pattern=r"^h1_guided_artifact_session:[0-9a-f]{64}$")
     phase_index: int = Field(strict=True, ge=0, le=2)
     dwell_seconds: float = Field(default=10.0, strict=True, ge=0.1, le=30.0)
+    _recorded_action: Callable[[], Awaitable[None]] | None = PrivateAttr(default=None)
 
 
 class FinishH1GuidedCaptureRequest(BaseModel):
@@ -517,11 +518,16 @@ async def observe_h1_derived_guided_phase(
                        if session.capture_role == "initial_scan_lead" else {}),
                 )
             session.attempted_phases.add(index)
+            async def recorded_started():
+                session.phase_live = True
+                await req._recorded_action()
+
             try:
                 artifact = await driver.capture_persona_observation(
                     target_url=binding.current_url, persona_id=persona_id,
                     dwell_seconds=req.dwell_seconds,
-                    on_started=lambda: setattr(session, "phase_live", True),
+                    on_started=(recorded_started if req._recorded_action is not None
+                                else lambda: setattr(session, "phase_live", True)),
                 )
             finally:
                 session.phase_live = False

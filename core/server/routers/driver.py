@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import inspect
 import json
 import logging
 import math
@@ -23,7 +24,7 @@ import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -1897,7 +1898,7 @@ async def capture_persona_once(
 
 async def capture_persona_observation(
     *, target_url: str, persona_id: str, dwell_seconds: float = 1.0,
-    on_started: Optional[Callable[[], None]] = None,
+    on_started: Optional[Callable[[], None | Awaitable[None]]] = None,
 ) -> PersonaCaptureArtifact:
     """Observe one existing native persona window without navigating it."""
 
@@ -1942,7 +1943,9 @@ async def capture_persona_observation(
                    if session_before.native_resource_manifest is not None else {}),
             )
             if on_started is not None:
-                on_started()
+                started = on_started()
+                if inspect.isawaitable(started):
+                    await started
             await asyncio.sleep(dwell_seconds)
             summary = await _finish_owned_capture(
                 owner_id=owner_id, release_owner=False,

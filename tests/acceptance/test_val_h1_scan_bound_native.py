@@ -463,13 +463,8 @@ def _run_twin(client, loop, admin_call, ca_cert, accounts, twin, marker):
         member.close()
 
 
-def _retire_initial_lead(client, loop, people, marker, lead, *, page_for=None):
-    from core.behavior.active import CONTROLLED_WORKFLOW
-    from core.server.routers import h1_initial_retirement as retirement
-
-    page_for = page_for or (lambda _actor, page: page)
-
-    selection = {
+def _initial_retirement_selection():
+    return {
         "creation_resource_locator": {"kind": "response_json", "pointer": "/documentId"},
         "creation_marker_locator": {"kind": "request_json", "pointer": "/body"},
         "producer_resource_locator": {"kind": "request_path", "pointer": "/segments/2"},
@@ -479,11 +474,18 @@ def _retire_initial_lead(client, loop, people, marker, lead, *, page_for=None):
         "retirement_resource_locator": {"kind": "request_path", "pointer": "/segments/2"},
         "marker_pointer": "/body", "retirement_pointer": "/deleted",
     }
+
+
+def _retire_initial_lead(client, loop, people, marker, lead, *, page_for=None):
+    from core.behavior.active import CONTROLLED_WORKFLOW
+    from core.server.routers import h1_initial_retirement as retirement
+
+    page_for = page_for or (lambda _actor, page: page)
     started = _checked(client, "POST", "/v1/foundry/h1-initial-retirement-start", {
         "envelope_id": _envelope(client, marker, people, [CONTROLLED_WORKFLOW])["envelope_id"],
         "original_scan_lead": lead, "h1_program_handle": HANDLE,
         "identity_url": IDENTITY, "owner_persona_id": people["owner"],
-        "member_persona_id": people["member"], "selection": selection,
+        "member_persona_id": people["member"], "selection": _initial_retirement_selection(),
     })
     ref = started["session_ref"]
     for index, phase in enumerate(("owner-baseline", "initial-retire", "owner-absence")):
