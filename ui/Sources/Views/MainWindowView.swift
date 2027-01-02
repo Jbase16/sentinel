@@ -70,28 +70,31 @@ struct MainWindowView: View {
 
                     Divider().background(Color.cyberCyan.opacity(0.3))
 
-                    ForEach(SidebarItem.allCases) { item in
-                        Button(action: { selection = item }) {
-                            HStack {
-                                Image(systemName: item.icon)
-                                    .frame(width: 24)
-                                Text(item.rawValue)
-                                    .font(.system(size: 13, weight: .medium, design: .monospaced))
-                                Spacer()
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            ForEach(SidebarItem.allCases) { item in
+                                Button(action: { selection = item }) {
+                                    HStack {
+                                        Image(systemName: item.icon)
+                                            .frame(width: 24)
+                                        Text(item.rawValue)
+                                            .font(.system(size: 13, weight: .medium, design: .monospaced))
+                                        Spacer()
+                                    }
+                                    .foregroundColor(selection == item ? .white : .gray)
+                                    .padding(.vertical, 8)
+                                    .padding(.horizontal, 16)
+                                    .background(
+                                        selection == item ? Color.cyberBlue.opacity(0.2) : Color.clear
+                                    )
+                                    .cornerRadius(8)
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.horizontal, 10)
                             }
-                            .foregroundColor(selection == item ? .white : .gray)
-                            .padding(.vertical, 8)
-                            .padding(.horizontal, 16)
-                            .background(
-                                selection == item ? Color.cyberBlue.opacity(0.2) : Color.clear
-                            )
-                            .cornerRadius(8)
                         }
-                        .buttonStyle(.plain)
-                        .padding(.horizontal, 10)
                     }
-
-                    Spacer()
+                    .frame(maxHeight: .infinity)
 
                     // Status Footer
                     BackendStatusBadge()

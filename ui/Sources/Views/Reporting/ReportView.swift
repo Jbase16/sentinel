@@ -8,59 +8,66 @@ struct ReportView: View {
     var body: some View {
         VStack(spacing: 0) {
             // Header / Controls
-            HStack(spacing: 12) {
-                Picker("Mode", selection: $selectedTab) {
-                    Text("Report").tag(0)
-                    Text("Bounty").tag(1)
-                    Text("Proof Lab").tag(2)
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 260)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    Picker("Mode", selection: $selectedTab) {
+                        Text("Report").tag(0)
+                        Text("Bounty").tag(1)
+                        Text("Proof Lab").tag(2)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 260)
 
-                Divider().frame(height: 20)
+                    Spacer()
 
-                // Report tab: generate button — target auto-detected from last scan
-                if selectedTab == 0 {
-                    if let scanTarget = appState.apiResults?.scan?.target
-                        ?? appState.engineStatus?.latestTarget {
-                        Text("Scan: \(scanTarget)")
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundColor(.secondary)
-                        if let findings = appState.apiResults?.findings, !findings.isEmpty {
-                            Picker("Candidate", selection: $selectedFindingId) {
-                                Text("Auto (one candidate)").tag(String?.none)
-                                ForEach(findings) { finding in
-                                    Text(finding.title ?? finding.type)
-                                        .tag(finding.id as String?)
-                                }
-                            }
-                            .frame(maxWidth: 260)
+                    if selectedTab == 0 && !appState.activeReportMarkdown.isEmpty {
+                        Button("Copy Markdown") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(
+                                appState.activeReportMarkdown, forType: .string)
                         }
-                        Button("Generate Scan Report") {
-                            Task {
-                                await appState.generateReport(
-                                    target: scanTarget,
-                                    scope: nil,
-                                    format: "markdown",
-                                    findingId: selectedFindingId
-                                )
-                            }
-                        }
-                        .keyboardShortcut(.return, modifiers: [.command])
-                    } else {
-                        Text("Run a scan first")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
                     }
                 }
 
-                Spacer()
-
-                if selectedTab == 0 && !appState.activeReportMarkdown.isEmpty {
-                    Button("Copy Markdown") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(
-                            appState.activeReportMarkdown, forType: .string)
+                // Report tab: generate button — target auto-detected from last scan
+                if selectedTab == 0 {
+                    HStack(spacing: 12) {
+                        if let scanTarget = appState.apiResults?.scan?.target
+                            ?? appState.engineStatus?.latestTarget {
+                            Text("Scan: \(scanTarget)")
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .help(scanTarget)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            if let findings = appState.apiResults?.findings, !findings.isEmpty {
+                                Picker("Candidate", selection: $selectedFindingId) {
+                                    Text("Auto (one candidate)").tag(String?.none)
+                                    ForEach(findings) { finding in
+                                        Text(finding.title ?? finding.type)
+                                            .tag(finding.id as String?)
+                                    }
+                                }
+                                .frame(maxWidth: 260)
+                            }
+                            Button("Generate Scan Report") {
+                                Task {
+                                    await appState.generateReport(
+                                        target: scanTarget,
+                                        scope: nil,
+                                        format: "markdown",
+                                        findingId: selectedFindingId
+                                    )
+                                }
+                            }
+                            .fixedSize()
+                            .keyboardShortcut(.return, modifiers: [.command])
+                        } else {
+                            Text("Run a scan first")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
                     }
                 }
             }
