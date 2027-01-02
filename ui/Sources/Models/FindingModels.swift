@@ -44,8 +44,12 @@ public struct DuplicateInfo: Codable, Equatable {
 
 /// One entry in the `reports` array returned by GET /v1/scans/bounty-report.
 public struct BountyFindingReport: Decodable, Identifiable {
-    public var id: String { findingId }
+    public var id: String {
+        canonicalSessionId.map { "\($0):\(findingId)" } ?? findingId
+    }
     public let findingId: String
+    public let canonicalSessionId: String?
+    public let sourceRevision: String?
     public let title: String
     public let severity: String
     public let cvssScore: Double?
@@ -62,11 +66,31 @@ public struct BountyFindingReport: Decodable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case title, severity, asset, summary, impact, remediation, markdown
         case findingId      = "finding_id"
+        case canonicalSessionId = "canonical_session_id"
+        case sourceRevision = "source_revision"
         case cvssScore      = "cvss_score"
         case cvssVector     = "cvss_vector"
         case cvssLabel      = "cvss_label"
         case stepsToReproduce = "steps_to_reproduce"
         case duplicateInfo  = "duplicate_info"
+    }
+}
+
+/// One navigation request for an exact finding in a reviewed source snapshot.
+public struct VerifyFindingRequest: Identifiable, Equatable {
+    public let id: UUID
+    public let canonicalSessionId: String
+    public let findingId: String
+    public let sourceRevision: String
+
+    public init(
+        id: UUID = UUID(), canonicalSessionId: String,
+        findingId: String, sourceRevision: String
+    ) {
+        self.id = id
+        self.canonicalSessionId = canonicalSessionId
+        self.findingId = findingId
+        self.sourceRevision = sourceRevision
     }
 }
 

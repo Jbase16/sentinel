@@ -1230,6 +1230,7 @@ def candidate_report_payload(
     return {
         "candidate_digest": candidate.candidate_digest,
         "render_digest": rendered.render_digest,
+        "canonical_session_id": candidate.canonical_session_id,
         "canonical_revision": candidate.canonical_revision,
         "finding_id": candidate.finding_id,
         "finding_commitment": candidate.finding_commitment,

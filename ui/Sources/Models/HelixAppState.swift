@@ -53,6 +53,7 @@ public class HelixAppState: ObservableObject {
     @Published var scanStartTime: Date? = nil
     @Published var scanStartError: String? = nil
     @Published var foundryNavigationRequested = false
+    @Published private(set) var verifyFindingRequest: VerifyFindingRequest?
 
     /// Log items
     @Published var apiLogItems: [LogItem] = []
@@ -146,6 +147,7 @@ public class HelixAppState: ObservableObject {
     // MARK: - Phase 12: Reporting State
     @Published var activeReportMarkdown: String = ""
     @Published var activeReportMeta: ReportGenerateResponse? = nil
+    @Published private(set) var activeVerifiedReport: VerifyPromoteResult?
     @Published var activePoCByFindingId: [String: PoCResponse] = [:]
 
     // MARK: - Bounty Report State (P3)
@@ -174,11 +176,67 @@ public class HelixAppState: ObservableObject {
         pocRequestGenerations.removeAll()
         activeReportMarkdown = ""
         activeReportMeta = nil
+        activeVerifiedReport = nil
+        verifyFindingRequest = nil
         activePoCByFindingId.removeAll()
         bountyReport = nil
         bountyReportError = nil
         bountyReportIsLoading = false
         reportContent.removeAll()
+    }
+
+    /// Carry the exact finding and evidence snapshot into the existing workbench.
+    func openFindingInVerify(_ findingID: String) {
+        guard let sessionID = currentChatSessionID(),
+              apiResults?.scan?.sessionId == sessionID,
+              let revision = apiResults?.canonicalRevision, !revision.isEmpty,
+              apiResults?.findings?.contains(where: { $0.id == findingID }) == true
+        else { return }
+        beginFindingVerification(VerifyFindingRequest(
+            canonicalSessionId: sessionID, findingId: findingID, sourceRevision: revision))
+    }
+
+    /// Linked assessments keep their own canonical owner and source revision.
+    func openBountyFindingInVerify(_ report: BountyFindingReport) {
+        guard let sessionID = currentChatSessionID(),
+              let bounty = bountyReport, bounty.sessionId == sessionID,
+              apiResults?.scan?.sessionId == sessionID,
+              let revision = apiResults?.canonicalRevision, !revision.isEmpty,
+              bounty.canonicalRevision == revision,
+              let owner = report.canonicalSessionId, !owner.isEmpty,
+              let sourceRevision = report.sourceRevision, !sourceRevision.isEmpty,
+              bounty.reports.contains(where: {
+                  $0.findingId == report.findingId && $0.canonicalSessionId == owner
+                      && $0.sourceRevision == sourceRevision
+              })
+        else { return }
+        beginFindingVerification(VerifyFindingRequest(
+            canonicalSessionId: owner, findingId: report.findingId,
+            sourceRevision: sourceRevision))
+    }
+
+    private func beginFindingVerification(_ request: VerifyFindingRequest) {
+        reportRequestGeneration &+= 1
+        activeReportMarkdown = ""
+        activeReportMeta = nil
+        activeVerifiedReport = nil
+        verifyFindingRequest = request
+    }
+
+    /// Use the already validated candidate verbatim; do not regenerate another finding.
+    @discardableResult
+    func openVerifiedReport(_ candidate: VerifyPromoteResult, requestID: UUID) -> Bool {
+        guard let request = verifyFindingRequest, request.id == requestID,
+              candidate.sourceSessionId == request.canonicalSessionId,
+              candidate.findingId == request.findingId,
+              candidate.sourceRevision == request.sourceRevision,
+              !candidate.workbenchId.isEmpty, !candidate.submissionMarkdown.isEmpty
+        else { return false }
+        reportRequestGeneration &+= 1
+        activeReportMeta = nil
+        activeVerifiedReport = candidate
+        activeReportMarkdown = candidate.submissionMarkdown
+        return true
     }
 
     // MARK: - Scope State (P3)
@@ -1247,6 +1305,7 @@ extension HelixAppState {
         let revision = apiResults?.canonicalRevision
         activeReportMeta = nil
         activeReportMarkdown = ""
+        activeVerifiedReport = nil
         do {
             let decoded = try await apiClient.generateReport(
                 target: target, scope: scope, format: format,

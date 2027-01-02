@@ -360,10 +360,11 @@ def create_session_from_workbench(
     target_url: str,
     original_finding: Dict[str, Any],
 ) -> VerificationSession:
-    """Create the live, secret-bearing shell for one durable workbench.
+    """Open the live, secret-bearing shell for one durable workbench.
 
     Only the sanitized workbench persists. Persona credentials and the raw
-    exploratory transcript remain memory-only.
+    exploratory transcript remain memory-only and survive reopening the same
+    currently validated workbench.
     """
 
     from core.verify.workbench import CandidateWorkbench
@@ -373,16 +374,32 @@ def create_session_from_workbench(
     origin = _origin_of(target_url)
     if origin is None or origin != workbench.target_origin:
         raise ValueError("workbench target binding is invalid")
-    session = VerificationSession(
-        session_id=workbench.workbench_id,
-        finding_id=workbench.finding_id,
-        target_url=target_url,
-        target_origin=origin,
-        canonical_session_id=workbench.canonical_session_id,
-        workbench_id=workbench.workbench_id,
-        candidate_workbench=workbench,
-        allowed_origins={origin},
-        original_finding=dict(original_finding),
-    )
-    _register(session)
-    return session
+    with _LOCK:
+        existing = _SESSIONS.get(workbench.workbench_id)
+        if existing is not None:
+            if (
+                existing.canonical_session_id != workbench.canonical_session_id
+                or existing.finding_id != workbench.finding_id
+                or existing.workbench_id != workbench.workbench_id
+                or existing.target_url != target_url
+                or existing.target_origin != origin
+                or existing.candidate_workbench is None
+                or existing.candidate_workbench.finding_commitment != workbench.finding_commitment
+            ):
+                raise ValueError("live Verify workbench binding changed")
+            existing.candidate_workbench = workbench
+            existing.original_finding = dict(original_finding)
+            return existing
+        session = VerificationSession(
+            session_id=workbench.workbench_id,
+            finding_id=workbench.finding_id,
+            target_url=target_url,
+            target_origin=origin,
+            canonical_session_id=workbench.canonical_session_id,
+            workbench_id=workbench.workbench_id,
+            candidate_workbench=workbench,
+            allowed_origins={origin},
+            original_finding=dict(original_finding),
+        )
+        _SESSIONS[session.session_id] = session
+        return session

@@ -170,7 +170,7 @@ async def test_parent_report_renders_only_linked_child_finding_and_holds_on_revi
     monkeypatch.setattr(
         ledger, "load_canonical_session_read_model",
         lambda session_id: SimpleNamespace(
-            revision="revision", findings=(
+            session_id=session_id, revision=f"revision:{session_id}", findings=(
                 (SimpleNamespace(id=FINDING_ID),) if session_id == CHILD_ID else ()
             ),
         ),
@@ -179,7 +179,7 @@ async def test_parent_report_renders_only_linked_child_finding_and_holds_on_revi
     monkeypatch.setattr(
         submission_candidate, "resolve_submission_candidate",
         lambda _model, *, finding_id, workbench_store: SimpleNamespace(
-            finding_id=finding_id, severity="HIGH",
+            finding_id=finding_id, severity="HIGH", canonical_session_id=_model.session_id,
         ),
     )
     monkeypatch.setattr(submission_candidate, "render_submission_candidate", lambda _candidate: object())
@@ -187,6 +187,7 @@ async def test_parent_report_renders_only_linked_child_finding_and_holds_on_revi
         submission_candidate, "candidate_report_payload",
         lambda candidate, *, rendered: {
             "finding_id": candidate.finding_id,
+            "canonical_session_id": candidate.canonical_session_id,
             "target": ORIGIN,
             "candidate_digest": "submission_candidate:" + "2" * 64,
             "markdown": "# Verified child finding\n",
@@ -196,6 +197,9 @@ async def test_parent_report_renders_only_linked_child_finding_and_holds_on_revi
     report = await scans.get_session_bounty_report(SCAN_ID)
     assert report["count"] == 1
     assert [item["finding_id"] for item in report["reports"]] == [FINDING_ID]
+    assert report["session_id"] == SCAN_ID
+    assert report["reports"][0]["canonical_session_id"] == CHILD_ID
+    assert report["reports"][0]["source_revision"] == f"revision:{CHILD_ID}"
     assert report["linked_assessments"][0]["report_state"] == "eligible"
     assert "Verified child finding" in report["markdown"]
 

@@ -24,8 +24,18 @@ import SwiftUI
 
 public struct VerifyConsoleView: View {
     @StateObject private var vm = VerifyConsoleViewModel()
+    private let request: VerifyFindingRequest?
+    private let onOpenReport: ((VerifyPromoteResult) -> Void)?
 
-    public init() {}
+    public init() {
+        request = nil
+        onOpenReport = nil
+    }
+
+    init(request: VerifyFindingRequest?, onOpenReport: ((VerifyPromoteResult) -> Void)? = nil) {
+        self.request = request
+        self.onOpenReport = onOpenReport
+    }
 
     public var body: some View {
         VStack(spacing: 0) {
@@ -48,9 +58,19 @@ public struct VerifyConsoleView: View {
         .foregroundColor(.white)
         .onAppear { vm.start() }
         .onDisappear { vm.stop() }
+        .task(id: request?.id) {
+            if let request {
+                await vm.openFinding(canonicalSessionId: request.canonicalSessionId,
+                                     findingId: request.findingId,
+                                     sourceRevision: request.sourceRevision)
+            } else {
+                vm.clearSelection()
+            }
+        }
         .sheet(item: $vm.promoteResult) { result in
             PromoteResultSheet(
                 result: result,
+                onOpenReport: reportAction(for: result),
                 onClose: { vm.promoteResult = nil }
             )
         }
@@ -62,6 +82,14 @@ public struct VerifyConsoleView: View {
         } message: {
             Text(vm.scopeAlertMessage)
         }
+    }
+
+    private func reportAction(for result: VerifyPromoteResult) -> ((VerifyPromoteResult) -> Void)? {
+        guard let request,
+              result.sourceSessionId == request.canonicalSessionId,
+              result.findingId == request.findingId,
+              result.sourceRevision == request.sourceRevision else { return nil }
+        return onOpenReport
     }
 
     // MARK: top bar
@@ -87,7 +115,10 @@ public struct VerifyConsoleView: View {
             }
             Spacer()
 
-            Picker("Session", selection: $vm.selectedSessionId) {
+            Picker("Session", selection: Binding(
+                get: { vm.selectedSessionId },
+                set: { id in Task { await vm.selectSession(id) } }
+            )) {
                 Text("Open Candidate Workbench…").tag(String?.none)
                 ForEach(vm.sessions) { s in
                     Text("\(s.findingId ?? "legacy") · \(s.targetUrl)")
@@ -96,6 +127,12 @@ public struct VerifyConsoleView: View {
             }
             .pickerStyle(.menu)
             .frame(maxWidth: 360)
+
+            if vm.isOpening { ProgressView().controlSize(.small) }
+            Button("View Candidate Report") {
+                Task { await vm.loadCandidate() }
+            }
+            .disabled(vm.session?.canonicalSessionId == nil || vm.isOpening || vm.isLoadingCandidate || vm.isPromoting || vm.isSending)
 
             Button { Task { await vm.openNewSessionSheet() } } label: {
                 Image(systemName: "plus.circle.fill")
@@ -206,7 +243,7 @@ public struct VerifyConsoleView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.green)
-                .disabled(vm.session == nil || vm.requestURL.isEmpty || vm.isSending)
+                .disabled(vm.session == nil || vm.requestURL.isEmpty || vm.isSending || vm.isPromoting)
             }
             .padding(.horizontal, 16)
 
@@ -247,7 +284,7 @@ public struct VerifyConsoleView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.purple)
                 .controlSize(.regular)
-                .disabled(vm.selectedExchangeIndices.isEmpty)
+                .disabled(vm.selectedExchangeIndices.isEmpty || vm.isOpening || vm.isPromoting || vm.isLoadingCandidate || vm.isSending)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
@@ -279,10 +316,12 @@ public struct VerifyConsoleView: View {
                     Image(systemName: "tray")
                         .font(.system(size: 32))
                         .foregroundColor(.white.opacity(0.2))
-                    Text("No exchanges yet")
+                    Text(vm.candidate == nil ? "No exchanges yet" : "Retained proof available")
                         .font(.system(size: 13, design: .monospaced))
                         .foregroundColor(.white.opacity(0.45))
-                    Text("Build a request on the left and hit Send. Out-of-scope URLs are rejected before any I/O.")
+                    Text(vm.candidate == nil
+                         ? "Build a request on the left and hit Send. Out-of-scope URLs are rejected before any I/O."
+                         : "Use View Candidate Report to read the retained proof. No new request is needed.")
                         .font(.system(size: 11))
                         .foregroundColor(.white.opacity(0.35))
                         .multilineTextAlignment(.center)
@@ -300,7 +339,7 @@ public struct VerifyConsoleView: View {
 @MainActor
 final class VerifyConsoleViewModel: ObservableObject {
     @Published var sessions: [VerifySessionSummary] = []
-    @Published var selectedSessionId: String? = nil
+    @Published private(set) var selectedSessionId: String? = nil
     @Published var session: VerifySession?
 
     @Published var requestMethod: String = "GET"
@@ -313,15 +352,34 @@ final class VerifyConsoleViewModel: ObservableObject {
     @Published var errorMessage: String?
 
     @Published var promoteResult: VerifyPromoteResult?
+    @Published private(set) var candidate: VerifyPromoteResult?
+    @Published private(set) var isOpening = false
+    @Published private(set) var isLoadingCandidate = false
+    @Published private(set) var isPromoting = false
 
     @Published var scopeAlertVisible: Bool = false
     @Published var scopeAlertMessage: String = ""
     private var pendingScopeURL: String?
 
-    private let client = VerifyAPIClient.shared
+    private struct FindingBinding {
+        let canonicalSessionId: String
+        let findingId: String
+        let sourceRevision: String?
+    }
+
+    private let client: VerifyAPIClient
     private var pollTask: Task<Void, Never>?
+    private var binding: FindingBinding?
+    private var contextGeneration: UInt = 0
+    private var refreshGeneration: UInt = 0
+    private var candidateGeneration: UInt = 0
+
+    init(client: VerifyAPIClient = .shared) {
+        self.client = client
+    }
 
     func start() {
+        guard pollTask == nil else { return }
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.refresh()
@@ -333,20 +391,213 @@ final class VerifyConsoleViewModel: ObservableObject {
     func stop() {
         pollTask?.cancel()
         pollTask = nil
+        contextGeneration &+= 1
+        isOpening = false
+        isLoadingCandidate = false
+        isSending = false
+        isPromoting = false
+    }
+
+    func clearSelection() {
+        contextGeneration &+= 1
+        binding = nil
+        selectedSessionId = nil
+        session = nil
+        requestMethod = "GET"
+        requestURL = ""
+        requestHeadersRaw = ""
+        requestBody = ""
+        selectedExchangeIndices = []
+        candidate = nil
+        promoteResult = nil
+        pendingScopeURL = nil
+        scopeAlertVisible = false
+        scopeAlertMessage = ""
+        errorMessage = nil
+        isOpening = false
+        isLoadingCandidate = false
+        isSending = false
+        isPromoting = false
+    }
+
+    private func isCurrent(_ generation: UInt, sessionId: String? = nil) -> Bool {
+        !Task.isCancelled && generation == contextGeneration
+            && (sessionId == nil || sessionId == selectedSessionId)
+    }
+
+    private func validate(_ value: VerifySession, id: String, workbenchId: String?) throws {
+        guard value.sessionId == id, value.workbenchId == workbenchId else {
+            throw VerifyAPIError.decodingFailed("The server returned a different workbench.")
+        }
+        if let binding {
+            guard value.canonicalSessionId == binding.canonicalSessionId,
+                  value.findingId == binding.findingId,
+                  value.workbenchId == id else {
+                throw VerifyAPIError.decodingFailed("The workbench does not belong to the selected finding and scan.")
+            }
+        }
+    }
+
+    func openFinding(canonicalSessionId: String, findingId: String, sourceRevision: String? = nil) async {
+        clearSelection()
+        guard !canonicalSessionId.isEmpty, !findingId.isEmpty,
+              sourceRevision == nil || sourceRevision?.isEmpty == false else {
+            errorMessage = "Choose a finding from a current scan to open its workbench."
+            return
+        }
+        binding = FindingBinding(canonicalSessionId: canonicalSessionId, findingId: findingId,
+                                 sourceRevision: sourceRevision)
+        let generation = contextGeneration
+        isOpening = true
+        defer { if generation == contextGeneration { isOpening = false } }
+        do {
+            let listed = try await client.listSessions()
+            guard isCurrent(generation) else { return }
+            sessions = listed
+            let matching = listed.filter {
+                $0.canonicalSessionId == canonicalSessionId && $0.findingId == findingId
+            }
+            guard matching.count <= 1 else {
+                throw VerifyAPIError.decodingFailed("More than one workbench matched this finding.")
+            }
+            let id: String
+            let workbenchId: String
+            if let existing = matching.first {
+                guard let existingWorkbench = existing.workbenchId,
+                      existingWorkbench == existing.sessionId else {
+                    throw VerifyAPIError.decodingFailed("The existing workbench binding is incomplete.")
+                }
+                id = existing.sessionId
+                workbenchId = existingWorkbench
+            } else {
+                let created = try await client.createSession(
+                    canonicalSessionId: canonicalSessionId, findingId: findingId
+                )
+                guard isCurrent(generation) else { return }
+                guard created.canonicalSessionId == canonicalSessionId,
+                      created.findingId == findingId,
+                      created.sessionId == created.workbenchId,
+                      !created.sourceRevision.isEmpty,
+                      sourceRevision == nil || created.sourceRevision == sourceRevision else {
+                    throw VerifyAPIError.decodingFailed("The finding changed before its workbench opened. Refresh scan results.")
+                }
+                id = created.sessionId
+                workbenchId = created.workbenchId
+            }
+            let opened = try await client.getSession(id)
+            guard isCurrent(generation) else { return }
+            try validate(opened, id: id, workbenchId: workbenchId)
+            selectedSessionId = id
+            session = opened
+            requestURL = opened.targetUrl
+            if !sessions.contains(where: { $0.sessionId == id }) {
+                sessions.append(VerifySessionSummary(
+                    sessionId: opened.sessionId, canonicalSessionId: opened.canonicalSessionId,
+                    workbenchId: opened.workbenchId, findingId: opened.findingId,
+                    targetUrl: opened.targetUrl, allowedOrigins: opened.allowedOrigins,
+                    personaName: opened.personaName, hasPersonaAuth: opened.hasPersonaAuth,
+                    transcriptLength: opened.transcriptLength, createdAt: opened.createdAt,
+                    lastActivityAt: opened.lastActivityAt
+                ))
+            }
+            isOpening = false
+            await loadCandidate(present: false)
+        } catch {
+            guard isCurrent(generation) else { return }
+            errorMessage = "Open workbench: \(error.localizedDescription)"
+        }
+    }
+
+    func selectSession(_ id: String?) async {
+        let summary = sessions.first { $0.sessionId == id }
+        clearSelection()
+        guard let id, let summary else { return }
+        if let canonical = summary.canonicalSessionId, let finding = summary.findingId {
+            await openFinding(canonicalSessionId: canonical, findingId: finding)
+            return
+        }
+        let generation = contextGeneration
+        do {
+            let selected = try await client.getSession(id)
+            guard isCurrent(generation) else { return }
+            try validate(selected, id: id, workbenchId: summary.workbenchId)
+            selectedSessionId = id
+            session = selected
+            requestURL = selected.targetUrl
+        } catch {
+            guard isCurrent(generation) else { return }
+            errorMessage = "Open session: \(error.localizedDescription)"
+        }
     }
 
     func refresh() async {
+        guard !isOpening else { return }
+        let generation = contextGeneration
+        let id = selectedSessionId
+        let workbenchId = binding == nil ? session?.workbenchId : selectedSessionId
+        refreshGeneration &+= 1
+        let request = refreshGeneration
         do {
-            sessions = try await client.listSessions()
-            // Auto-select first session if none chosen.
-            if selectedSessionId == nil, let first = sessions.first {
-                selectedSessionId = first.sessionId
-            }
-            if let id = selectedSessionId {
-                session = try await client.getSession(id)
+            let listed = try await client.listSessions()
+            guard isCurrent(generation), request == refreshGeneration, id == selectedSessionId else { return }
+            sessions = listed
+            if let id {
+                let refreshed = try await client.getSession(id)
+                guard isCurrent(generation, sessionId: id), request == refreshGeneration else { return }
+                try validate(refreshed, id: id, workbenchId: workbenchId)
+                session = refreshed
             }
         } catch {
+            guard isCurrent(generation), request == refreshGeneration, id == selectedSessionId else { return }
+            session = nil
+            candidateGeneration &+= 1
+            isLoadingCandidate = false
+            candidate = nil
+            promoteResult = nil
             errorMessage = "Refresh: \(error.localizedDescription)"
+        }
+    }
+
+    private func acceptCandidate(_ result: VerifyPromoteResult, for selected: VerifySession) throws {
+        guard let binding,
+              result.sourceSessionId == binding.canonicalSessionId,
+              result.findingId == binding.findingId,
+              result.workbenchId == selected.workbenchId,
+              result.workbenchId == selected.sessionId,
+              !result.sourceRevision.isEmpty,
+              binding.sourceRevision == nil || result.sourceRevision == binding.sourceRevision,
+              !result.candidateDigest.isEmpty, !result.renderDigest.isEmpty,
+              !result.lineageDigest.isEmpty, !result.submissionMarkdown.isEmpty,
+              result.entryCount == result.entries.count,
+              (result.reproductionKind == "replayable_recipe" && result.replayable
+                && !result.entries.isEmpty && result.attestation == nil)
+                || (result.reproductionKind == "evidence_attestation" && !result.replayable
+                    && result.entries.isEmpty && result.attestation != nil) else {
+            throw VerifyAPIError.decodingFailed("Candidate binding or evidence changed. Refresh the finding before opening its report.")
+        }
+        candidate = result
+    }
+
+    func loadCandidate(present: Bool = true) async {
+        guard let id = selectedSessionId, let selected = session, binding != nil,
+              selected.sessionId == id, !isOpening, !isPromoting, !isSending else { return }
+        let generation = contextGeneration
+        candidateGeneration &+= 1
+        let request = candidateGeneration
+        isLoadingCandidate = true
+        candidate = nil
+        promoteResult = nil
+        defer { if generation == contextGeneration, request == candidateGeneration { isLoadingCandidate = false } }
+        do {
+            let result = try await client.getCandidate(sessionId: id)
+            guard isCurrent(generation, sessionId: id), request == candidateGeneration,
+                  session?.sessionId == id else { return }
+            try acceptCandidate(result, for: selected)
+            errorMessage = nil
+            if present { promoteResult = result }
+        } catch {
+            guard isCurrent(generation, sessionId: id), request == candidateGeneration else { return }
+            errorMessage = "Candidate unavailable: \(error.localizedDescription)"
         }
     }
 
@@ -363,17 +614,7 @@ final class VerifyConsoleViewModel: ObservableObject {
             errorMessage = "Copy the canonical session ID and finding ID (separated by whitespace) to open a Candidate Workbench."
             return
         }
-        do {
-            let r = try await client.createSession(
-                canonicalSessionId: identifiers[0],
-                findingId: identifiers[1]
-            )
-            selectedSessionId = r.sessionId
-            await refresh()
-            errorMessage = nil
-        } catch {
-            errorMessage = "Create: \(error.localizedDescription)"
-        }
+        await openFinding(canonicalSessionId: identifiers[0], findingId: identifiers[1])
     }
 
     func openAddScopeSheet() async {
@@ -381,36 +622,50 @@ final class VerifyConsoleViewModel: ObservableObject {
         let raw = NSPasteboard.general.string(forType: .string) ?? ""
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let id = selectedSessionId else { return }
+        let generation = contextGeneration
         do {
             let r = try await client.addScope(sessionId: id, urlOrOrigin: trimmed)
+            guard isCurrent(generation, sessionId: id) else { return }
             if r.added {
                 await refresh()
+                guard isCurrent(generation, sessionId: id) else { return }
                 errorMessage = "Scope expanded: \(r.allowedOrigins.joined(separator: ", "))"
             } else {
                 errorMessage = "Already in scope."
             }
         } catch {
+            guard isCurrent(generation, sessionId: id) else { return }
             errorMessage = "Add scope: \(error.localizedDescription)"
         }
     }
 
     func confirmAddRejectedToScope() async {
         guard let url = pendingScopeURL, let id = selectedSessionId else { return }
+        let generation = contextGeneration
         do {
             _ = try await client.addScope(sessionId: id, urlOrOrigin: url)
+            guard isCurrent(generation, sessionId: id) else { return }
             await refresh()
+            guard isCurrent(generation, sessionId: id) else { return }
             pendingScopeURL = nil
             // Retry the request now that scope includes it.
             await sendRequest()
         } catch {
+            guard isCurrent(generation, sessionId: id) else { return }
             errorMessage = "Add scope: \(error.localizedDescription)"
         }
     }
 
     func sendRequest() async {
-        guard let id = selectedSessionId, !requestURL.isEmpty else { return }
+        guard let id = selectedSessionId, session?.sessionId == id,
+              !requestURL.isEmpty, !isSending, !isOpening, !isPromoting else { return }
+        let generation = contextGeneration
+        candidateGeneration &+= 1
+        isLoadingCandidate = false
+        candidate = nil
+        promoteResult = nil
         isSending = true
-        defer { isSending = false }
+        defer { if generation == contextGeneration { isSending = false } }
         errorMessage = nil
         let headers = parseHeaders(requestHeadersRaw)
         let bodyArg = requestBody.isEmpty ? nil : requestBody
@@ -422,8 +677,10 @@ final class VerifyConsoleViewModel: ObservableObject {
                 headers: headers,
                 body: bodyArg
             )
+            guard isCurrent(generation, sessionId: id) else { return }
             await refresh()
         } catch let e as VerifyAPIError {
+            guard isCurrent(generation, sessionId: id) else { return }
             switch e {
             case .httpError(403, _, let badURL?, let origins?):
                 // Out-of-scope: prompt operator to add and retry.
@@ -434,6 +691,7 @@ final class VerifyConsoleViewModel: ObservableObject {
                 errorMessage = e.localizedDescription
             }
         } catch {
+            guard isCurrent(generation, sessionId: id) else { return }
             errorMessage = "Send: \(error.localizedDescription)"
         }
     }
@@ -442,7 +700,8 @@ final class VerifyConsoleViewModel: ObservableObject {
         guard
             let id = selectedSessionId,
             let session,
-            !selectedExchangeIndices.isEmpty
+            session.sessionId == id,
+            !selectedExchangeIndices.isEmpty, !isPromoting, !isOpening, !isLoadingCandidate, !isSending
         else { return }
         guard session.availableProofBindings.count == 1,
               let binding = session.availableProofBindings.first else {
@@ -450,14 +709,24 @@ final class VerifyConsoleViewModel: ObservableObject {
             return
         }
         let indices = Array(selectedExchangeIndices).sorted()
+        let generation = contextGeneration
+        candidateGeneration &+= 1
+        let request = candidateGeneration
+        isPromoting = true
+        candidate = nil
+        promoteResult = nil
+        defer { if generation == contextGeneration { isPromoting = false } }
         do {
             let result = try await client.promote(
                 sessionId: id,
                 exchangeIndices: indices,
                 evidenceBindings: indices.map { ($0, binding) }
             )
+            guard isCurrent(generation, sessionId: id), request == candidateGeneration else { return }
+            try acceptCandidate(result, for: session)
             promoteResult = result
         } catch {
+            guard isCurrent(generation, sessionId: id), request == candidateGeneration else { return }
             errorMessage = "Promote: \(error.localizedDescription)"
         }
     }
@@ -583,26 +852,30 @@ private struct ExchangeRow: View {
 
 private struct PromoteResultSheet: View {
     let result: VerifyPromoteResult
+    let onOpenReport: ((VerifyPromoteResult) -> Void)?
     let onClose: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Promote to Repro")
+                    Text("Candidate Report")
                         .font(.system(size: 18, weight: .bold, design: .monospaced))
                         .foregroundColor(.cyberCyan)
-                    Text("\(result.entryCount) entry(s) · target \(result.targetUrl)")
+                    Text("\(result.replayable ? "Request recipe" : "Evidence attestation") · target \(result.targetUrl)")
                         .font(.system(size: 12, design: .monospaced))
                         .foregroundColor(.white.opacity(0.65))
                 }
                 Spacer()
-                Button("Copy all") {
-                    let joined = result.entries.enumerated().map { (i, e) in
-                        "\(i + 1). \(e.markdown)"
-                    }.joined(separator: "\n\n")
+                Button("Copy Report") {
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(joined, forType: .string)
+                    NSPasteboard.general.setString(result.submissionMarkdown, forType: .string)
+                }
+                if let onOpenReport {
+                    Button("Open in Report Composer") {
+                        onOpenReport(result)
+                        onClose()
+                    }
                 }
                 Button("Close") { onClose() }
             }
@@ -627,6 +900,16 @@ private struct PromoteResultSheet: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
+                    if !result.replayable {
+                        Text("This candidate records observed evidence. It does not contain a replayable request recipe.")
+                            .font(.caption)
+                            .foregroundColor(.white.opacity(0.7))
+                    }
+                    Text(result.submissionMarkdown)
+                        .font(.system(size: 12, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if !result.entries.isEmpty { Divider() }
                     ForEach(result.entries) { entry in
                         VStack(alignment: .leading, spacing: 8) {
                             Text("\(entry.index). \(entry.prose)")

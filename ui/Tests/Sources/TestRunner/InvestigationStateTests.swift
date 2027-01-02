@@ -49,6 +49,33 @@ final class InvestigationStateTests: XCTestCase {
          "safe": true, "commands": [], "notes": [], "created_at": ""]
     }
 
+    private func bountyFinding(owner: String? = "child", revision: String? = "child-r1") throws -> BountyFindingReport {
+        var body: [String: Any] = [
+            "finding_id": "finding-1", "title": "Retained finding", "severity": "LOW",
+            "markdown": "retained draft",
+        ]
+        if let owner { body["canonical_session_id"] = owner }
+        if let revision { body["source_revision"] = revision }
+        return try JSONDecoder().decode(BountyFindingReport.self,
+            from: JSONSerialization.data(withJSONObject: body))
+    }
+
+    private func candidate(
+        owner: String = "A", revision: String = "r1", finding: String = "finding-1",
+        workbench: String = "workbench", markdown: String = "exact retained candidate"
+    ) throws -> VerifyPromoteResult {
+        let body: [String: Any] = [
+            "source_session_id": owner, "source_revision": revision, "workbench_id": workbench,
+            "candidate_digest": "exact-candidate", "render_digest": "exact-render",
+            "finding_id": finding, "target_url": "https://owned.invalid", "entry_count": 0,
+            "steps_to_reproduce": [], "placeholder_legend": [:], "entries": [],
+            "submission_markdown": markdown, "reproduction_kind": "evidence_attestation",
+            "replayable": false, "lineage_digest": "lineage", "attestation": ["label": "recorded evidence"],
+        ]
+        return try JSONDecoder().decode(VerifyPromoteResult.self,
+            from: JSONSerialization.data(withJSONObject: body))
+    }
+
     private func waitUntil(_ condition: () -> Bool) async throws {
         for _ in 0..<200 {
             if condition() { return }
@@ -267,6 +294,141 @@ final class InvestigationStateTests: XCTestCase {
         XCTAssertEqual(state.activeScanSessionID, "A")
         XCTAssertEqual(state.engineStatus?.scanState?.sessionId, "A")
         XCTAssertTrue(state.isScanRunning)
+    }
+
+    func testVerifyFindingNavigationUsesOnlyTheCurrentSessionFindingAndRevision() throws {
+        let state = makeState()
+        state.selectScanSession("A")
+        state.apiResults = try results("B")
+        state.openFindingInVerify("finding-1")
+        XCTAssertNil(state.verifyFindingRequest)
+        state.apiResults = try results("A")
+        state.openFindingInVerify("missing")
+        XCTAssertNil(state.verifyFindingRequest)
+        state.apiResults = try results("A", revision: "")
+        state.openFindingInVerify("finding-1")
+        XCTAssertNil(state.verifyFindingRequest)
+        state.apiResults = try results("A")
+        state.openFindingInVerify("finding-1")
+        let request = try XCTUnwrap(state.verifyFindingRequest)
+        XCTAssertEqual(request.canonicalSessionId, "A")
+        XCTAssertEqual(request.findingId, "finding-1")
+        XCTAssertEqual(request.sourceRevision, "r1")
+        state.openFindingInVerify("finding-1")
+        XCTAssertNotEqual(state.verifyFindingRequest?.id, request.id)
+        XCTAssertEqual(InvestigationProtocol.count, 0)
+    }
+
+    func testBountyFindingNavigationPreservesLinkedAssessmentOwner() throws {
+        let state = makeState()
+        state.selectScanSession("parent")
+        state.apiResults = try results("parent", findings: false)
+        let child = try bountyFinding()
+        let anotherOwner = try bountyFinding(owner: "other-child")
+        let legacy = try bountyFinding(owner: nil, revision: nil)
+        XCTAssertNotEqual(child.id, anotherOwner.id)
+        XCTAssertEqual(legacy.id, legacy.findingId)
+        state.bountyReport = BountyReportResponse(sessionId: "parent", target: nil, count: 1,
+            markdown: "linked evidence", reports: [child], canonicalRevision: "r1")
+        state.openBountyFindingInVerify(child)
+        let request = try XCTUnwrap(state.verifyFindingRequest)
+        XCTAssertEqual(request.canonicalSessionId, "child")
+        XCTAssertEqual(request.sourceRevision, "child-r1")
+        XCTAssertEqual(request.findingId, child.findingId)
+        XCTAssertTrue(state.openVerifiedReport(
+            try candidate(owner: "child", revision: "child-r1"), requestID: request.id))
+        XCTAssertEqual(state.activeScanSessionID, "parent")
+        XCTAssertEqual(state.activeVerifiedReport?.sourceSessionId, "child")
+        XCTAssertEqual(InvestigationProtocol.count, 0)
+    }
+
+    func testBountyFindingNavigationRejectsUnknownStaleAndUnownedEntries() throws {
+        let state = makeState()
+        state.selectScanSession("parent")
+        state.apiResults = try results("parent", findings: false)
+        let child = try bountyFinding()
+        state.bountyReport = BountyReportResponse(sessionId: "parent", target: nil, count: 1,
+            markdown: "linked evidence", reports: [child], canonicalRevision: "r1")
+        state.openBountyFindingInVerify(try bountyFinding(owner: "unknown-child"))
+        state.openBountyFindingInVerify(try bountyFinding(revision: "old-child-revision"))
+        state.openBountyFindingInVerify(try bountyFinding(owner: nil, revision: nil))
+        XCTAssertNil(state.verifyFindingRequest)
+        state.apiResults = try results("parent", revision: "r2")
+        state.openBountyFindingInVerify(child)
+        XCTAssertNil(state.verifyFindingRequest)
+        state.apiResults = try results("foreign-parent", revision: "r1")
+        state.openBountyFindingInVerify(child)
+        XCTAssertNil(state.verifyFindingRequest)
+        state.apiResults = try results("parent")
+        state.bountyReport = BountyReportResponse(sessionId: "foreign-parent", target: nil, count: 1,
+            markdown: "wrong parent", reports: [child], canonicalRevision: "r1")
+        state.openBountyFindingInVerify(child)
+        XCTAssertNil(state.verifyFindingRequest)
+    }
+
+    func testVerifiedReportHandoffRejectsMismatchedMissingAndSupersededContext() throws {
+        let state = makeState()
+        let valid = try candidate()
+        XCTAssertFalse(state.openVerifiedReport(valid, requestID: UUID()))
+        state.selectScanSession("A")
+        state.apiResults = try results("A")
+        state.openFindingInVerify("finding-1")
+        let request = try XCTUnwrap(state.verifyFindingRequest)
+        for mismatched in [
+            try candidate(owner: "B"), try candidate(revision: "r2"),
+            try candidate(finding: "other"), try candidate(workbench: ""), try candidate(markdown: ""),
+        ] {
+            XCTAssertFalse(state.openVerifiedReport(mismatched, requestID: request.id))
+        }
+        XCTAssertNil(state.activeVerifiedReport)
+        state.openFindingInVerify("finding-1")
+        XCTAssertFalse(state.openVerifiedReport(valid, requestID: request.id))
+        let currentRequest = try XCTUnwrap(state.verifyFindingRequest)
+        XCTAssertTrue(state.openVerifiedReport(valid, requestID: currentRequest.id))
+        XCTAssertEqual(state.activeReportMarkdown, valid.submissionMarkdown)
+        XCTAssertEqual(state.activeVerifiedReport?.candidateDigest, valid.candidateDigest)
+        state.openFindingInVerify("finding-1")
+        XCTAssertTrue(state.activeReportMarkdown.isEmpty)
+        XCTAssertNil(state.activeVerifiedReport)
+        state.selectScanSession("B")
+        XCTAssertNil(state.verifyFindingRequest)
+        XCTAssertNil(state.activeVerifiedReport)
+        XCTAssertFalse(state.openVerifiedReport(valid, requestID: currentRequest.id))
+    }
+
+    func testSourceRevisionChangeInvalidatesVerifyNavigationAndOpenedCandidate() async throws {
+        let state = makeState()
+        state.selectScanSession("A")
+        state.apiResults = try results("A")
+        state.openFindingInVerify("finding-1")
+        let request = try XCTUnwrap(state.verifyFindingRequest)
+        let valid = try candidate()
+        XCTAssertTrue(state.openVerifiedReport(valid, requestID: request.id))
+        state.refreshResults()
+        try await waitUntil { InvestigationProtocol.count == 1 }
+        InvestigationProtocol.finish(pathSuffix: "/results", body: resultBody("A", revision: "r2"))
+        try await waitUntil { state.apiResults?.canonicalRevision == "r2" }
+        XCTAssertNil(state.verifyFindingRequest)
+        XCTAssertNil(state.activeVerifiedReport)
+        XCTAssertTrue(state.activeReportMarkdown.isEmpty)
+        XCTAssertFalse(state.openVerifiedReport(valid, requestID: request.id))
+    }
+
+    func testLateGeneratedReportCannotOverwriteTheExactOpenedCandidate() async throws {
+        let state = makeState()
+        state.selectScanSession("A")
+        state.apiResults = try results("A")
+        let generated = Task { await state.generateReport(target: "https://owned.invalid") }
+        try await waitUntil { InvestigationProtocol.count == 1 }
+        state.openFindingInVerify("finding-1")
+        let request = try XCTUnwrap(state.verifyFindingRequest)
+        let valid = try candidate()
+        XCTAssertTrue(state.openVerifiedReport(valid, requestID: request.id))
+        InvestigationProtocol.finish(pathSuffix: "/generate", body: generatedReport)
+        await generated.value
+        XCTAssertEqual(state.activeReportMarkdown, valid.submissionMarkdown)
+        XCTAssertEqual(state.activeVerifiedReport?.candidateDigest, valid.candidateDigest)
+        XCTAssertNil(state.activeReportMeta)
     }
 }
 

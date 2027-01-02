@@ -4594,6 +4594,7 @@ async def get_session_bounty_report(
             )
             rendered = render_submission_candidate(candidate)
             payload = candidate_report_payload(candidate, rendered=rendered)
+            payload["source_revision"] = read_model.revision
         except (ValueError, TypeError, KeyError, ReceiptStoreError, OSError):
             held.append({
                 "finding_id": finding.id,

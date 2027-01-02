@@ -4210,6 +4210,7 @@ struct FindingsListView: View {
 
 /// Struct FindingRow.
 struct FindingRow: View {
+    @EnvironmentObject var appState: HelixAppState
     let finding: FindingDTO
 
     var body: some View {
@@ -4223,6 +4224,13 @@ struct FindingRow: View {
                     .lineLimit(1)
 
                 Spacer()
+
+                Button("Open in Verify") {
+                    appState.openFindingInVerify(finding.id)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(appState.apiResults?.canonicalRevision == nil)
 
                 // Duplicate badge (only shown when bounty-report data is attached)
                 if let dupe = finding.duplicateInfo {

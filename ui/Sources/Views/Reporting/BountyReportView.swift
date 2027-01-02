@@ -136,7 +136,7 @@ struct BountyReportView: View {
             ) {
                 ForEach(displayedReports) { report in
                     BountyReportRowView(report: report)
-                        .tag(report.findingId)
+                        .tag(report.id)
                 }
             }
         }
@@ -148,7 +148,7 @@ struct BountyReportView: View {
     private var detailPane: some View {
         Group {
             if let id = selectedFindingId,
-               let report = displayedReports.first(where: { $0.findingId == id }) {
+               let report = displayedReports.first(where: { $0.id == id }) {
                 BountyFindingDetailView(report: report)
             } else {
                 VStack(spacing: 12) {
@@ -277,6 +277,7 @@ private struct BountyReportRowView: View {
 // MARK: - Detail View
 
 private struct BountyFindingDetailView: View {
+    @EnvironmentObject var appState: HelixAppState
     let report: BountyFindingReport
     @State private var showRawMarkdown: Bool = false
 
@@ -313,6 +314,13 @@ private struct BountyFindingDetailView: View {
                     }
 
                     Spacer()
+
+                    Button("Open in Verify") {
+                        appState.openBountyFindingInVerify(report)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(report.canonicalSessionId == nil || report.sourceRevision == nil)
 
                     // Copy individual report markdown
                     Button(action: copyMarkdown) {

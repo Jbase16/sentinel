@@ -114,7 +114,14 @@ struct MainWindowView: View {
                         case .dashboard: DashboardView()
                         case .scan: ScanControlView()
                         case .ghost: GhostConsoleView()
-                        case .verify: VerifyConsoleView()
+                        case .verify:
+                            let request = appState.verifyFindingRequest
+                            VerifyConsoleView(request: request) { candidate in
+                                if let request,
+                                   appState.openVerifiedReport(candidate, requestID: request.id) {
+                                    selection = .report
+                                }
+                            }
                         case .foundry: FoundryConsoleView()
                         case .graph: NetworkGraphView()  // Metal 3D
                         case .terminal: TerminalView()
@@ -142,6 +149,9 @@ struct MainWindowView: View {
             guard requested else { return }
             selection = .foundry
             appState.foundryNavigationRequested = false
+        }
+        .onChange(of: appState.verifyFindingRequest?.id) { _, requestID in
+            if requestID != nil { selection = .verify }
         }
     }
 }

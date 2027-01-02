@@ -127,6 +127,7 @@ public struct VerifySession: Codable {
 public struct VerifyCreateResult: Codable {
     public let sessionId: String
     public let canonicalSessionId: String
+    public let sourceRevision: String
     public let workbenchId: String
     public let findingId: String?
     public let targetUrl: String
@@ -136,6 +137,7 @@ public struct VerifyCreateResult: Codable {
     enum CodingKeys: String, CodingKey {
         case sessionId = "session_id"
         case canonicalSessionId = "canonical_session_id"
+        case sourceRevision = "source_revision"
         case workbenchId = "workbench_id"
         case findingId = "finding_id"
         case targetUrl = "target_url"
@@ -199,7 +201,10 @@ public struct VerifyPromoteEntry: Codable, Identifiable, Equatable {
     }
 }
 
-public struct VerifyPromoteResult: Codable, Identifiable {
+public struct VerifyPromoteResult: Decodable, Identifiable {
+    public let sourceSessionId: String
+    public let sourceRevision: String
+    public let workbenchId: String
     public let candidateDigest: String
     public let renderDigest: String
     public let findingId: String?
@@ -209,12 +214,19 @@ public struct VerifyPromoteResult: Codable, Identifiable {
     public let placeholderLegend: [String: String]
     public let entries: [VerifyPromoteEntry]
     public let submissionMarkdown: String
+    public let reproductionKind: String
+    public let replayable: Bool
+    public let lineageDigest: String
+    public let attestation: JSONDict?
 
     // Identifiable conformance for `.sheet(item:)`. Computed (not stored) so it
     // stays out of CodingKeys and doesn't affect decoding of the API response.
-    public var id: String { findingId ?? targetUrl }
+    public var id: String { candidateDigest }
 
     enum CodingKeys: String, CodingKey {
+        case sourceSessionId = "source_session_id"
+        case sourceRevision = "source_revision"
+        case workbenchId = "workbench_id"
         case candidateDigest = "candidate_digest"
         case renderDigest = "render_digest"
         case findingId = "finding_id"
@@ -224,6 +236,10 @@ public struct VerifyPromoteResult: Codable, Identifiable {
         case placeholderLegend = "placeholder_legend"
         case entries
         case submissionMarkdown = "submission_markdown"
+        case reproductionKind = "reproduction_kind"
+        case replayable
+        case lineageDigest = "lineage_digest"
+        case attestation
     }
 }
 

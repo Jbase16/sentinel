@@ -292,6 +292,7 @@ class TestCreateSessionEndpoint:
         )
         read_model = SimpleNamespace(
             session_id="canonical-7",
+            revision="canonical_session_read_model:" + "9" * 64,
             findings=(finding,),
             observations=(observation,),
         )
@@ -330,6 +331,7 @@ class TestCreateSessionEndpoint:
             _=True,
         ))
         assert resp.canonical_session_id == "canonical-7"
+        assert resp.source_revision == read_model.revision
         assert resp.workbench_id == workbench.workbench_id
         assert resp.finding_id == "f-7"
         assert resp.target_url == "https://h.example/api/x"

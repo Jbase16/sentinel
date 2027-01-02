@@ -44,6 +44,7 @@ class CreateSessionRequest(BaseModel):
 class CreateSessionResponse(BaseModel):
     session_id: str
     canonical_session_id: str
+    source_revision: str
     workbench_id: str
     finding_id: Optional[str]
     target_url: str
@@ -153,6 +154,7 @@ async def create_session(
     return CreateSessionResponse(
         session_id=session.session_id,
         canonical_session_id=workbench.canonical_session_id,
+        source_revision=read_model.revision,
         workbench_id=workbench.workbench_id,
         finding_id=session.finding_id,
         target_url=session.target_url,
@@ -651,6 +653,9 @@ class PromoteResponse(BaseModel):
     """Deterministic draft rendered from the canonical SubmissionCandidate."""
     candidate_digest: str
     render_digest: str
+    source_session_id: str
+    source_revision: str
+    workbench_id: str
     finding_id: Optional[str]
     target_url: str
     reproduction_kind: str
@@ -694,6 +699,9 @@ def _render_candidate_response(sess, read_model) -> PromoteResponse:
     return PromoteResponse(
         candidate_digest=candidate.candidate_digest,
         render_digest=rendered.render_digest,
+        source_session_id=read_model.session_id,
+        source_revision=read_model.revision,
+        workbench_id=sess.session_id,
         finding_id=candidate.finding_id,
         target_url=candidate.target_url,
         reproduction_kind=payload["reproduction_kind"],

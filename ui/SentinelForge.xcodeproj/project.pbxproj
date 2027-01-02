@@ -77,6 +77,7 @@
 		FB54B31E033C572BFA666FB3 /* AnyCodable.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6EA4C5DC1C91D1C3867752C8 /* AnyCodable.swift */; };
 		FD713260357E395BCDCB0682 /* BackendManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7308F0EA7AC9B332BAD2C77B /* BackendManager.swift */; };
 		07AB998B9C7C4F0ABD4BF1D5 /* BackendAttachDecision.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50D47347DC36403C89E93254 /* BackendAttachDecision.swift */; };
+		BABD2BCD2D733212B1EEF010 /* VerifyHandoffTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E84D1A7476FDE411A997B53 /* VerifyHandoffTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -163,6 +164,7 @@
 		F6E914AE1A9757AE1CCF0849 /* VerifyAPIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VerifyAPIClient.swift; sourceTree = "<group>"; };
 		FC00BAB0D29801A84911E481 /* xterm-LICENSE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "xterm-LICENSE.txt"; sourceTree = "<group>"; };
 		FEBD4BFB76B48DD1736FC1FA /* ChatBubbleView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatBubbleView.swift; sourceTree = "<group>"; };
+		9E84D1A7476FDE411A997B53 /* VerifyHandoffTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VerifyHandoffTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -364,6 +366,7 @@
 				8D50BF5ED0B6809B41C41080 /* BackendAttachDecisionTests.swift */,
 				B8B3AA3E2D4472034A38411C /* CriticalPathTests.swift */,
 				A22AEDECB4DDD0A2655BAC98 /* InvestigationStateTests.swift */,
+				9E84D1A7476FDE411A997B53 /* VerifyHandoffTests.swift */,
 			);
 			name = TestRunner;
 			path = Tests/Sources/TestRunner;
@@ -603,6 +606,7 @@
 				55A013B332EF4C5ABB645C65 /* BackendAttachDecisionTests.swift in Sources */,
 				8530D76CD9E3CB085CB33A06 /* CriticalPathTests.swift in Sources */,
 				EB0CA49A73E6B53B2976DA2B /* InvestigationStateTests.swift in Sources */,
+				BABD2BCD2D733212B1EEF010 /* VerifyHandoffTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

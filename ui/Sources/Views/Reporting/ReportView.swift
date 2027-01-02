@@ -23,7 +23,7 @@ struct ReportView: View {
                 if selectedTab == 0 {
                     if let scanTarget = appState.apiResults?.scan?.target
                         ?? appState.engineStatus?.latestTarget {
-                        Text(scanTarget)
+                        Text("Scan: \(scanTarget)")
                             .font(.system(size: 12, design: .monospaced))
                             .foregroundColor(.secondary)
                         if let findings = appState.apiResults?.findings, !findings.isEmpty {
@@ -36,7 +36,7 @@ struct ReportView: View {
                             }
                             .frame(maxWidth: 260)
                         }
-                        Button("Generate Report") {
+                        Button("Generate Scan Report") {
                             Task {
                                 await appState.generateReport(
                                     target: scanTarget,
@@ -75,6 +75,18 @@ struct ReportView: View {
             case 0:
                 // MARK: - Markdown Report View
                 ScrollView {
+                    if let candidate = appState.activeVerifiedReport {
+                        Text("Candidate \(candidate.findingId ?? "") · \(candidate.replayable ? "Captured request recipe" : "Evidence attestation")")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal)
+                        Text("Source \(candidate.sourceSessionId) · \(candidate.targetUrl)")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal)
+                    }
                     Text(
                         appState.activeReportMarkdown.isEmpty
                             ? "Renders a deterministic Markdown report from one receipt-bound SubmissionCandidate."
@@ -112,6 +124,11 @@ struct ReportView: View {
                                         .secondary)
                                 }
                                 Spacer()
+                                Button("Open in Verify") {
+                                    appState.openFindingInVerify(finding.id)
+                                }
+                                .controlSize(.small)
+                                .disabled(appState.apiResults?.canonicalRevision == nil)
                                 Button("Gen PoC") {
                                     Task {
                                         await appState.fetchPoC(findingId: finding.id)
@@ -161,6 +178,7 @@ struct ReportView: View {
             }
         }
         .onAppear {
+            if appState.activeVerifiedReport != nil { selectedTab = 0 }
             // Auto-fetch bounty report when tab is first opened after a scan completes
             if appState.bountyReport == nil && !appState.bountyReportIsLoading
                 && appState.apiResults != nil {
